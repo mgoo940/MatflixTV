@@ -2,11 +2,15 @@ package org.imdtv.iptvtv.ui
 
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -238,5 +242,125 @@ class OnboardingStremioRegressionTest {
         assertTrue(linked)
         val activeAfter = runBlocking { app.container.providerRepository.activeProviderId.first() }
         assertEquals(activeMatflixId, activeAfter)
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test
+    fun largeCatalogueListKeepsBottomRightContinueVisibleFocusedAndPreventsDuplicateSubmit() {
+        val app = ApplicationProvider.getApplicationContext<IptvApp>()
+        val base = server.url("").toString().trimEnd('/')
+        val auth = StremioAuth(OkHttpClient(), xtreamJson(), api = base, link = base)
+        val flow = StremioAddFlow(app.container, scope, authOverride = auth)
+        val manyLibs = (1..45).map { i ->
+            Triple("lib_$i", "Addon Catalogue $i", if (i % 2 == 0) Kind.SERIES else Kind.MOVIE)
+        }
+        val dummyProvider = ProviderEntity(
+            name = "Stremio",
+            type = ProviderType.STREMIO,
+            url = base,
+            username = "user@example.com",
+            password = "token",
+            userAgent = null,
+            streamFormat = StreamFormat.TS,
+            epgOverrideUrls = emptyList(),
+            lastSync = null,
+            contentOff = Kind.LIVE.name,
+        )
+        flow.step.value = ServerStep.Libraries("Stremio", manyLibs, skip = setOf("lib_2"), provider = dummyProvider)
+
+        var mode: androidx.compose.ui.input.InputModeManager? = null
+        rule.setContent {
+            mode = androidx.compose.ui.platform.LocalInputModeManager.current
+            CompositionLocalProvider(LocalTheme provides themeOf(ThemeId.CELESTIAL_GLASS)) {
+                OnboardingStremioScreen(flow = flow, onLinked = {}, onSkip = {})
+            }
+        }
+        rule.runOnIdle { mode?.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        rule.waitForIdle()
+
+        // Continue must be permanently visible in the bottom-right corner and focused by default even with 45 catalogues.
+        val continueNode = rule.onNodeWithTag("stremio_continue_button").assertIsDisplayed()
+        val listBounds = rule.onNodeWithTag("stremio_libraries_list").fetchSemanticsNode().boundsInRoot
+        val cancelBounds = rule.onNodeWithTag("onboarding_stremio_cancel_button").fetchSemanticsNode().boundsInRoot
+        val skipBounds = rule.onNodeWithTag("onboarding_stremio_skip_button").fetchSemanticsNode().boundsInRoot
+        val continueBounds = continueNode.fetchSemanticsNode().boundsInRoot
+
+        assertTrue("Continue must be below scrollable catalogue list", continueBounds.top >= listBounds.bottom)
+        assertTrue("Continue must sit to the right of Cancel and Skip", continueBounds.left > skipBounds.right && skipBounds.left > cancelBounds.right)
+        continueNode.assertIsFocused()
+
+        // Navigating up from Continue enters the catalogue list and toggling preserves selection state.
+        continueNode.performKeyInput { pressKey(androidx.compose.ui.input.key.Key.DirectionUp) }
+        rule.waitForIdle()
+        rule.onNodeWithTag("stremio_library_row_lib_1").performClick()
+        rule.waitForIdle()
+        assertTrue("Toggling lib_1 should add it to skip set", "lib_1" in (flow.step.value as ServerStep.Libraries).skip)
+        assertTrue("Existing default skip lib_2 must be preserved", "lib_2" in (flow.step.value as ServerStep.Libraries).skip)
+
+        // Rapid double add() calls must immediately transition to Adding and prevent duplicate submissions.
+        flow.add()
+        assertTrue("First add() must synchronously enter Adding state", flow.step.value is ServerStep.Adding)
+        val firstState = flow.step.value
+        flow.add()
+        assertEquals("Second add() while Adding must be a no-op", firstState, flow.step.value)
+        flow.cancel()
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    @Test
+    fun settingsMediaServerFlowReusesPinnedBottomRightContinueWithInitialFocus() {
+        val app = ApplicationProvider.getApplicationContext<IptvApp>()
+        val base = server.url("").toString().trimEnd('/')
+        val auth = StremioAuth(OkHttpClient(), xtreamJson(), api = base, link = base)
+        val flow = StremioAddFlow(app.container, scope, authOverride = auth)
+        val manyLibs = (1..35).map { i ->
+            Triple("cat_$i", "Stremio Addon $i", if (i % 2 == 0) Kind.SERIES else Kind.MOVIE)
+        }
+        val dummyProvider = ProviderEntity(
+            name = "Stremio",
+            type = ProviderType.STREMIO,
+            url = base,
+            username = "user@example.com",
+            password = "token",
+            userAgent = null,
+            streamFormat = StreamFormat.TS,
+            epgOverrideUrls = emptyList(),
+            lastSync = null,
+            contentOff = Kind.LIVE.name,
+        )
+        flow.step.value = ServerStep.Libraries("Stremio", manyLibs, skip = emptySet(), provider = dummyProvider)
+
+        var mode: androidx.compose.ui.input.InputModeManager? = null
+        rule.setContent {
+            mode = androidx.compose.ui.platform.LocalInputModeManager.current
+            CompositionLocalProvider(LocalTheme provides themeOf(ThemeId.CELESTIAL_GLASS)) {
+                val topFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize()) {
+                    org.imdtv.iptvtv.ui.settings.ServerFlowRows(
+                        flow = flow,
+                        top = topFocus,
+                        addTitle = "Link Stremio account",
+                        addExpl = "",
+                        modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+        rule.runOnIdle { mode?.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        rule.waitForIdle()
+
+        val continueNode = rule.onNodeWithTag("stremio_continue_button").assertIsDisplayed()
+        val cancelBounds = rule.onNodeWithTag("stremio_settings_cancel_button").fetchSemanticsNode().boundsInRoot
+        val listBounds = rule.onNodeWithTag("stremio_libraries_list").fetchSemanticsNode().boundsInRoot
+        val continueBounds = continueNode.fetchSemanticsNode().boundsInRoot
+
+        assertTrue("Settings Continue must stay visible below catalogue list", continueBounds.top >= listBounds.bottom)
+        assertTrue("Settings Continue must sit in bottom-right corner", continueBounds.left > cancelBounds.right)
+        continueNode.assertIsFocused()
+
+        // Cancel in Settings flow must remain functional.
+        rule.onNodeWithTag("stremio_settings_cancel_button").performClick()
+        rule.waitForIdle()
+        assertNull("Cancel must dismiss Libraries step", flow.step.value)
     }
 }

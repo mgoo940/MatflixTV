@@ -3,11 +3,24 @@ package org.imdtv.iptvtv.ui.settings
 import org.imdtv.iptvtv.data.source.categories
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +40,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.verticalScroll
+import org.imdtv.iptvtv.ui.OnboardingSecondaryActionButton
+import org.imdtv.iptvtv.ui.PrimaryContinueButton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -92,8 +107,8 @@ abstract class ServerAddFlow(protected val c: AppContainer, private val scope: C
 
     fun add() {
         val l = step.value as? ServerStep.Libraries ?: return
+        if (!step.compareAndSet(l, ServerStep.Adding(""))) return
         launchStep {
-            step.value = ServerStep.Adding("")
             val id = c.providerRepository.add(l.provider.copy(skipLibraries = l.skip.joinToString(",")))
             try {
                 val r = c.providerRepository.syncNow(id) { step.value = ServerStep.Adding(it) }
@@ -360,9 +375,17 @@ fun MediaServerPage(vm: SettingsViewModel, type: ProviderType, modifier: Modifie
     val flow = when (type) { ProviderType.PLEX -> vm.plex; ProviderType.JELLYFIN -> vm.jellyfin; ProviderType.EMBY -> vm.emby; ProviderType.SMB -> vm.smb; else -> vm.stremio }
     val step by flow.step.collectAsState()
     androidx.compose.runtime.LaunchedEffect(type) { if (focusFirst) { withFrameNanos { }; runCatching { first.requestFocus() } } }
-    androidx.compose.foundation.layout.Column(modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+    val isLibraries = step is ServerStep.Libraries
+    val containerMod = if (isLibraries) modifier.fillMaxHeight() else modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+    Column(containerMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         androidx.tv.material3.Text(type.serverName(), fontSize = 20.sp, color = Color.White, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp))
-        ServerFlowRows(flow, first, stringResource(type.addRes()), stringResource(type.addExplRes()))
+        ServerFlowRows(
+            flow = flow,
+            top = first,
+            addTitle = stringResource(type.addRes()),
+            addExpl = stringResource(type.addExplRes()),
+            modifier = if (isLibraries) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
+        )
         if (type == ProviderType.STREMIO && step == null && providers.none { it.url == STREMIO_ADDONS_URL })
             SettingRow(stringResource(R.string.set_b_stremio_addon_add), stringResource(R.string.set_b_stremio_addon_add_expl), null) { runCatching { first.requestFocus() }; vm.stremio.startAddons() }
         if (type == ProviderType.STREMIO && step == null) androidx.tv.material3.Text(stringResource(R.string.set_b_stremio_limit), fontSize = 12.sp,
@@ -431,42 +454,184 @@ internal fun ServerFlowStepBody(
             EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", Modifier.testTag("stremio_password_row"), secret = true) { jf.setPassword(it) }
             SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null, Modifier.testTag("stremio_sign_in_row")) { stay { jf.signIn() } }
         }
-        is ServerStep.Libraries -> {
-            step.libs.forEachIndexed { i, (key, title, kind) ->
-                SwitchRow(title, stringResource(if (kind == Kind.MOVIE) R.string.set_a_kind_movies else R.string.set_a_kind_series), key !in step.skip, (if (i == 0) firstMod else Modifier).testTag("stremio_library_row_$key")) { flow.toggle(key) }
-            }
-            SettingRow(stringResource(R.string.set_b_plex_add_server), stringResource(R.string.set_b_plex_add_server_expl), null, (if (step.libs.isEmpty()) firstMod else Modifier).testTag("stremio_add_server_row")) { stay { flow.add() } }
-        }
+        is ServerStep.Libraries -> Unit // Rendered via shared ServerLibrariesSelector with a pinned bottom-right Continue button.
         else -> Unit
+    }
+}
+
+/**
+ * Shared media-server / Stremio catalogue selection UI used by both onboarding and Settings.
+ * Renders a scrollable catalogue toggle list above a permanently visible action footer with a
+ * prominent bottom-right Continue button that receives initial focus.
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+internal fun ServerLibrariesSelector(
+    flow: ServerAddFlow,
+    step: ServerStep.Libraries,
+    continueFocus: FocusRequester,
+    onContinue: () -> Unit,
+    modifier: Modifier = Modifier,
+    continueEnabled: Boolean = true,
+    leadingActions: @Composable RowScope.() -> Unit = {},
+) {
+    val listState = rememberLazyListState()
+    var lastFocusedKey by remember { mutableStateOf<String?>(null) }
+    var lastFocusedReq by remember { mutableStateOf<FocusRequester?>(null) }
+    Column(modifier.fillMaxWidth()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag("stremio_libraries_list"),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(bottom = 8.dp),
+        ) {
+            items(step.libs, key = { it.first }) { (key, title, kind) ->
+                val itemReq = remember(key) { FocusRequester() }
+                SwitchRow(
+                    title = title,
+                    explanation = stringResource(if (kind == Kind.MOVIE) R.string.set_a_kind_movies else R.string.set_a_kind_series),
+                    checked = key !in step.skip,
+                    modifier = Modifier
+                        .focusRequester(itemReq)
+                        .onFocusChanged {
+                            if (it.isFocused) {
+                                lastFocusedKey = key
+                                lastFocusedReq = itemReq
+                            }
+                        }
+                        .testTag("stremio_library_row_$key"),
+                ) { flow.toggle(key) }
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp)
+                .focusProperties { enter = { continueFocus } }
+                .focusGroup()
+                .testTag("stremio_libraries_footer"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = leadingActions,
+            )
+            Spacer(Modifier.weight(1f))
+            PrimaryContinueButton(
+                enabled = continueEnabled,
+                testTag = "stremio_continue_button",
+                modifier = Modifier
+                    .focusRequester(continueFocus)
+                    .focusProperties {
+                        up = lastFocusedKey
+                            ?.takeIf { k -> listState.layoutInfo.visibleItemsInfo.any { it.key == k } }
+                            ?.let { lastFocusedReq }
+                            ?: FocusRequester.Default
+                    },
+                onClick = onContinue,
+            )
+        }
     }
 }
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private fun ServerFlowRows(flow: ServerAddFlow, top: FocusRequester, addTitle: String, addExpl: String) {
+internal fun ServerFlowRows(
+    flow: ServerAddFlow,
+    top: FocusRequester,
+    addTitle: String,
+    addExpl: String,
+    modifier: Modifier = Modifier,
+) {
     val step by flow.step.collectAsState()
     val scope = rememberCoroutineScope()
     DisposableEffect(flow) { onDispose { if (flow.step.value !is ServerStep.Adding) flow.cancel() } } // stop polling on leaving
     // A focused row that is removed throws focus to the groups (and leaves), so focus always moves first to a row that stays:
-    // the top row (Add …) with no step; in every step the bottom row (Cancel, or OK once done), the top row being only its text.
+    // the top row (Add …) with no step; in Libraries the Continue button; in every other step the bottom row (Cancel, or OK once done).
     val addRow = remember { FocusRequester() }
     val bottom = remember { FocusRequester() }
+    val continueFocus = remember { FocusRequester() }
     var addFocused by remember { mutableStateOf(false) }
     fun stay(then: () -> Unit) { runCatching { bottom.requestFocus() }; then() }
     fun close() { flow.cancel(); runCatching { addRow.requestFocus() } } // step is null now, so the Add row takes focus again
     val s = step
     // Add pressed: the focused row became the step's text; hand focus to the bottom row once it's there.
-    androidx.compose.runtime.LaunchedEffect(s != null) { if (s != null && addFocused) { withFrameNanos { }; runCatching { bottom.requestFocus() } } }
+    LaunchedEffect(s != null) {
+        if (s != null && s !is ServerStep.Libraries && addFocused) {
+            withFrameNanos { }
+            runCatching { bottom.requestFocus() }
+        }
+    }
+    // Entering catalogue selection: focus the bottom-right Continue button immediately so OK accepts defaults.
+    LaunchedEffect(s is ServerStep.Libraries) {
+        if (s is ServerStep.Libraries) {
+            for (i in 0 until 8) {
+                withFrameNanos { }
+                if (runCatching { continueFocus.requestFocus() }.isSuccess) break
+            }
+        }
+    }
     val (title, expl) = if (s == null) addTitle to addExpl else serverStepHeader(flow, s)
-    // Entering these rows (opening the page, Up from a server below) lands on the Add row, or in a step on the bottom row.
-    androidx.compose.foundation.layout.Column(Modifier.focusRequester(top).focusProperties { enter = { if (flow.step.value == null) addRow else bottom } }.focusGroup(),
-        verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-    // Read live, not from composition: close() focuses it in the same call that clears the step. Stays focusable only while it still holds focus (the hand-off above).
-    SettingRow(title, expl, null, Modifier.focusRequester(addRow).onFocusChanged { addFocused = it.isFocused }.focusProperties { canFocus = flow.step.value == null || addFocused },
-        busy = s is ServerStep.Working || s is ServerStep.Adding, info = s != null) { if (s == null) flow.start() }
-    if (s != null) ServerFlowStepBody(flow, s, scope, ::stay)
-    // Greyed while adding: a half-added server can't be cancelled, but the row holds focus until Done.
-    if (s != null) SettingRow(stringResource(if (s is ServerStep.Done || s is ServerStep.Failed) R.string.set_b_ok else R.string.live_cancel), "", null,
-        Modifier.padding(top = 4.dp).focusRequester(bottom), enabled = s !is ServerStep.Adding) { close() }
+    // Entering these rows (opening the page, Up from a server below) lands on the Add row, Continue in Libraries, or the bottom row.
+    Column(
+        modifier
+            .focusRequester(top)
+            .focusProperties {
+                enter = {
+                    when (flow.step.value) {
+                        null -> addRow
+                        is ServerStep.Libraries -> continueFocus
+                        else -> bottom
+                    }
+                }
+            }
+            .focusGroup(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Read live, not from composition: close() focuses it in the same call that clears the step. Stays focusable only while it still holds focus (the hand-off above).
+        SettingRow(
+            title,
+            expl,
+            null,
+            Modifier
+                .focusRequester(addRow)
+                .onFocusChanged { addFocused = it.isFocused }
+                .focusProperties { canFocus = flow.step.value == null || addFocused },
+            busy = s is ServerStep.Working || s is ServerStep.Adding,
+            info = s != null,
+        ) { if (s == null) flow.start() }
+        if (s is ServerStep.Libraries) {
+            ServerLibrariesSelector(
+                flow = flow,
+                step = s,
+                continueFocus = continueFocus,
+                continueEnabled = true,
+                onContinue = { stay { flow.add() } },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                leadingActions = {
+                    OnboardingSecondaryActionButton(
+                        label = stringResource(R.string.live_cancel),
+                        modifier = Modifier
+                            .focusRequester(bottom)
+                            .testTag("stremio_settings_cancel_button"),
+                        onClick = { close() },
+                    )
+                },
+            )
+        } else if (s != null) {
+            ServerFlowStepBody(flow, s, scope, ::stay)
+            // Greyed while adding: a half-added server can't be cancelled, but the row holds focus until Done.
+            SettingRow(
+                stringResource(if (s is ServerStep.Done || s is ServerStep.Failed) R.string.set_b_ok else R.string.live_cancel),
+                "",
+                null,
+                Modifier.padding(top = 4.dp).focusRequester(bottom),
+                enabled = s !is ServerStep.Adding,
+            ) { close() }
+        }
     }
 }

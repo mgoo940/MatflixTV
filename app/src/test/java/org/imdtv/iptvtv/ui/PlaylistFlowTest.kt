@@ -116,13 +116,24 @@ class PlaylistFlowTest {
 
     private val countries = FormState(countries = listOf(CountryCount("GB", 900, false), CountryCount("US", 700, false), CountryCount("DE", 500, false), CountryCount("FR", 100, true), CountryCount(null, 20, false)))
 
+    @Test fun initialCountriesDefaultToMatchTvLanguage() {
+        var done: Pair<Set<String?>?, Boolean>? = null
+        show { CountriesScreen(countries) { s, m -> done = s to m } }
+        // Default selection automatically matches TV language (English + Other = GB, US, null).
+        rule.onNodeWithText("Selected: 3").assertIsDisplayed()
+        back(); focusedOn("Continue"); assertEquals(null, done)
+        press(Key.DirectionCenter)
+        assertEquals(setOf("GB", "US", null) to true, done)
+    }
+
     @Test fun languagesSwitchTheirCountries() {
         var done: Set<String?>? = null
         show { CountriesScreen(countries) { s, m -> done = s; assertEquals(false, m) } }
+        // Starts with English (GB, US) + Other selected; toggling English turns GB and US off, leaving Other.
         press(Key.DirectionDown); focusedOn("English  1,600"); press(Key.DirectionCenter); focusedOn("English  1,600")
-        rule.onNodeWithText("Selected: 2").assertIsDisplayed() // Germany and Other; France was hidden
+        rule.onNodeWithText("Selected: 1").assertIsDisplayed()
         back(); focusedOn("Continue"); assertEquals(null, done)
-        press(Key.DirectionCenter); assertEquals(setOf("DE", null), done)
+        press(Key.DirectionCenter); assertEquals(setOf<String?>(null), done)
     }
 
     @Test fun nothingSelectedDoesNotContinue() {
@@ -140,7 +151,7 @@ class PlaylistFlowTest {
         val continueBounds = rule.onNodeWithText("Continue").fetchSemanticsNode().boundsInRoot
         val selectAllBounds = rule.onNodeWithText("Select All").fetchSemanticsNode().boundsInRoot
         val germanyBounds = rule.onNodeWithText("Germany  500").fetchSemanticsNode().boundsInRoot
-        val selectedBounds = rule.onNodeWithText("Selected: 4").fetchSemanticsNode().boundsInRoot
+        val selectedBounds = rule.onNodeWithText("Selected: 3").fetchSemanticsNode().boundsInRoot
         org.junit.Assert.assertTrue("Continue should be below top controls", continueBounds.top > selectAllBounds.bottom)
         org.junit.Assert.assertTrue("Continue should be below chips", continueBounds.top > germanyBounds.bottom)
         org.junit.Assert.assertTrue("Continue should be right-aligned relative to selection count", continueBounds.left > selectedBounds.right)
@@ -169,10 +180,22 @@ class PlaylistFlowTest {
         assertEquals(setOf("GB", "US", "DE", null) to false, done)
     }
 
-    /** A playlist with nothing in the TV's language starts on Select All, never Continue. */
-    @Test fun nothingToMatchStartsOnSelectAllNotContinue() {
-        show { CountriesScreen(FormState(countries = listOf(CountryCount("DE", 5, false), CountryCount("FR", 5, false)))) { _, _ -> } }
+    /** A playlist with nothing in the TV's language starts on Select All, falls back cleanly, and keeps Continue accessible. */
+    @Test fun nothingToMatchStartsOnSelectAllAndFallsBackCleanly() {
+        var done: Pair<Set<String?>?, Boolean>? = null
+        show { CountriesScreen(FormState(countries = listOf(CountryCount("DE", 5, false), CountryCount("FR", 5, false)))) { s, m -> done = s to m } }
         focusedOn("Select All"); rule.onNodeWithText("Match TV Language (English)").assertDoesNotExist()
+        rule.onNodeWithText("Selected: 2").assertIsDisplayed()
+        back(); focusedOn("Continue"); press(Key.DirectionCenter)
+        assertEquals(setOf<String?>("DE", "FR") to false, done)
+    }
+
+    /** Unsupported TV language with an "Other" bucket falls back to all visible countries instead of leaving only "Other". */
+    @Test fun unsupportedTvLanguageFallsBackToVisibleCountries() {
+        val list = listOf(CountryCount("GB", 900, false), CountryCount("DE", 500, false), CountryCount("FR", 100, true), CountryCount(null, 20, false))
+        val (selected, matched) = initialCountrySelection(list, tvLang = "Japanese")
+        assertEquals(setOf("GB", "DE", null), selected)
+        assertEquals(false, matched)
     }
 
     @Test fun findingChannelsCanBeSkipped() {

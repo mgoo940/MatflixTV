@@ -414,11 +414,12 @@ internal fun PrimaryContinueButton(
     enabled: Boolean,
     modifier: Modifier = Modifier,
     label: String = stringResource(R.string.pl_continue),
+    testTag: String = "onboarding_continue_button",
     onClick: () -> Unit,
 ) {
     val c = LocalTheme.current.colors
     val onAccent = if (c.accent.luminance() > 0.45f) Color.Black else Color.White
-    FocusBox(onClick = { if (enabled) onClick() }, modifier = modifier.testTag("onboarding_continue_button")) { focused ->
+    FocusBox(onClick = { if (enabled) onClick() }, modifier = modifier.testTag(testTag)) { focused ->
         val bg = when {
             !enabled && focused -> Color(0x38FFFFFF)
             !enabled -> Color(0x1EFFFFFF)

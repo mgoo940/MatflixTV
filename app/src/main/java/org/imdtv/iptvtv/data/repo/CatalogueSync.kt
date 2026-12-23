@@ -199,7 +199,8 @@ class CatalogueSync(
             runCatching { Regex(it.regex, RegexOption.IGNORE_CASE) }.getOrNull()
         }
         val existing = dao.byRemoteIds(providerId, kind).associateBy { it.remoteId }
-        val language = keepLanguage()
+        // Match TV Language filtering applies only to Live TV categories so Movies and Series remain visible.
+        val language = if (kind == Kind.LIVE) keepLanguage() else null
         var nextOrder = (existing.values.maxOfOrNull { it.sortOrder } ?: -1) + 1
         var newlyHidden = 0
         val unique = incoming.distinctBy { it.remoteId }

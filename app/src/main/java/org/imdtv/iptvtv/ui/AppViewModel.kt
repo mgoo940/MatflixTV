@@ -655,6 +655,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val wasActive = c.providerRepository.activeProviderId.first() == id
             if (wasActive) player.stop()
             c.providerRepository.remove(id)
+            c.settings.update { s -> if (id in s.lastGuideCategories) s.copy(lastGuideCategories = s.lastGuideCategories - id) else s }
             c.subscriptions.removeProvider(id)
             if (subscriptionPrompt.value?.providerId == id) {
                 subscriptionPrompt.value = null

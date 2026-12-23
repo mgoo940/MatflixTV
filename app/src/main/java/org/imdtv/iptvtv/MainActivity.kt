@@ -331,6 +331,7 @@ class MainActivity : ComponentActivity() {
                                 // From Catch-Up TV, the guide goes back to a normal category.
                                 if (qEntry == org.imdtv.iptvtv.data.repo.RailEntry.CatchUp)
                                     (live.beforeCatchUp?.takeIf { b -> qRail.orEmpty().any { it.entry == b } }
+                                        ?: org.imdtv.iptvtv.ui.live.findPreferredGuideEntry(qRail.orEmpty().map { it.entry }, settings.parentalOn)
                                         ?: qRail.orEmpty().firstOrNull { it.entry != org.imdtv.iptvtv.data.repo.RailEntry.CatchUp }?.entry)?.let { live.select(it) }
                                 // Sky Q: TV Guide opens its categories in the column.
                                 live.qHome = false; live.openRail = true; selectTab(Tab.LIVE)

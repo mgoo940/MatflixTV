@@ -81,7 +81,27 @@ internal fun toggled(selected: Set<String?>, countries: List<CountryCount>): Set
 private fun languageName(english: String, locale: Locale): String =
     Locale.getISOLanguages().firstOrNull { Locale(it).getDisplayLanguage(Locale.ENGLISH) == english }?.let { Locale(it).getDisplayLanguage(locale).replaceFirstChar { c -> c.titlecase(locale) } } ?: english
 
-/** A new playlist's languages and countries: the ones switched off are hidden. [onDone] also gets whether the TV's language was matched (the setting of that name). Back goes to Continue, then on. */
+/**
+ * Default selection when the Languages & Countries setup step opens:
+ * automatically applies Match TV Language when at least one category country in the playlist
+ * matches [tvLang]; otherwise falls back cleanly to all currently visible countries (or all
+ * countries if every category started hidden) so Continue remains accessible.
+ */
+internal fun initialCountrySelection(
+    countries: List<CountryCount>,
+    tvLang: String = tvLanguage(),
+): Pair<Set<String?>, Boolean> {
+    val hasExplicitMatch = countries.any { languageOf(it.country) == tvLang }
+    if (hasExplicitMatch) {
+        val tvMatched = countries.map { it.country }.filterTo(HashSet()) { matchesLanguage(it, tvLang) } as Set<String?>
+        if (tvMatched.isNotEmpty()) return tvMatched to true
+    }
+    val fallback = countries.filter { !it.hidden }.mapTo(HashSet()) { it.country }
+        .ifEmpty { countries.mapTo(HashSet()) { it.country } } as Set<String?>
+    return fallback to false
+}
+
+/** A new playlist's languages and countries: defaults to Match TV language when available, and switched-off countries are hidden. [onDone] also gets whether the TV's language was matched (the setting of that name). Back goes to Continue, then on. */
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun CountriesScreen(state: FormState, onDone: (shown: Set<String?>?, matchTv: Boolean) -> Unit) {
@@ -89,12 +109,20 @@ fun CountriesScreen(state: FormState, onDone: (shown: Set<String?>?, matchTv: Bo
     val colors = LocalTheme.current.colors
     val locale = LocalConfiguration.current.locales[0]
     val other = stringResource(R.string.pl_other)
-    var selected by remember { mutableStateOf(countries.filter { !it.hidden }.mapTo(HashSet()) { it.country } as Set<String?>) }
-    val languages = remember { languageOptions(countries, tvLanguage()) }
-    val sorted = remember { countries.sortedByDescending { it.channels } }
-    val names = remember(locale) { languages.associate { it.language to if (it.language == "Other") other else languageName(it.language, locale) } }
-    val tv = remember { countries.map { it.country }.filterTo(HashSet()) { matchesLanguage(it, tvLanguage()) } as Set<String?> }
-    var matched by remember { mutableStateOf(false) }
+    val tvLang = remember { tvLanguage() }
+    val languages = remember(countries, tvLang) { languageOptions(countries, tvLang) }
+    val sorted = remember(countries) { countries.sortedByDescending { it.channels } }
+    val names = remember(locale, languages) { languages.associate { it.language to if (it.language == "Other") other else languageName(it.language, locale) } }
+    val tv = remember(countries, tvLang) {
+        if (countries.any { languageOf(it.country) == tvLang }) {
+            countries.map { it.country }.filterTo(HashSet()) { matchesLanguage(it, tvLang) } as Set<String?>
+        } else {
+            emptySet()
+        }
+    }
+    val (initialSelected, initialMatched) = remember(countries, tvLang) { initialCountrySelection(countries, tvLang) }
+    var selected by remember(countries, tvLang) { mutableStateOf(initialSelected) }
+    var matched by remember(countries, tvLang) { mutableStateOf(initialMatched) }
     val first = remember { FocusRequester() }
     val next = remember { FocusRequester() }
     var onNext by remember { mutableStateOf(false) }
@@ -117,7 +145,7 @@ fun CountriesScreen(state: FormState, onDone: (shown: Set<String?>?, matchTv: Bo
     Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 24.dp)) {
         Heading(stringResource(R.string.pl_countries_title), stringResource(R.string.pl_countries_expl))
         FlowRow(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (tv.isNotEmpty()) PillButton(stringResource(R.string.set_a_match_tv_language) + " (" + languageName(tvLanguage(), locale) + ")", Modifier.focusRequester(first)) { selected = tv; matched = true; runCatching { next.requestFocus() } }
+            if (tv.isNotEmpty()) PillButton(stringResource(R.string.set_a_match_tv_language) + " (" + languageName(tvLang, locale) + ")", Modifier.focusRequester(first)) { selected = tv; matched = true; runCatching { next.requestFocus() } }
             PillButton(stringResource(R.string.pl_select_all), if (tv.isEmpty()) Modifier.focusRequester(first) else Modifier) { selected = countries.mapTo(HashSet()) { it.country } }
             PillButton(stringResource(R.string.pl_select_none)) { selected = emptySet() }
             Text(if (selected.isEmpty()) stringResource(R.string.pl_choose_one) else stringResource(R.string.pl_selected, selected.size), fontSize = 14.sp, color = colors.muted, modifier = Modifier.align(Alignment.CenterVertically))

@@ -298,15 +298,29 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             // A merged source plays through the channel it's merged into, which is the one the guide shows.
             val playing = player.currentUrl?.let { c.db.channelDao().byStreamUrl(p.id, it) }?.let { s -> s.mergedInto?.let { c.db.channelDao().get(it) } ?: s }
             if (playing != null) { focused.value = playing; previewedUrl.value = player.currentUrl; previewed.value = playing }
-            val saved = c.settings.settings.first().let { s -> s.lastLiveEntryKey?.takeIf { s.lastLiveChannelId == playing?.id } }
             // Also moves off an entry that vanished or belongs to a previously active provider.
             rail.filterNotNull().collect { list ->
                 val entries = list.map { it.entry }
-                entry.value = entries.firstOrNull { it.key == pendingEntryKey }?.also { pendingEntryKey = null }
-                    ?: entries.firstOrNull { it.key == entry.value?.key }
-                    ?: entries.firstOrNull { it.key == saved }
-                    ?: entries.firstOrNull { it is RailEntry.Provider && it.category.id == playing?.categoryId }
-                    ?: entries.firstOrNull { it != RailEntry.CatchUp } ?: entries.firstOrNull() // the guide still opens on a category, not on Catch-up
+                val activeId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId ?: provider.value?.id
+                val currentSettings = c.settings.settings.first()
+                val activePlaying = playing?.takeIf { it.providerId == activeId && player.currentUrl != null }
+                val savedChannelKey = currentSettings.lastLiveEntryKey?.takeIf { activePlaying != null && currentSettings.lastLiveChannelId == activePlaying.id }
+                val savedGuideKey = activeId?.let { currentSettings.lastGuideCategories[it] }
+                val pending = pendingEntryKey
+                val resolved = resolveGuideEntry(
+                    entries = entries,
+                    pendingEntryKey = pending,
+                    currentEntryKey = entry.value?.key,
+                    playingCategoryId = activePlaying?.categoryId,
+                    savedChannelEntryKey = savedChannelKey,
+                    savedGuideEntryKey = savedGuideKey,
+                    parentalOn = currentSettings.parentalOn,
+                )
+                if (pending != null && resolved?.key == pending) {
+                    pendingEntryKey = null
+                    persistGuideCategory(resolved)
+                }
+                entry.value = resolved
             }
         }
     }
@@ -327,6 +341,18 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         if (e == RailEntry.CatchUp && entry.value != RailEntry.CatchUp) beforeCatchUp = entry.value
         entry.value = e
         leavePast()
+        persistGuideCategory(e)
+    }
+
+    private fun persistGuideCategory(e: RailEntry) {
+        if (e == RailEntry.CatchUp) return
+        val pid = (e as? RailEntry.Provider)?.category?.providerId ?: provider.value?.id ?: return
+        viewModelScope.launch {
+            c.settings.update { s ->
+                if (s.lastGuideCategories[pid] == e.key) s
+                else s.copy(lastGuideCategories = s.lastGuideCategories + (pid to e.key))
+            }
+        }
     }
 
     /** Start of the guide's highlighted programme; null = the one on now. Right/Left move it and the window follows. */

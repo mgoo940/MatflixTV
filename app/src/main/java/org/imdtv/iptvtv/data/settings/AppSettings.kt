@@ -467,6 +467,8 @@ data class AppSettings(
     val mediaKeysSkip: Boolean = false,
     /** The custom category or Favourites [lastLiveChannelId] was played from (#63); null = its own category. */
     val lastLiveEntryKey: String? = null,
+    /** Last TV Guide rail entry key selected per provider ID, persisted across app restarts. */
+    val lastGuideCategories: Map<Long, String> = emptyMap(),
     /** Background updates' share of the box (user, 18 Dec): Low as before; High finishes sooner but playback may stutter. */
     val updateSpeed: UpdateSpeed = UpdateSpeed.LOW,
     /** #230: Left in the guide always opens the categories; holding it goes back in time on a catch-up channel. */

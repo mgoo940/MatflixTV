@@ -51,6 +51,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import org.imdtv.iptvtv.R
 import org.imdtv.iptvtv.ui.settings.ServerFlowStepBody
+import org.imdtv.iptvtv.ui.settings.ServerLibrariesSelector
 import org.imdtv.iptvtv.ui.settings.ServerStep
 import org.imdtv.iptvtv.ui.settings.SettingRow
 import org.imdtv.iptvtv.ui.settings.StremioAddFlow
@@ -79,6 +80,7 @@ fun OnboardingStremioScreen(
     val linkFocus = remember { FocusRequester() }
     val skipFocus = remember { FocusRequester() }
     val stepFirstFocus = remember { FocusRequester() }
+    val continueFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     var onSkipButton by remember { mutableStateOf(false) }
 
@@ -97,11 +99,13 @@ fun OnboardingStremioScreen(
         }
     }
 
-    // Focus management: intro focuses "Link Stremio account"; each linking step focuses its primary control or Cancel.
+    // Focus management: intro focuses "Link Stremio account"; Libraries focuses bottom-right Continue;
+    // other linking steps focus their primary control or Cancel.
     LaunchedEffect(step?.javaClass) {
         val target = when (step) {
             null -> linkFocus
-            is ServerStep.Code, is ServerStep.SignIn, is ServerStep.Libraries, is ServerStep.Failed -> stepFirstFocus
+            is ServerStep.Libraries -> continueFocus
+            is ServerStep.Code, is ServerStep.SignIn, is ServerStep.Failed -> stepFirstFocus
             is ServerStep.Working, is ServerStep.Adding -> cancelFocus
             else -> cancelFocus
         }
@@ -207,6 +211,49 @@ fun OnboardingStremioScreen(
                 color = colors.muted,
                 modifier = Modifier.padding(top = 12.dp).testTag("onboarding_stremio_not_required"),
             )
+        } else if (current is ServerStep.Libraries) {
+            val (stepTitle, stepExpl) = serverStepHeader(flow, current)
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(top = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SettingRow(
+                    title = stepTitle,
+                    explanation = stepExpl,
+                    value = null,
+                    modifier = Modifier
+                        .widthIn(max = 760.dp)
+                        .focusProperties { canFocus = false }
+                        .testTag("onboarding_stremio_step_header"),
+                    busy = false,
+                    info = true,
+                ) {}
+                ServerLibrariesSelector(
+                    flow = flow,
+                    step = current,
+                    continueFocus = continueFocus,
+                    continueEnabled = true,
+                    onContinue = { stay { flow.add() } },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    leadingActions = {
+                        OnboardingSecondaryActionButton(
+                            label = stringResource(R.string.live_cancel),
+                            modifier = Modifier
+                                .focusRequester(cancelFocus)
+                                .testTag("onboarding_stremio_cancel_button"),
+                            onClick = { flow.cancel() },
+                        )
+                        OnboardingSecondaryActionButton(
+                            label = stringResource(R.string.pl_stremio_skip_action),
+                            modifier = Modifier.testTag("onboarding_stremio_skip_button"),
+                            onClick = ::skipNow,
+                        )
+                    },
+                )
+            }
         } else {
             val (stepTitle, stepExpl) = serverStepHeader(flow, current)
             Column(
@@ -366,7 +413,7 @@ private fun OnboardingPrimaryActionButton(
 }
 
 @Composable
-private fun OnboardingSecondaryActionButton(
+internal fun OnboardingSecondaryActionButton(
     label: String,
     enabled: Boolean = true,
     modifier: Modifier = Modifier,

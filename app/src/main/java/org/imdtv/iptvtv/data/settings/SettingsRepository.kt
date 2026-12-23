@@ -117,6 +117,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     private val pastDays = intPreferencesKey("epg_past_days")
     private val lastChannel = longPreferencesKey("last_live_channel_id")
     private val lastEntry = stringPreferencesKey("last_live_entry_key")
+    private val lastGuideCategories = stringPreferencesKey("last_guide_categories")
     private val matchLanguage = booleanPreferencesKey("match_tv_language")
     private val logoOrder = stringPreferencesKey("logo_order")
     private val logoCountries = androidx.datastore.preferences.core.stringSetPreferencesKey("logo_countries")
@@ -277,6 +278,10 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             epgPastDays = this[pastDays] ?: d.epgPastDays,
             lastLiveChannelId = this[lastChannel],
             lastLiveEntryKey = this[lastEntry],
+            lastGuideCategories = this[lastGuideCategories]?.lines()?.mapNotNull { line ->
+                val parts = line.split('=', limit = 2)
+                if (parts.size == 2) parts[0].toLongOrNull()?.let { id -> id to parts[1] } else null
+            }?.toMap().orEmpty(),
             matchTvLanguage = this[matchLanguage] ?: d.matchTvLanguage,
             logoOrder = order(this[logoOrder] ?: this[oldLogoSource]?.let(OLD_LOGO::get), LogoKind.entries) ?: d.logoOrder,
             logoCountries = this[logoCountries],
@@ -458,6 +463,8 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         s.backupFolder?.let { this[backupFolder] = it } ?: remove(backupFolder)
         s.lastLiveChannelId?.let { this[lastChannel] = it } ?: remove(lastChannel)
         s.lastLiveEntryKey?.let { this[lastEntry] = it } ?: remove(lastEntry)
+        if (s.lastGuideCategories.isEmpty()) remove(lastGuideCategories)
+        else this[lastGuideCategories] = s.lastGuideCategories.entries.joinToString("\n") { "${it.key}=${it.value}" }
         this[recordingOn] = s.recordingOn
         this[recordButtons] = s.recordButtons
         this[recordTo] = s.recordTo.name
