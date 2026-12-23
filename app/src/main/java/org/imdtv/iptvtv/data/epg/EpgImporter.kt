@@ -106,6 +106,9 @@ class EpgImporter(
             val skipped = parser.parse(
                 body,
                 onChannel = { c ->
+                    // A channel after the first programme: this guide puts each channel's programmes after it (1.3 dropped every
+                    // channel but the first), so it is stored whole, as before 1.3.
+                    if (keep != null && keep !== ALL) { keep = ALL; Log.i(TAG, "${logUrl(source.url)}: channels and programmes interleaved, keeping all") }
                     // A channel with no display-name is still matchable by id.
                     c.displayNames.distinct().ifEmpty { listOf(c.id) }.forEach { n ->
                         channels += EpgChannelEntity(source.id, c.id, n, simpleNormalise(n), c.icon)
@@ -116,7 +119,7 @@ class EpgImporter(
                     // At the first programme every channel has been read (XMLTV lists them first): only those a shown channel may use.
                     if (keep == null && wanted != null && channels.isNotEmpty()) keep = wanted(channels.map { it.xmltvId to it.displayName })
                         .also { Log.i(TAG, "${logUrl(source.url)}: ${it.size} of ${channels.distinctBy { c -> c.xmltvId }.size} channels may be shown") }
-                    if (keep?.contains(p.channelId) != false && p.stop >= minOf(from, archiveFrom[p.channelId] ?: from) && p.start <= to) {
+                    if ((keep === ALL || keep?.contains(p.channelId) != false) && p.stop >= minOf(from, archiveFrom[p.channelId] ?: from) && p.start <= to) {
                         if (p.categories.isNotEmpty()) known.getOrPut(p.categories) { org.imdtv.iptvtv.data.repo.programmeGenre(p.categories) }
                             ?.let { genres.getOrPut(p.channelId) { IntArray(org.imdtv.iptvtv.data.repo.Genre.entries.size) }[it.ordinal]++ }
                         batch += ProgrammeEntity(
@@ -150,6 +153,8 @@ class EpgImporter(
         fun logUrl(url: String) = url.substringBefore('?')
         private fun hostOf(url: String) = runCatching { java.net.URI(url).host }.getOrNull()
         private const val MAX_ARCHIVE_DAYS = 7
+        /** [importFile]'s keep set once a guide turns out interleaved: every channel. */
+        private val ALL: Set<String> = HashSet()
         private const val DAY = 86_400_000L
 
         /** Gzip is detected by magic bytes, not by URL or headers. */

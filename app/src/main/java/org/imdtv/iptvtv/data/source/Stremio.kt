@@ -64,7 +64,12 @@ class StremioAuth(private val http: OkHttpClient, private val json: Json, privat
         .post(JsonObject(kv.associate { (k, v) -> k to when (v) { is JsonElement -> v; is Boolean -> JsonPrimitive(v); else -> JsonPrimitive(v.toString()) } }).toString().toRequestBody("application/json".toMediaType())).build()
 
     /** A code to enter (or a QR to scan) at [StremioLink.url]. */
-    suspend fun createLink(): StremioLink = call(Request.Builder().url("$link/api/v2/create?type=Create").build()).let { StremioLink(it.str("code").orEmpty(), it.str("link").orEmpty()) }
+    suspend fun createLink(): StremioLink = call(Request.Builder().url("$link/api/v2/create?type=Create").build()).let { res ->
+        val code = res.str("code")?.trim().orEmpty()
+        if (code.isEmpty()) throw StremioException(0, "Invalid link code response")
+        val url = res.str("link")?.trim().orEmpty().ifEmpty { "$link/?code=$code" }
+        StremioLink(code, url)
+    }
 
     // shortcut: the read reply before approval wasn't seen (it errors "Invalid or expired token"), so any error means "not yet"; the caller makes a new code after a while.
     /** The account's key once [code] was approved; null while waiting. */

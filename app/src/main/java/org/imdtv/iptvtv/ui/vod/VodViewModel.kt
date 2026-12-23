@@ -124,6 +124,12 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         p != null && p.loads(k) && (s[p.id]?.let { it.ordinal <= k.ordinal } ?: false)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
+    /** Settings › Movies & Series › Sort by; exposed so row loaders re-run when sort order changes. */
+    val vodSort: StateFlow<org.imdtv.iptvtv.data.settings.VodSort> = c.settings.settings
+        .map { it.vodSort }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, org.imdtv.iptvtv.data.settings.AppSettings().vodSort)
+
     /** Every progress row of the playlists in use (movies and episodes; small), newest first. Item ids are unique across playlists. */
     val progress: StateFlow<List<ProgressEntity>> = providerId.flatMapLatest { c.db.progressDao().observeShown(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -267,6 +273,25 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 // shortcut: a media server's grid (openOther) stays open even if that server is removed meanwhile; check otherPlaylists if that bites.
                 gridCategory.value?.let { g -> if (g.id != serverGrid && list.none { it.category.id == g.id }) gridCategory.value = null }
             }
+        }
+        // Non-sensitive diagnostic summary whenever active provider, kind, category visibility, or display counts change.
+        viewModelScope.launch {
+            data class VodDiag(val providerId: Long, val kind: Kind, val totalCats: Int, val visibleCats: Int, val hiddenCats: Int, val visibleItems: Int, val totalItems: Int)
+            combine(providerId, kind) { p, k -> p to k }
+                .flatMapLatest { (p, k) ->
+                    val counts = if (k == Kind.MOVIE) c.db.movieDao().observeCounts(p) else c.db.seriesDao().observeCounts(p)
+                    combine(c.db.categoryDao().observeAll(p, k), counts) { allCats, countRows ->
+                        val byId = countRows.associate { it.categoryId to it.n }
+                        val visibleCats = allCats.filter { !it.hidden }
+                        val visibleItems = visibleCats.sumOf { byId[it.id] ?: 0 }
+                        val totalItems = countRows.sumOf { it.n }
+                        VodDiag(p, k, allCats.size, visibleCats.size, allCats.size - visibleCats.size, visibleItems, totalItems)
+                    }
+                }
+                .distinctUntilChanged()
+                .collect { d ->
+                    Log.i("VodViewModel", "VOD state provider=${d.providerId} kind=${d.kind} categoriesTotal=${d.totalCats} visibleCategories=${d.visibleCats} hiddenCategories=${d.hiddenCats} itemsAvailableForDisplay=${d.visibleItems} itemsPersisted=${d.totalItems}")
+                }
         }
     }
 

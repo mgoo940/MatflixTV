@@ -91,7 +91,12 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
     val editedPlaylist = remember { vm.playlistToReopen.also { vm.playlistToReopen = null } }
     // A media server's playlist is edited from (and reopens under) its Media servers page; it isn't listed in Playlists.
     val editedServer = remember { vm.providers.value.firstOrNull { it.id == editedPlaylist }?.type?.takeIf { it in SERVER_TYPES } }
+    val visibleGroups = remember(s.theme.hasHome) { settingsGroups(s.theme.hasHome) }
     var group by remember { mutableStateOf(if (editedPlaylist != null) SettingsGroup.PLAYLISTS else initialGroup) }
+    val activeGroup = if (group in visibleGroups) group else SettingsGroup.PLAYLISTS
+    LaunchedEffect(s.theme.hasHome) {
+        if (!s.theme.hasHome && group == SettingsGroup.HOME) group = SettingsGroup.PLAYLISTS
+    }
     // Playlists & servers › Media servers: a page of its own; a server's pages open over it.
     var mediaOpen by remember { mutableStateOf(editedServer != null) }
     // Playlists & servers › Playlists: nested too (user, 15 Dec: several playlists above Media servers looked clunky). A playlist's page opens over it.
@@ -132,8 +137,9 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
         val back = reopen?.takeIf { page == it.parent } ?: return@LaunchedEffect
         // The opener row may take a few frames to appear (the parent page is rebuilt); until then requestFocus throws.
         // Focus enters the pane from the group list, and the pane's `enter` rule would send it to the first row.
-        enterTarget.value = openers.getValue(back)
-        for (i in 0 until 10) { withFrameNanos { }; if (runCatching { openers.getValue(back).requestFocus() }.isSuccess) break }
+        val target = openers[back] ?: rowsFocus
+        enterTarget.value = target
+        for (i in 0 until 10) { withFrameNanos { }; if (runCatching { target.requestFocus() }.isSuccess) break }
         enterTarget.value = null
         reopen = null
     }
@@ -179,9 +185,10 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
     }
     LaunchedEffect(server) {
         val back = reopenServer?.takeIf { server == null } ?: return@LaunchedEffect
-        enterTarget.value = serverOpeners.getValue(back)
+        val target = serverOpeners[back] ?: rowsFocus
+        enterTarget.value = target
         withFrameNanos { }
-        runCatching { serverOpeners.getValue(back).requestFocus() }
+        runCatching { target.requestFocus() }
         enterTarget.value = null
         reopenServer = null
     }
@@ -189,14 +196,20 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
         val back = reopenPlaylist?.takeIf { playlist == null } ?: return@LaunchedEffect
         withFrameNanos { }
         val exists = vm.providers.value.any { it.id == back }
-        val target = if (exists) playlistOpeners.getValue(back) else rowsFocus // a deleted playlist has no row
+        val target = if (exists) (playlistOpeners[back] ?: rowsFocus) else rowsFocus // a deleted playlist has no row
         enterTarget.value = target
         runCatching { target.requestFocus() }
         enterTarget.value = null
         reopenPlaylist = null
     }
     // Opened on a group (Gamestation XMB): focus its rows; otherwise the group list.
-    LaunchedEffect(Unit) { withFrameNanos { }; runCatching { if (initialGroup != SettingsGroup.PLAYLISTS || editedPlaylist != null) rowsFocus.requestFocus() else groupFocus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        val initialTarget = if (initialGroup != SettingsGroup.PLAYLISTS || editedPlaylist != null) rowsFocus else groupFocus
+        for (i in 0 until 8) {
+            withFrameNanos { }
+            if (runCatching { initialTarget.requestFocus() }.isSuccess) break
+        }
+    }
     BackHandler(enabled = inRows) { runCatching { groupFocus.requestFocus() } }
 
     Box(Modifier.fillMaxSize().themeBackground(LocalTheme.current.colors.vodBg)) {
@@ -206,22 +219,45 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
         Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.set_b_settings), fontSize = 26.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
                 modifier = Modifier.width(292.dp).padding(start = if (glassy) 12.dp else 0.dp))
-            Text(stringResource(group.labelRes), fontSize = 20.sp, color = Color.White, modifier = Modifier.weight(1f).padding(start = if (glassy) 16.dp else 0.dp))
+            Text(stringResource(activeGroup.labelRes), fontSize = 20.sp, color = Color.White, modifier = Modifier.weight(1f).padding(start = if (glassy) 16.dp else 0.dp))
             AppLogo(Modifier.size(52.dp))
         }
         Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+            var focusRowsAfterSwitch by remember { mutableStateOf<SettingsGroup?>(null) }
+            LaunchedEffect(activeGroup, focusRowsAfterSwitch) {
+                if (focusRowsAfterSwitch != activeGroup) return@LaunchedEffect
+                focusRowsAfterSwitch = null
+                for (i in 0 until 6) {
+                    withFrameNanos { }
+                    if (runCatching { rowsFocus.requestFocus() }.isSuccess) break
+                }
+            }
             // Scrolls: Xcube's short frame clipped the last group (About).
             Column(Modifier.width(260.dp).glass().padding(if (LocalGlassBackdrop.current != null) 12.dp else 0.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                settingsGroups(s.theme.hasHome).forEach { g ->
+                visibleGroups.forEach { g ->
+                    fun selectGroup() {
+                        if (g != activeGroup) {
+                            page = null; playlist = null; sourcesOpen = false; mediaOpen = false
+                            playlistsOpen = false; syncOpen = false; backupOpen = false; server = null
+                            group = g
+                        }
+                    }
                     FocusBox(
-                        onClick = { runCatching { rowsFocus.requestFocus() } },
-                        modifier = if (g == group) Modifier.focusRequester(groupFocus) else Modifier,
-                        onFocused = { if (g != group) { page = null; playlist = null; sourcesOpen = false; mediaOpen = false; playlistsOpen = false; syncOpen = false; backupOpen = false; server = null }; group = g },
+                        onClick = {
+                            if (g != activeGroup) {
+                                selectGroup()
+                                focusRowsAfterSwitch = g
+                            } else {
+                                runCatching { rowsFocus.requestFocus() }
+                            }
+                        },
+                        modifier = if (g == activeGroup) Modifier.focusRequester(groupFocus) else Modifier,
+                        onFocused = { selectGroup() },
                     ) { f ->
                         Text(
-                            stringResource(g.labelRes), fontSize = 15.sp, color = if (f && !parked) Color.Black else if (g == group) Color.White else LocalTheme.current.colors.muted,
+                            stringResource(g.labelRes), fontSize = 15.sp, color = if (f && !parked) Color.Black else if (g == activeGroup) Color.White else LocalTheme.current.colors.muted,
                             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                                .background(if (f && !parked) Color.White else if (g == group) Color(0x1FFFFFFF) else Color.Transparent)
+                                .background(if (f && !parked) Color.White else if (g == activeGroup) Color(0x1FFFFFFF) else Color.Transparent)
                                 .padding(horizontal = 14.dp, vertical = 9.dp),
                         )
                     }
@@ -287,7 +323,7 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
                 }
                 // The first row of a group takes rowsFocus, so OK/Right on a group lands on it.
                 val first = Modifier.focusRequester(rowsFocus)
-                when (group) {
+                when (activeGroup) {
                     SettingsGroup.PLAYLISTS -> {
                         SettingRow(stringResource(R.string.set_b_group_playlists), stringResource(R.string.set_b_playlists_expl), "${vm.providers.collectAsState().value.count { it.type !in SERVER_TYPES }} ›",
                             first.focusRequester(playlistsOpener)) { park(); playlistsOpen = true }

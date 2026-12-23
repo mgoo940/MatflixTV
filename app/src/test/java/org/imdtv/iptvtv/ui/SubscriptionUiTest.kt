@@ -141,6 +141,11 @@ class SubscriptionUiTest {
         rule.onNodeWithText("Thank you for continuing to use Matflix TV. Happy streaming!").assertIsDisplayed()
         rule.onNodeWithTag("sub_renewed_prev_expiry").assertIsDisplayed()
         rule.onNodeWithTag("sub_renewed_new_expiry").assertIsDisplayed()
+        val dialogBounds = rule.onNodeWithTag("sub_renewed_dialog").fetchSemanticsNode().boundsInRoot
+        val okBounds = rule.onNodeWithTag("sub_renewed_ok").fetchSemanticsNode().boundsInRoot
+        val density = rule.density.density
+        assertTrue("Renewed dialog width should be compact (<= 410dp), was ${dialogBounds.width / density}dp", dialogBounds.width / density <= 410f)
+        assertTrue("OK button height should meet 48dp touch target, was ${okBounds.height / density}dp", okBounds.height / density >= 47.5f)
         rule.onNodeWithTag("sub_renewed_ok").assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertEquals(true, dismissed)

@@ -131,8 +131,10 @@ class EpgMatcher(
         db.withTransaction {
             // A manual link made while matching ran wins over the automatic one computed for that channel.
             val manualNow = epg.links(providerId).filter { it.manual }.mapTo(HashSet()) { it.channelId }
+            // A playlist sync during the match can replace channels: skip links to ids gone since (FK crash, 1.3.0).
+            val exists = db.channelDao().remoteIds(providerId).mapTo(HashSet()) { it.id }
             epg.deleteAutoLinks(providerId)
-            links.filter { it.channelId !in manualNow }.chunked(500).forEach { epg.upsertLinks(it) }
+            links.filter { it.channelId !in manualNow && it.channelId in exists }.chunked(500).forEach { epg.upsertLinks(it) }
             epg.refreshEpgLogos(providerId)
         }
         phase("write")

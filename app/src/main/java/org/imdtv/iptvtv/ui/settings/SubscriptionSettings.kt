@@ -79,20 +79,29 @@ fun SubscriptionGroupRows(vm: SettingsViewModel, first: Modifier) {
     )
 
     if (xtreamProviders.isEmpty()) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0x14FFFFFF))
-                .padding(20.dp)
-                .testTag("sub_empty_state"),
-        ) {
-            Text(
-                stringResource(R.string.sub_no_xtream),
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                color = LocalTheme.current.colors.muted,
-            )
+        FocusBox(
+            onClick = {},
+            modifier = first.testTag("sub_empty_state"),
+        ) { focused ->
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (focused) Color(0x26FFFFFF) else Color(0x14FFFFFF))
+                    .border(
+                        width = if (focused) 2.dp else 1.dp,
+                        color = if (focused) Color.White else Color(0x22FFFFFF),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    .padding(20.dp),
+            ) {
+                Text(
+                    stringResource(R.string.sub_no_xtream),
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = if (focused) Color.White else LocalTheme.current.colors.muted,
+                )
+            }
         }
         return
     }

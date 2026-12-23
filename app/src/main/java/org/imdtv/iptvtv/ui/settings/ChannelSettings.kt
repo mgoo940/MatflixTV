@@ -243,7 +243,12 @@ private fun CategoryListPage(vm: SettingsViewModel, kind: Kind, first: FocusRequ
     var movedFrom by remember { mutableStateOf(0) }
     BackHandler(enabled = moving == null, onBack = onClose)
     val list = rememberLazyListState()
-    val movingIndex = rows.indexOfFirst { it.category.id == moving }
+    // Movies and series list every playlist that has them: a heading per playlist when there's more than one.
+    val names = vm.providers.collectAsState().value.associate { it.id to it.name }
+    val entries: List<Any> = rows.groupBy { it.category.providerId }.let { g ->
+        if (g.size < 2) rows else g.flatMap { (id, l) -> listOf<Any>(id to names[id].orEmpty()) + l }
+    }
+    val movingIndex = entries.indexOfFirst { it is CategoryRow && it.category.id == moving }
     // Keep the row being moved on screen (+2 for the Show all / Hide all rows above it).
     LaunchedEffect(movingIndex) {
         if (movingIndex < 0) return@LaunchedEffect
@@ -257,7 +262,9 @@ private fun CategoryListPage(vm: SettingsViewModel, kind: Kind, first: FocusRequ
         modifier = Modifier.onFocusChanged { if (!it.hasFocus && moving == null) scope.launch { list.scrollToItem(0) } }) {
         item { SettingRow(stringResource(R.string.set_a_show_all), stringResource(when (kind) { Kind.LIVE -> R.string.set_a_show_all_live; Kind.MOVIE -> R.string.set_a_show_all_movies; Kind.SERIES -> R.string.set_a_show_all_series }), null, Modifier.focusRequester(first)) { pending.clear(); vm.setAllHidden(false) } }
         item { SettingRow(stringResource(R.string.set_a_hide_all), stringResource(when (kind) { Kind.LIVE -> R.string.set_a_hide_all_live; Kind.MOVIE -> R.string.set_a_hide_all_movies; Kind.SERIES -> R.string.set_a_hide_all_series }), null) { pending.clear(); vm.setAllHidden(true) } }
-        items(rows, key = { it.category.id }) { r ->
+        items(entries, key = { if (it is CategoryRow) it.category.id else "h${(it as Pair<*, *>).first}" }) { e ->
+            if (e !is CategoryRow) { Text((e as Pair<*, *>).second as String, fontSize = 15.sp, color = Color.White, modifier = Modifier.padding(top = 12.dp, bottom = 2.dp)); return@items }
+            val r = e
             val cat = r.category
             val isMoving = moving == cat.id
             // Shown at once: the write can queue behind a playlist sync or guide import for a while (user bug, 2026-11-12).

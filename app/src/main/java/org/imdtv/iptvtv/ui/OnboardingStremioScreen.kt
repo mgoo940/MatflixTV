@@ -99,16 +99,17 @@ fun OnboardingStremioScreen(
 
     // Focus management: intro focuses "Link Stremio account"; each linking step focuses its primary control or Cancel.
     LaunchedEffect(step?.javaClass) {
-        withFrameNanos { }
         val target = when (step) {
             null -> linkFocus
             is ServerStep.Code, is ServerStep.SignIn, is ServerStep.Libraries, is ServerStep.Failed -> stepFirstFocus
             is ServerStep.Working, is ServerStep.Adding -> cancelFocus
             else -> cancelFocus
         }
-        if (runCatching { target.requestFocus() }.isFailure) {
-            runCatching { cancelFocus.requestFocus() }
+        for (i in 0 until 8) {
+            withFrameNanos { }
+            if (runCatching { target.requestFocus() }.isSuccess) return@LaunchedEffect
         }
+        runCatching { cancelFocus.requestFocus() }
     }
 
     fun stay(then: () -> Unit) {
@@ -231,7 +232,7 @@ fun OnboardingStremioScreen(
                     step = current,
                     scope = scope,
                     stay = ::stay,
-                    firstFocus = stepFirstFocus,
+                    firstFocus = if (current is ServerStep.Failed) null else stepFirstFocus,
                 )
                 if (current is ServerStep.Failed) {
                     SettingRow(

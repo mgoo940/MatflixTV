@@ -463,11 +463,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // The channels are in and only movies or series failed (a huge or rate-limited portal): keep them rather than throw it all away.
                     val channels = c.db.channelDao().count(id)
                     if (channels == 0) throw e
-                    android.util.Log.w("AppViewModel", "Add ${type.name} playlist: only partly loaded (${e::class.simpleName})")
+                    val movies = c.db.movieDao().countForProvider(id)
+                    val series = c.db.seriesDao().countForProvider(id)
+                    android.util.Log.w("AppViewModel", "Add ${type.name} playlist: only partly loaded (${e::class.simpleName}, channels=$channels, movies=$movies, series=$series)")
                     missing = str(R.string.set_b_partly_loaded, e.uiText(getApplication()) ?: e::class.simpleName ?: "")
-                    org.imdtv.iptvtv.data.repo.SyncResult(0, channels, 0, 0, 0)
+                    org.imdtv.iptvtv.data.repo.SyncResult(0, channels, movies, series, 0)
                 }
-                val countries = c.db.categoryDao().countryCounts(id)
+                val countries = c.db.categoryDao().liveCountryCounts(id)
                 currentCoroutineContext().ensureActive() // cancelled at the very end: removed, not half kept
                 c.providerRepository.setActive(id)
                 hasProvider = true
@@ -519,8 +521,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (matchTv) c.settings.update { it.copy(matchTvLanguage = true) }
                 for (hide in listOf(true, false)) {
                     val cs = changed.filter { it.hidden != hide }.map { it.country }
-                    cs.filterNotNull().takeIf { it.isNotEmpty() }?.let { c.db.categoryDao().setHiddenForCountries(id, it, hide) }
-                    if (null in cs) c.db.categoryDao().setHiddenForNoCountry(id, hide)
+                    cs.filterNotNull().takeIf { it.isNotEmpty() }?.let { c.db.categoryDao().setHiddenForCountriesOfKind(id, org.imdtv.iptvtv.data.model.Kind.LIVE, it, hide) }
+                    if (null in cs) c.db.categoryDao().setHiddenForNoCountryOfKind(id, org.imdtv.iptvtv.data.model.Kind.LIVE, hide)
                 }
             }
             val popular = if (s.result?.channels == 0) emptyList() else popularIn(id)

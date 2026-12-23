@@ -271,18 +271,25 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     val categoryKind = MutableStateFlow(Kind.LIVE)
 
+    /** The playlist in use's categories; movies and series also every other playlist that has them, as the Movies and Series tabs show (user, 22 Dec). */
     val categoryRows: StateFlow<List<CategoryRow>> = perProvider(emptyList()) { p ->
         categoryKind.flatMapLatest { k ->
-            val counts: Flow<List<CategoryCount>> = when (k) {
-                Kind.LIVE -> c.db.channelDao().observeCounts(p)
-                Kind.MOVIE -> c.db.movieDao().observeCounts(p)
-                Kind.SERIES -> c.db.seriesDao().observeCounts(p)
-            }
-            val strip = c.db.providerDao().observe(p).map { parseStripList(it?.categoryStrip.orEmpty()) }
-            combine(c.db.categoryDao().observeAll(p, k), counts, strip) { cats, n, s ->
-                val byId = n.associate { it.categoryId to it.n }
-                cats.map { CategoryRow(it.cleaned(s), byId[it.id] ?: 0) }
-            }
+            val ids = if (k == Kind.LIVE) flowOf(listOf(p))
+                else providers.map { l -> listOf(p) + l.filter { it.id != p && it.enabled && it.loads(k) }.map { it.id } }.distinctUntilChanged()
+            ids.flatMapLatest { l -> combine(l.map { categoryRowsOf(it, k) }) { it.toList().flatten() } }
+        }
+    }
+
+    private fun categoryRowsOf(p: Long, k: Kind): Flow<List<CategoryRow>> {
+        val counts: Flow<List<CategoryCount>> = when (k) {
+            Kind.LIVE -> c.db.channelDao().observeCounts(p)
+            Kind.MOVIE -> c.db.movieDao().observeCounts(p)
+            Kind.SERIES -> c.db.seriesDao().observeCounts(p)
+        }
+        val strip = c.db.providerDao().observe(p).map { parseStripList(it?.categoryStrip.orEmpty()) }
+        return combine(c.db.categoryDao().observeAll(p, k), counts, strip) { cats, n, s ->
+            val byId = n.associate { it.categoryId to it.n }
+            cats.map { CategoryRow(it.cleaned(s), byId[it.id] ?: 0) }
         }
     }
 
@@ -293,10 +300,13 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun setMerged(member: org.imdtv.iptvtv.data.db.ChannelEntity, head: org.imdtv.iptvtv.data.db.ChannelEntity, on: Boolean) =
         if (on) org.imdtv.iptvtv.data.repo.ChannelMerge.merge(c.db, member, head) else org.imdtv.iptvtv.data.repo.ChannelMerge.unmergeOne(c.db, member)
     fun setChannelsHidden(ids: List<Long>, hidden: Boolean) { viewModelScope.launch { c.db.channelDao().setHiddenForIds(ids, hidden) } }
-    fun setAllHidden(hidden: Boolean) = launchFor { c.db.categoryDao().setHiddenForKind(it, categoryKind.value, hidden) }
+    fun setAllHidden(hidden: Boolean) = launchFor { p ->
+        val k = categoryKind.value
+        (categoryRows.value.filter { it.category.kind == k }.map { it.category.providerId } + p).distinct().forEach { c.db.categoryDao().setHiddenForKind(it, k, hidden) }
+    }
     // One move at a time: quick presses each read the order the last one wrote.
     private val moveLock = kotlinx.coroutines.sync.Mutex()
-    fun move(cat: CategoryEntity, delta: Int) = launchFor { p -> moveLock.withLock { categoryRepo.move(p, cat.kind, cat.id, delta) } }
+    fun move(cat: CategoryEntity, delta: Int) = launchFor { _ -> moveLock.withLock { categoryRepo.move(cat.providerId, cat.kind, cat.id, delta) } }
     // --- Sort by (issue #9), as the guide's long-press menu ---
     private fun strip() = org.imdtv.iptvtv.data.catalogue.channelStrip(nameStrip.value, settings.value.removeNameSymbols, settings.value.capitaliseNames)
     fun sortOf(e: org.imdtv.iptvtv.data.repo.RailEntry): Flow<org.imdtv.iptvtv.data.db.SortBy> =

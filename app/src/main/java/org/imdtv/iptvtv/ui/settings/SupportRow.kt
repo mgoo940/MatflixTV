@@ -124,6 +124,10 @@ fun qrImage(text: String): ImageBitmap {
     return Bitmap.createBitmap(IntArray(m.width * m.height) { i -> if (m.get(i % m.width, i / m.width)) 0xFF000000.toInt() else -1 }, m.width, m.height, Bitmap.Config.ARGB_8888).asImageBitmap()
 }
 
+/** Null-safe variant of [qrImage] so blank or unencodable payloads never crash composition. */
+fun qrImageOrNull(text: String): ImageBitmap? =
+    text.trim().takeIf { it.isNotEmpty() }?.let { runCatching { qrImage(it) }.getOrNull() }
+
 /**
  * Add / edit playlist from a phone: a QR code (with the hint and address under it) for [fields]' form on the local network,
  * served while this is on screen. Each send goes to [onSubmit] and starts a fresh link, so the phone can send again.

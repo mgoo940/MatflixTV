@@ -7,10 +7,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.CompositeDecoder
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -339,9 +345,44 @@ class XtreamSource(
 
     override suspend fun skipped(): Int = skippedCount.get()
 
+    private class ResilientListSerializer<T>(
+        private val elementSerializer: KSerializer<T>,
+        private val onSkipped: () -> Unit,
+    ) : KSerializer<List<T>> {
+        override val descriptor: SerialDescriptor = ListSerializer(elementSerializer).descriptor
+
+        override fun deserialize(decoder: Decoder): List<T> {
+            val jsonDecoder = decoder as? JsonDecoder
+                ?: return ListSerializer(elementSerializer).deserialize(decoder)
+            val composite = decoder.beginStructure(descriptor)
+            val out = ArrayList<T>()
+            while (true) {
+                val idx = composite.decodeElementIndex(descriptor)
+                if (idx == CompositeDecoder.DECODE_DONE) break
+                val element = composite.decodeSerializableElement(descriptor, idx, JsonElement.serializer())
+                if (element is JsonObject) {
+                    try {
+                        out += jsonDecoder.json.decodeFromJsonElement(elementSerializer, element)
+                    } catch (_: SerializationException) {
+                        onSkipped()
+                    }
+                } else {
+                    onSkipped()
+                }
+            }
+            composite.endStructure(descriptor)
+            return out
+        }
+
+        override fun serialize(encoder: Encoder, value: List<T>) {
+            ListSerializer(elementSerializer).serialize(encoder, value)
+        }
+    }
+
     /**
      * Decodes a list endpoint response:
-     * - JSON array `[...]` is streamed directly (`[]` = genuinely empty catalogue).
+     * - JSON array `[...]` is streamed element-by-element (`[]` = genuinely empty catalogue), skipping individual
+     *   malformed records instead of discarding the entire catalogue.
      * - Literal `null` or empty `{}` = genuinely empty catalogue.
      * - PHP associative/sparse object of item objects (`{"0": {...}, "2": {...}}`) is decoded cleanly into items.
      * - Auth rejection objects (`user_info` with `auth != 1`) throw [XtreamAuthException].
@@ -349,12 +390,18 @@ class XtreamSource(
      *   silently wiping cached data as an empty list.
      */
     @OptIn(ExperimentalSerializationApi::class)
-    private suspend fun <T> list(action: String, item: kotlinx.serialization.KSerializer<T>, vararg params: Pair<String, String>): List<T> {
+    private suspend fun <T> list(action: String, item: KSerializer<T>, vararg params: Pair<String, String>): List<T> {
         ensureAuth()
         return withBody(action, *params) { body ->
             if (firstNonBlankByte(body) == '['.code.toByte()) {
+                var badElements = 0
                 try {
-                    json.decodeFromStream(ListSerializer(item), body.inputStream())
+                    val decoded = json.decodeFromStream(ResilientListSerializer(item) { badElements++ }, body.inputStream())
+                    if (badElements > 0) {
+                        skippedCount.addAndGet(badElements)
+                        android.util.Log.w("Xtream", "Skipped malformed JSON elements for action=$action (decoded=${decoded.size}, skipped=$badElements)")
+                    }
+                    decoded
                 } catch (e: SerializationException) {
                     android.util.Log.w("Xtream", "Malformed JSON array for action=$action (${e::class.simpleName})")
                     throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response, cause = e)
@@ -365,7 +412,7 @@ class XtreamSource(
         }
     }
 
-    private fun <T> decodeNonArrayListResponse(action: String, raw: String, item: kotlinx.serialization.KSerializer<T>): List<T> {
+    private fun <T> decodeNonArrayListResponse(action: String, raw: String, item: KSerializer<T>): List<T> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) {
             android.util.Log.w("Xtream", "Empty body for list action=$action")
@@ -380,11 +427,24 @@ class XtreamSource(
         }
         if (parsed is JsonNull) return emptyList()
         if (parsed is JsonArray) {
-            return try {
-                json.decodeFromJsonElement(ListSerializer(item), parsed)
-            } catch (e: SerializationException) {
-                throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response, cause = e)
+            val decoded = ArrayList<T>(parsed.size)
+            var bad = 0
+            for (el in parsed) {
+                if (el is JsonObject) {
+                    try {
+                        decoded += json.decodeFromJsonElement(item, el)
+                    } catch (_: SerializationException) {
+                        bad++
+                    }
+                } else {
+                    bad++
+                }
             }
+            if (bad > 0) {
+                skippedCount.addAndGet(bad)
+                android.util.Log.w("Xtream", "Skipped malformed JSON elements for action=$action (decoded=${decoded.size}, skipped=$bad)")
+            }
+            return decoded
         }
         val obj = parsed as? JsonObject ?: run {
             android.util.Log.w("Xtream", "Unexpected JSON primitive for list action=$action")
@@ -411,13 +471,21 @@ class XtreamSource(
         val looksLikeItemMap = obj.keys.none { it.lowercase() in errorKeys } && obj.values.all { it is JsonObject }
         if (looksLikeItemMap) {
             val decoded = ArrayList<T>(obj.size)
+            var bad = 0
             for (v in obj.values) {
                 try {
                     decoded += json.decodeFromJsonElement(item, v)
-                } catch (e: SerializationException) {
-                    android.util.Log.w("Xtream", "Failed decoding object-map entry for action=$action (${e::class.simpleName})")
-                    throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response, cause = e)
+                } catch (_: SerializationException) {
+                    bad++
                 }
+            }
+            if (decoded.isEmpty() && bad > 0) {
+                android.util.Log.w("Xtream", "Failed decoding all object-map entries for action=$action (skipped=$bad)")
+                throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response)
+            }
+            if (bad > 0) {
+                skippedCount.addAndGet(bad)
+                android.util.Log.w("Xtream", "Skipped malformed object-map entries for action=$action (decoded=${decoded.size}, skipped=$bad)")
             }
             android.util.Log.i("Xtream", "Decoded object-map response for action=$action (count=${decoded.size})")
             return decoded
@@ -521,7 +589,7 @@ class XtreamSource(
     }
 
     override suspend fun movies(): List<Movie> {
-        val raw = list("get_vod_streams", XVodStream.serializer())
+        val raw = list("get_vod_streams", XVodStream.serializer()).ifEmpty { moviesByCategory() }
         var bad = 0
         val out = raw.mapNotNull { s ->
             s.toMovie().also { if (it == null) bad++ }
@@ -529,6 +597,28 @@ class XtreamSource(
         if (bad > 0) skippedCount.addAndGet(bad)
         android.util.Log.i("Xtream", "Movie items received: raw=${raw.size}, decoded=${out.size}, skipped=$bad")
         return out
+    }
+
+    /** Fallback for panels that disable the full `get_vod_streams` dump and only return movies per `category_id`. */
+    private suspend fun moviesByCategory(): List<XVodStream> {
+        val cats = runCatching { vodCategories() }.getOrDefault(emptyList())
+        if (cats.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val items = cats.flatMap { cat ->
+            try {
+                list("get_vod_streams", XVodStream.serializer(), "category_id" to cat.remoteId).map {
+                    if (resolveCategoryId(it.categoryId, it.categoryIds) == null) it.copy(categoryId = cat.remoteId) else it
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.filter { it.streamId != null && seen.add(it.streamId) }
+        if (items.isNotEmpty()) {
+            android.util.Log.i("Xtream", "Movie items recovered per category: count=${items.size}, categoriesAsked=${cats.size}")
+        }
+        return items
     }
 
     override suspend fun movieDetail(id: String): MovieDetail {
@@ -556,7 +646,7 @@ class XtreamSource(
     }
 
     override suspend fun series(): List<Series> {
-        val raw = list("get_series", XSeries.serializer())
+        val raw = list("get_series", XSeries.serializer()).ifEmpty { seriesByCategory() }
         var bad = 0
         val out = raw.mapNotNull { s ->
             val id = s.seriesId ?: s.id
@@ -571,6 +661,28 @@ class XtreamSource(
         if (bad > 0) skippedCount.addAndGet(bad)
         android.util.Log.i("Xtream", "Series items received: raw=${raw.size}, decoded=${out.size}, skipped=$bad")
         return out
+    }
+
+    /** Fallback for panels that disable the full `get_series` dump and only return series per `category_id`. */
+    private suspend fun seriesByCategory(): List<XSeries> {
+        val cats = runCatching { seriesCategories() }.getOrDefault(emptyList())
+        if (cats.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val items = cats.flatMap { cat ->
+            try {
+                list("get_series", XSeries.serializer(), "category_id" to cat.remoteId).map {
+                    if (resolveCategoryId(it.categoryId, it.categoryIds) == null) it.copy(categoryId = cat.remoteId) else it
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.filter { (it.seriesId ?: it.id)?.let(seen::add) == true }
+        if (items.isNotEmpty()) {
+            android.util.Log.i("Xtream", "Series items recovered per category: count=${items.size}, categoriesAsked=${cats.size}")
+        }
+        return items
     }
 
     override suspend fun seriesDetail(id: String): SeriesDetail {

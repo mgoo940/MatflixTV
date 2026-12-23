@@ -106,10 +106,18 @@ abstract class CategoryDao {
     abstract suspend fun setHiddenForCountries(providerId: Long, countries: List<String>, hidden: Boolean)
     @Query("UPDATE category SET hidden = :hidden WHERE providerId = :providerId AND country IS NULL")
     abstract suspend fun setHiddenForNoCountry(providerId: Long, hidden: Boolean)
+    @Query("UPDATE category SET hidden = :hidden WHERE providerId = :providerId AND kind = :kind AND country IN (:countries)")
+    abstract suspend fun setHiddenForCountriesOfKind(providerId: Long, kind: Kind, countries: List<String>, hidden: Boolean)
+    @Query("UPDATE category SET hidden = :hidden WHERE providerId = :providerId AND kind = :kind AND country IS NULL")
+    abstract suspend fun setHiddenForNoCountryOfKind(providerId: Long, kind: Kind, hidden: Boolean)
     /** The countries a playlist's categories are from, each with its live channels; hidden = all its categories are. */
     @Query("""SELECT c.country AS country, COUNT(ch.id) AS channels, MIN(c.hidden) AS hidden FROM category c LEFT JOIN channel ch ON ch.categoryId = c.id
            WHERE c.providerId = :providerId GROUP BY c.country""")
     abstract suspend fun countryCounts(providerId: Long): List<CountryCount>
+    /** Countries of a playlist's live TV categories only, used during initial setup so Movie/Series categories are never hidden by Live TV country selection. */
+    @Query("""SELECT c.country AS country, COUNT(ch.id) AS channels, MIN(c.hidden) AS hidden FROM category c LEFT JOIN channel ch ON ch.categoryId = c.id
+           WHERE c.providerId = :providerId AND c.kind = 'LIVE' GROUP BY c.country""")
+    abstract suspend fun liveCountryCounts(providerId: Long): List<CountryCount>
     /** Countries of every playlist's live categories. */
     @Query("SELECT DISTINCT country FROM category WHERE kind = 'LIVE' AND country IS NOT NULL AND (:includeHidden OR hidden = 0)")
     abstract suspend fun liveCountries(includeHidden: Boolean): List<String>

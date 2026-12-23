@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -256,11 +257,15 @@ class SmbAddFlow(c: AppContainer, scope: CoroutineScope) : ServerAddFlow(c, scop
 }
 
 /** Link code (link.stremio.com, or its QR) or email + password → the account's add-on catalogs. */
-class StremioAddFlow(c: AppContainer, scope: CoroutineScope) : ServerAddFlow(c, scope, "Stremio"), PasswordSignIn, AddressFirst {
+class StremioAddFlow(
+    c: AppContainer,
+    scope: CoroutineScope,
+    private val authOverride: org.imdtv.iptvtv.data.source.StremioAuth? = null,
+) : ServerAddFlow(c, scope, "Stremio"), PasswordSignIn, AddressFirst {
     override val usePasswordRes = R.string.set_b_stremio_use_password
     override val userRes = R.string.set_b_email
     override val signInExplRes = R.string.set_b_stremio_sign_in_expl
-    private val auth get() = c.stremioAuth
+    private val auth get() = authOverride ?: c.stremioAuth
     override val addressRes = R.string.set_b_stremio_addon
     override val addressExplRes = R.string.set_b_stremio_addon_expl
     override val addressStart = "https://"
@@ -288,8 +293,9 @@ class StremioAddFlow(c: AppContainer, scope: CoroutineScope) : ServerAddFlow(c, 
     override fun start() = launchStep {
         var key: String? = null
         while (key == null) { // a new code every 10 minutes
+            step.value = ServerStep.Working(R.string.set_b_jf_connecting)
             val l = auth.createLink()
-            step.value = ServerStep.Code(l.code, R.string.set_b_stremio_code_expl, l.url)
+            step.value = ServerStep.Code(l.code, R.string.set_b_stremio_code_expl, l.url.takeIf { it.isNotBlank() })
             repeat(300) { if (key == null) { delay(2_000); key = auth.readLink(l.code) } }
         }
         signedIn(key!!)
@@ -390,11 +396,19 @@ internal fun ServerFlowStepBody(
     firstFocus: FocusRequester? = null,
 ) {
     val firstMod = if (firstFocus != null) Modifier.focusRequester(firstFocus) else Modifier
-    if (step is ServerStep.Code && step.qr != null) androidx.compose.foundation.Image(
-        qrImage(step.qr),
-        contentDescription = step.qr,
+    val qrText = (step as? ServerStep.Code)?.qr
+    val qrBitmap = remember(qrText) { qrText?.let(::qrImageOrNull) }
+    if (qrBitmap != null && qrText != null) androidx.compose.foundation.Image(
+        qrBitmap,
+        contentDescription = qrText,
         filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
-        modifier = Modifier.padding(start = 16.dp, top = 4.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp)).background(Color.White).padding(10.dp).size(150.dp),
+        modifier = Modifier
+            .padding(start = 16.dp, top = 4.dp)
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+            .background(Color.White)
+            .padding(10.dp)
+            .size(150.dp)
+            .testTag("stremio_qr_image"),
     )
     when (step) {
         is ServerStep.Servers -> step.list.forEachIndexed { i, srv ->
@@ -410,18 +424,18 @@ internal fun ServerFlowStepBody(
             }
             if (step.names.isNotEmpty()) SettingRow(stringResource(R.string.set_b_stremio_addons_done), "", null) { stay { (flow as StremioAddFlow).addonsDone() } }
         }
-        is ServerStep.Code -> if (flow is PasswordSignIn) SettingRow(stringResource(flow.usePasswordRes), "", null, firstMod) { stay { flow.usePassword() } }
+        is ServerStep.Code -> if (flow is PasswordSignIn) SettingRow(stringResource(flow.usePasswordRes), "", null, firstMod.testTag("stremio_use_password_row")) { stay { flow.usePassword() } }
         is ServerStep.SignIn -> {
             val jf = flow as PasswordSignIn
-            EditRow(stringResource(jf.userRes), "", step.user.ifEmpty { null }, step.user, firstMod) { jf.setUser(it) }
-            EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", secret = true) { jf.setPassword(it) }
-            SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null) { stay { jf.signIn() } }
+            EditRow(stringResource(jf.userRes), "", step.user.ifEmpty { null }, step.user, firstMod.testTag("stremio_email_row")) { jf.setUser(it) }
+            EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", Modifier.testTag("stremio_password_row"), secret = true) { jf.setPassword(it) }
+            SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null, Modifier.testTag("stremio_sign_in_row")) { stay { jf.signIn() } }
         }
         is ServerStep.Libraries -> {
             step.libs.forEachIndexed { i, (key, title, kind) ->
-                SwitchRow(title, stringResource(if (kind == Kind.MOVIE) R.string.set_a_kind_movies else R.string.set_a_kind_series), key !in step.skip, if (i == 0) firstMod else Modifier) { flow.toggle(key) }
+                SwitchRow(title, stringResource(if (kind == Kind.MOVIE) R.string.set_a_kind_movies else R.string.set_a_kind_series), key !in step.skip, (if (i == 0) firstMod else Modifier).testTag("stremio_library_row_$key")) { flow.toggle(key) }
             }
-            SettingRow(stringResource(R.string.set_b_plex_add_server), stringResource(R.string.set_b_plex_add_server_expl), null, if (step.libs.isEmpty()) firstMod else Modifier) { stay { flow.add() } }
+            SettingRow(stringResource(R.string.set_b_plex_add_server), stringResource(R.string.set_b_plex_add_server_expl), null, (if (step.libs.isEmpty()) firstMod else Modifier).testTag("stremio_add_server_row")) { stay { flow.add() } }
         }
         else -> Unit
     }

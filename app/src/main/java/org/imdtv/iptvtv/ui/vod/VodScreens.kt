@@ -128,6 +128,8 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     val query by vm.query.collectAsState()
     val matches by vm.matches.collectAsState()
     val others by vm.otherPlaylists.collectAsState()
+    val updating by vm.updating.collectAsState()
+    val vodSort by vm.vodSort.collectAsState()
     var railOpen by remember { mutableStateOf(false) }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val firstItem = remember { FocusRequester() }
@@ -180,7 +182,7 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
         Box(Modifier.padding(start = 24.dp, top = 22.dp)) { nav() } // where Live TV's top menu starts
         // On the search bar's line: the nav's clock and ping take the top right.
         Row(Modifier.align(Alignment.TopEnd).padding(top = 66.dp, end = 50.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (vm.updating.collectAsState().value) {
+            if (updating) {
                 org.imdtv.iptvtv.ui.Spinner(size = 14.dp)
                 Text(stringResource(if (kind == Kind.MOVIE) R.string.vod_updating_movies else R.string.vod_updating_series), fontSize = 11.sp, color = Color.White,
                     modifier = Modifier.padding(start = 6.dp, end = 16.dp))
@@ -248,7 +250,9 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                     itemsIndexed(cats, key = { _, c -> c.category.id }) { i, rc ->
                         val cont = rc.category.id == VodViewModel.CONTINUE_ID
                         val items by if (cont) vm.continueWatching.collectAsState()
-                            else produceState<List<VodItem>?>(null, rc) { value = vm.inCategory(rc.category.kind, rc.category.id, ROW_SHOWN + 1) }
+                            else produceState<List<VodItem>?>(null, rc.category.kind, rc.category.id, rc.count, updating, vodSort) {
+                                value = vm.inCategory(rc.category.kind, rc.category.id, ROW_SHOWN + 1)
+                            }
                         val rows by vm.progress.collectAsState()
                         PosterRow(rc.category.name.ifEmpty { stringResource(R.string.vod_uncategorised) }, items, firstItem.takeIf { back == null && i == 0 && favs.isEmpty() }, vm, onOpen, openRail, claim,
                             progress = { if (cont) progressFraction(it, rows) else null }, poster = poster, gap = gap, sideways = sideways,
@@ -257,8 +261,10 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                     }
                     // All covers every playlist in use: the other playlists' categories follow, "Plex (Home) › Films".
                     others.forEach { o ->
-                        items(o.categories, key = { "o${it.first.id}" }) { (cat, _) ->
-                            val items by produceState<List<VodItem>?>(null, cat.kind, cat.id) { value = vm.inCategory(cat.kind, cat.id, ROW_SHOWN + 1) }
+                        items(o.categories, key = { "o${it.first.id}" }) { (cat, count) ->
+                            val items by produceState<List<VodItem>?>(null, cat.kind, cat.id, count, updating, vodSort) {
+                                value = vm.inCategory(cat.kind, cat.id, ROW_SHOWN + 1)
+                            }
                             PosterRow("${o.provider.railTitle()} › ${cat.name.ifEmpty { stringResource(R.string.vod_uncategorised) }}", items, firstItem.takeIf { back == null && favs.isEmpty() && cats.isEmpty() && o === others.first() && cat == o.categories.first().first },
                                 vm, onOpen, openRail, claim, poster = poster, gap = gap, sideways = sideways,
                                 back = back?.takeIf { it.row == "o${cat.id}" }?.index?.let { it to firstItem }, onOpened = { opened("o${cat.id}", it, rows = true) },

@@ -13,9 +13,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -153,18 +155,18 @@ fun SubscriptionExpiringDialog(
         onDismiss = onRemindLater,
         testTagName = "sub_expiring_dialog",
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
-                Modifier.size(52.dp).clip(CircleShape).background(SubAmberTint)
+                Modifier.size(40.dp).clip(CircleShape).background(SubAmberTint)
                     .border(1.5.dp, SubAmber.copy(alpha = 0.6f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                CalendarClockIcon(tint = SubAmber, modifier = Modifier.size(28.dp))
+                CalendarClockIcon(tint = SubAmber, modifier = Modifier.size(22.dp))
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     stringResource(R.string.sub_expiring_title),
-                    fontSize = 22.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
                     modifier = Modifier.testTag("sub_expiring_title"),
@@ -172,33 +174,33 @@ fun SubscriptionExpiringDialog(
                 PlaylistTag(prompt.playlistName, prompt.username)
             }
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         Text(
             stringResource(R.string.sub_expiring_line1, remaining),
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             color = Color.White,
             modifier = Modifier.testTag("sub_expiring_line1"),
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             stringResource(R.string.sub_expiry_date_line, expiryFormatted),
-            fontSize = 15.sp,
+            fontSize = 14.sp,
             color = SubAmber,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.testTag("sub_expiring_date"),
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             stringResource(R.string.sub_expiring_contact),
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             color = LocalTheme.current.colors.muted,
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(16.dp))
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             DialogActionButton(
@@ -236,18 +238,18 @@ fun SubscriptionExpiredDialog(
         onDismiss = onDismiss,
         testTagName = "sub_expired_dialog",
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
-                Modifier.size(52.dp).clip(CircleShape).background(SubRedTint)
+                Modifier.size(40.dp).clip(CircleShape).background(SubRedTint)
                     .border(1.5.dp, SubRed.copy(alpha = 0.65f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                WarningIcon(tint = SubRed, modifier = Modifier.size(28.dp))
+                WarningIcon(tint = SubRed, modifier = Modifier.size(22.dp))
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     stringResource(R.string.sub_expired_title),
-                    fontSize = 22.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
                     modifier = Modifier.testTag("sub_expired_title"),
@@ -255,50 +257,50 @@ fun SubscriptionExpiredDialog(
                 PlaylistTag(prompt.playlistName, prompt.username)
             }
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         Text(
             stringResource(R.string.sub_expired_line1),
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             color = Color.White,
             modifier = Modifier.testTag("sub_expired_line1"),
         )
         if (expiryFormatted != null) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
                 stringResource(R.string.sub_expiry_date_line, expiryFormatted),
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 color = SubRed,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.testTag("sub_expired_date"),
             )
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             stringResource(R.string.sub_expired_contact),
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             color = LocalTheme.current.colors.muted,
         )
         if (!statusMessage.isNullOrBlank()) {
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
             Text(
                 statusMessage,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 color = SubAmber,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0x26F59E0B))
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
                     .testTag("sub_expired_status_message"),
             )
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(16.dp))
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             DialogActionButton(
@@ -339,18 +341,18 @@ fun SubscriptionRenewedDialog(
         onDismiss = onOk,
         testTagName = "sub_renewed_dialog",
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
-                Modifier.size(56.dp).clip(CircleShape).background(SubGreenTint)
+                Modifier.size(42.dp).clip(CircleShape).background(SubGreenTint)
                     .border(2.dp, SubGreen.copy(alpha = 0.8f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                CheckmarkIcon(tint = SubGreen, modifier = Modifier.size(30.dp))
+                CheckmarkIcon(tint = SubGreen, modifier = Modifier.size(22.dp))
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     stringResource(R.string.sub_renewed_title),
-                    fontSize = 24.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
                     modifier = Modifier.testTag("sub_renewed_title"),
@@ -358,31 +360,31 @@ fun SubscriptionRenewedDialog(
                 PlaylistTag(notification.playlistName, null)
             }
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         Text(
             stringResource(
                 if (notification.kind == RenewalKind.EXTENDED) R.string.sub_renewed_extended
                 else R.string.sub_renewed_reactivated,
             ),
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             color = Color.White,
             modifier = Modifier.testTag("sub_renewed_message"),
         )
         notification.extensionLabel?.takeIf { it.isNotBlank() }?.let { duration ->
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(10.dp))
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(SubGreenTint)
-                    .border(1.dp, SubGreen.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                    .padding(vertical = 14.dp, horizontal = 20.dp),
+                    .border(1.dp, SubGreen.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                    .padding(vertical = 10.dp, horizontal = 14.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     duration,
-                    fontSize = 28.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = SubGreen,
                     textAlign = TextAlign.Center,
@@ -390,21 +392,21 @@ fun SubscriptionRenewedDialog(
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(10.dp))
         if (notification.kind == RenewalKind.EXTENDED) {
             if (prevFormatted != null) {
                 Text(
                     stringResource(R.string.sub_prev_expiry_line, prevFormatted),
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     color = LocalTheme.current.colors.muted,
                     modifier = Modifier.testTag("sub_renewed_prev_expiry"),
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(3.dp))
             }
             if (newFormatted != null) {
                 Text(
                     stringResource(R.string.sub_new_expiry_line, newFormatted),
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
                     modifier = Modifier.testTag("sub_renewed_new_expiry"),
@@ -413,20 +415,20 @@ fun SubscriptionRenewedDialog(
         } else if (newFormatted != null) {
             Text(
                 stringResource(R.string.sub_expiry_date_line, newFormatted),
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
                 modifier = Modifier.testTag("sub_renewed_new_expiry"),
             )
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             stringResource(R.string.sub_renewed_thanks),
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             color = LocalTheme.current.colors.muted,
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(16.dp))
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
@@ -452,7 +454,7 @@ private fun PlaylistTag(playlistName: String, username: String?) {
     if (label.isNotEmpty()) {
         Text(
             label,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             color = LocalTheme.current.colors.muted,
         )
     }
@@ -471,11 +473,14 @@ private fun SubscriptionDialogFrame(
     ) {
         Column(
             Modifier
-                .width(540.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .widthIn(max = 400.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
                 .background(DialogSurface)
-                .border(1.5.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
-                .padding(28.dp)
+                .border(1.5.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 18.dp)
                 .testTag(testTagName),
         ) {
             content()
@@ -510,16 +515,16 @@ private fun DialogActionButton(
                 .clip(RoundedCornerShape(10.dp))
                 .background(bg)
                 .border(1.dp, borderColor, RoundedCornerShape(10.dp))
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (busy) {
-                Spinner(size = 18.dp, color = fg)
+                Spinner(size = 16.dp, color = fg)
             }
             Text(
                 label,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = if (primary || focused) FontWeight.SemiBold else FontWeight.Medium,
                 color = fg,
             )
