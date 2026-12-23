@@ -13,6 +13,7 @@ import org.imdtv.iptvtv.data.db.MovieEntity
 import org.imdtv.iptvtv.data.db.SeriesEntity
 import org.imdtv.iptvtv.data.model.Category
 import org.imdtv.iptvtv.data.model.Kind
+import org.imdtv.iptvtv.data.source.CatalogueFetch
 import org.imdtv.iptvtv.data.source.LibraryPage
 import org.imdtv.iptvtv.data.source.PlaylistSource
 import android.util.Log
@@ -97,18 +98,29 @@ class CatalogueSync(
             onProgress("$what… ${n(done)}" + (total?.let { " of ${n(it)}" } ?: "") + (if (savedSoFar.isEmpty()) "" else " · $savedSoFar saved"))
         }
         onProgress("Downloading channels…")
-        val live = kind(Kind.LIVE, source::liveCategories) { cats -> syncLive(providerId, cats, source.liveChannels()) { d, t -> step(Kind.LIVE, "Saving channels", d, t, "") } }
+        val live = kind(Kind.LIVE, source::liveCategories) { cats ->
+            val fetched = source.fetchLiveChannels(cats)
+            syncLive(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial) { d, t ->
+                step(Kind.LIVE, "Saving channels", d, t, "")
+            }
+        }
         val liveSaved = if (live.items > 0) "${n(live.items)} channels" else ""
         onProgress("Downloading movies…" + if (liveSaved.isEmpty()) "" else " · $liveSaved saved")
         val vod = kind(Kind.MOVIE, source::vodCategories) { cats ->
             val lib = byLibrary(cats, { db.movieDao().byCategory(providerId) }, since, { it.remoteId }, { d, t -> step(Kind.MOVIE, "Downloading movies", d, t, liveSaved) }) { c, s, f -> source.moviesIn(c, s, f) }
-            syncMovies(providerId, cats, lib?.items ?: source.movies(), lib?.keep.orEmpty()) { d, t -> step(Kind.MOVIE, "Saving movies", d, t, liveSaved) }
+            val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchMovies(cats)
+            syncMovies(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial) { d, t ->
+                step(Kind.MOVIE, "Saving movies", d, t, liveSaved)
+            }
         }
         val vodSaved = listOf(liveSaved, if (vod.items > 0) "${n(vod.items)} movies" else "").filter { it.isNotEmpty() }.joinToString(", ")
         onProgress("Downloading series…" + if (vodSaved.isEmpty()) "" else " · $vodSaved saved")
         val ser = kind(Kind.SERIES, source::seriesCategories) { cats ->
             val lib = byLibrary(cats, { db.seriesDao().byCategory(providerId) }, since, { it.remoteId }, { d, t -> step(Kind.SERIES, "Downloading series", d, t, vodSaved) }) { c, s, f -> source.seriesIn(c, s, f) }
-            syncSeries(providerId, cats, lib?.items ?: source.series(), lib?.keep.orEmpty()) { d, t -> step(Kind.SERIES, "Saving series", d, t, vodSaved) }
+            val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchSeries(cats)
+            syncSeries(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial) { d, t ->
+                step(Kind.SERIES, "Saving series", d, t, vodSaved)
+            }
         }
         Kind.entries.forEach { if (!loads(it)) clear(providerId, it) } // switched off mid-sync; cheap when already empty
         val result = SyncResult(
@@ -175,7 +187,13 @@ class CatalogueSync(
     }
     private data class CatResult(val idByRemote: Map<String, Long>, val newlyHidden: Int, val visible: Int, val hidden: Int)
 
-    private suspend fun syncCategories(providerId: Long, kind: Kind, incoming: List<Category>): CatResult {
+    private suspend fun syncCategories(
+        providerId: Long,
+        kind: Kind,
+        incoming: List<Category>,
+        preserveExisting: Boolean = false,
+        keepRemoteIds: Set<String> = emptySet(),
+    ): CatResult {
         val dao = db.categoryDao()
         val hideRules = db.ruleDao().hideRules(providerId, kind).mapNotNull {
             runCatching { Regex(it.regex, RegexOption.IGNORE_CASE) }.getOrNull()
@@ -202,7 +220,10 @@ class CatalogueSync(
             }
         }
         dao.upsert(rows)
-        dao.deleteMissing(providerId, kind, unique.map { it.remoteId })
+        if (!preserveExisting) {
+            val retain = if (keepRemoteIds.isEmpty()) unique.map { it.remoteId } else (unique.map { it.remoteId } + keepRemoteIds).distinct()
+            dao.deleteMissing(providerId, kind, retain)
+        }
         val persistedCats = dao.byRemoteIds(providerId, kind)
         val hiddenCount = persistedCats.count { it.hidden }
         return CatResult(
@@ -215,10 +236,17 @@ class CatalogueSync(
 
     // No transaction around a whole kind (46k channels, 185k movies): new rows go in chunks, rows the provider changed
     // get a provider-columns-only update, unchanged rows aren't written at all, so user writes never wait long.
-    private suspend fun syncLive(providerId: Long, cats: List<Category>, channels: List<org.imdtv.iptvtv.data.model.Channel>, saved: (Int, Int) -> Unit = { _, _ -> }): KindResult {
+    private suspend fun syncLive(
+        providerId: Long,
+        cats: List<Category>,
+        channels: List<org.imdtv.iptvtv.data.model.Channel>,
+        keepCats: Set<String> = emptySet(),
+        preserveExisting: Boolean = false,
+        saved: (Int, Int) -> Unit = { _, _ -> },
+    ): KindResult {
         val unique = channels.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.LIVE, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.LIVE, allCats) }
+        val c = db.withTransaction { syncCategories(providerId, Kind.LIVE, allCats, preserveExisting, keepCats) }
         val dao = db.channelDao()
         val existing = dao.byProvider(providerId).associateBy { it.remoteId }
         val fresh = ArrayList<ChannelEntity>(); val changed = ArrayList<ChannelFromProvider>()
@@ -234,22 +262,36 @@ class CatalogueSync(
         val writes = fresh.size + changed.size
         fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
         changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
-        val keep = unique.mapTo(HashSet()) { it.remoteId }
-        existing.values.filter { it.remoteId !in keep }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
-            db.withTransaction { dao.unmergeFrom(ids); dao.deleteIds(ids); db.favouriteDao().deleteForItems(providerId, Kind.LIVE, ids) }
+        if (!preserveExisting) {
+            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
+            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
+                db.withTransaction { dao.unmergeFrom(ids); dao.deleteIds(ids); db.favouriteDao().deleteForItems(providerId, Kind.LIVE, ids) }
+            }
+        } else {
+            Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=LIVE (partial response; retained existing entries)")
         }
         ChannelMerge.applyAuto(db, providerId, mergeOptions()) // new duplicates join, gone ones leave
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=LIVE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${channels.size} itemsUnique=${unique.size} itemsPersisted=$persisted")
+        Log.i(TAG, "Persisted provider=$providerId kind=LIVE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${channels.size} itemsUnique=${unique.size} itemsPersisted=$persisted partial=$preserveExisting")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 
-    /** [keepCats]: categories whose stored titles not in [movies] stay (only their changes were fetched). */
-    private suspend fun syncMovies(providerId: Long, cats: List<Category>, movies: List<org.imdtv.iptvtv.data.model.Movie>, keepCats: Set<String> = emptySet(),
-                                   saved: (Int, Int) -> Unit = { _, _ -> }): KindResult {
+    /**
+     * [keepCats]: categories whose stored titles not in [movies] stay (unchanged media server libraries or protected categories).
+     * [preserveExisting]: true for partial/incomplete responses; skips all deletions of movies, categories, favourites, and progress.
+     */
+    private suspend fun syncMovies(
+        providerId: Long,
+        cats: List<Category>,
+        movies: List<org.imdtv.iptvtv.data.model.Movie>,
+        keepCats: Set<String> = emptySet(),
+        preserveExisting: Boolean = false,
+        saved: (Int, Int) -> Unit = { _, _ -> },
+    ): KindResult {
         val unique = movies.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.MOVIE, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats) }
+        val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats) }
         val dao = db.movieDao()
         val existing = dao.byProvider(providerId).associateBy { it.remoteId }
         val t = now()
@@ -267,25 +309,35 @@ class CatalogueSync(
         val writes = fresh.size + changed.size
         fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
         changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
-        val keep = unique.mapTo(HashSet()) { it.remoteId }
-        val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-        existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
-            db.withTransaction {
-                dao.deleteIds(ids)
-                db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
-                db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
+        if (!preserveExisting) {
+            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
+            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
+                db.withTransaction {
+                    dao.deleteIds(ids)
+                    db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                    db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                }
             }
+        } else {
+            Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted")
+        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted partial=$preserveExisting")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 
-    private suspend fun syncSeries(providerId: Long, cats: List<Category>, series: List<org.imdtv.iptvtv.data.model.Series>, keepCats: Set<String> = emptySet(),
-                                   saved: (Int, Int) -> Unit = { _, _ -> }): KindResult {
+    private suspend fun syncSeries(
+        providerId: Long,
+        cats: List<Category>,
+        series: List<org.imdtv.iptvtv.data.model.Series>,
+        keepCats: Set<String> = emptySet(),
+        preserveExisting: Boolean = false,
+        saved: (Int, Int) -> Unit = { _, _ -> },
+    ): KindResult {
         val unique = series.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.SERIES, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats) }
+        val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats) }
         val dao = db.seriesDao()
         val existing = dao.byProvider(providerId).associateBy { it.remoteId }
         val t = now()
@@ -302,17 +354,21 @@ class CatalogueSync(
         val writes = fresh.size + changed.size
         fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
         changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
-        val keep = unique.mapTo(HashSet()) { it.remoteId }
-        val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-        existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
-            db.withTransaction {
-                dao.deleteIds(ids)
-                db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
-                db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
+        if (!preserveExisting) {
+            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
+            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
+                db.withTransaction {
+                    dao.deleteIds(ids)
+                    db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
+                    db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
+                }
             }
+        } else {
+            Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted")
+        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted partial=$preserveExisting")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 }

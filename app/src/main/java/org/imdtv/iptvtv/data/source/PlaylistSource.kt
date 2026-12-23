@@ -22,6 +22,18 @@ interface PlaylistSource {
     suspend fun skipped(): Int = 0
 
     /**
+     * Category-aware fetches used by [org.imdtv.iptvtv.data.repo.CatalogueSync] so sources can avoid
+     * duplicate category requests and signal partial/incomplete responses that must not trigger
+     * destructive pruning of previously stored entries, favourites, or watch history.
+     */
+    suspend fun fetchLiveChannels(categories: List<Category>): CatalogueFetch<Channel> =
+        CatalogueFetch(liveChannels())
+    suspend fun fetchMovies(categories: List<Category>): CatalogueFetch<Movie> =
+        CatalogueFetch(movies())
+    suspend fun fetchSeries(categories: List<Category>): CatalogueFetch<Series> =
+        CatalogueFetch(series())
+
+    /**
      * Media servers: one library's (category's) titles, all of them or, with [since] (epoch ms), only those added or changed
      * since then. [fetched] gets (titles so far, the library's total or null). Null = not supported: sync uses movies().
      */
@@ -40,6 +52,19 @@ interface PlaylistSource {
     /** Media servers: subtitle files kept beside movie/episode [id] (not inside the video), for the player to side-load. */
     suspend fun subtitles(id: String): List<SideSubtitle> = emptyList()
 }
+
+/**
+ * Result of fetching a kind's items from a [PlaylistSource].
+ *
+ * When [partial] is true, the response was incomplete (for example, malformed records were skipped
+ * or one or more per-category fallback requests failed or were omitted due to bounds). Sync writes
+ * fresh/updated items without deleting previously stored items, favourites, or watch history.
+ */
+data class CatalogueFetch<T>(
+    val items: List<T>,
+    val partial: Boolean = false,
+    val keepCategories: Set<String> = emptySet(),
+)
 
 /** An external subtitle file: [url] may hold PASS_TOKEN (the player puts the login back); [language] ISO code or null. */
 data class SideSubtitle(val url: String, val mime: String, val language: String?, val label: String?)
