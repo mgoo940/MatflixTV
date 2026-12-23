@@ -272,6 +272,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val selectTab = { t: Tab ->
+                    if (t == Tab.LIVE) live.onEnterGuide()
                     if (t == Tab.MOVIES) vod.setKind(Kind.MOVIE)
                     if (t == Tab.SERIES) vod.setKind(Kind.SERIES)
                     app.selectTab(t)

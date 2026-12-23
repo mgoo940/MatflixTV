@@ -134,6 +134,9 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     val activeCollapsed = MutableStateFlow(false)
     /** The rail entry to open once the playlist switched to by [usePlaylistAt] has loaded its rail. */
     private var pendingEntryKey: String? = null
+    /** Tracks whether [entry] came from a temporary loading fallback, preferred default, or explicit selection. */
+    private var selectionOrigin = GuideSelectionOrigin.NONE
+    private var selectionProviderId: Long? = null
 
     /** Makes [providerId] the active playlist (as Settings › Use this playlist does) and opens its live category [categoryId]. */
     fun usePlaylistAt(providerId: Long, categoryId: Long?) {
@@ -311,33 +314,72 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             rail.filterNotNull().collect { list ->
                 val entries = list.map { it.entry }
                 val activeId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId ?: provider.value?.id
+                if (activeId != selectionProviderId) {
+                    selectionOrigin = GuideSelectionOrigin.NONE
+                    selectionProviderId = activeId
+                }
                 val currentSettings = c.settings.settings.first()
-                val activePlaying = playing?.takeIf { it.providerId == activeId && player.currentUrl != null }
+                val activePlaying = (previewingChannel.value ?: playing)?.takeIf { it.providerId == activeId && player.currentUrl != null }
                 val savedChannelKey = currentSettings.lastLiveEntryKey?.takeIf { activePlaying != null && currentSettings.lastLiveChannelId == activePlaying.id }
                 val savedGuideKey = activeId?.let { currentSettings.lastGuideCategories[it] }
                 val pending = pendingEntryKey
-                val resolved = resolveGuideEntry(
+                val resolved = resolveGuideEntryWithOrigin(
                     entries = entries,
                     pendingEntryKey = pending,
                     currentEntryKey = entry.value?.key,
+                    currentOrigin = selectionOrigin,
                     playingCategoryId = activePlaying?.categoryId,
                     savedChannelEntryKey = savedChannelKey,
                     savedGuideEntryKey = savedGuideKey,
                     parentalOn = currentSettings.parentalOn,
                 )
-                if (pending != null && resolved?.key == pending) {
+                if (pending != null && resolved.entry?.key == pending) {
                     pendingEntryKey = null
-                    persistGuideCategory(resolved)
+                    resolved.entry?.let(::persistGuideCategory)
                 }
-                entry.value = resolved
+                entry.value = resolved.entry
+                selectionOrigin = resolved.origin
+                selectionProviderId = activeId
             }
         }
+    }
+
+    /** Re-evaluates automatic initial guide selection against the completed rail without interrupting playback. */
+    fun onEnterGuide() {
+        if (selectionOrigin == GuideSelectionOrigin.EXPLICIT) return
+        if (previewingChannel.value != null) return
+        val list = rail.value ?: return
+        val entries = list.map { it.entry }
+        if (entries.isEmpty()) return
+        val activeId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId ?: provider.value?.id
+        val currentSettings = settings.value
+        val savedGuideKey = activeId?.let { currentSettings.lastGuideCategories[it] }
+        val pending = pendingEntryKey
+        val resolved = resolveGuideEntryWithOrigin(
+            entries = entries,
+            pendingEntryKey = pending,
+            currentEntryKey = entry.value?.key,
+            currentOrigin = if (activeId == selectionProviderId) selectionOrigin else GuideSelectionOrigin.NONE,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = savedGuideKey,
+            parentalOn = currentSettings.parentalOn,
+        )
+        if (pending != null && resolved.entry?.key == pending) {
+            pendingEntryKey = null
+            resolved.entry?.let(::persistGuideCategory)
+        }
+        entry.value = resolved.entry
+        selectionOrigin = resolved.origin
+        selectionProviderId = activeId
     }
 
     /** Before switching playlists: forget the old one's position so the guide opens the new one from the top. */
     fun resetForPlaylistSwitch() {
         // Entry null until the new rail arrives: keys such as "recent" exist in every playlist and would keep the old list.
         entry.value = null
+        selectionOrigin = GuideSelectionOrigin.NONE
+        selectionProviderId = null
         focused.value = null
         history.clear()
         guidePos = null
@@ -348,6 +390,8 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
 
     fun select(e: RailEntry) {
         if (e == RailEntry.CatchUp && entry.value != RailEntry.CatchUp) beforeCatchUp = entry.value
+        selectionOrigin = GuideSelectionOrigin.EXPLICIT
+        selectionProviderId = (e as? RailEntry.Provider)?.category?.providerId ?: provider.value?.id
         entry.value = e
         leavePast()
         persistGuideCategory(e)

@@ -46,9 +46,30 @@ internal fun ukSkyTvMatchTier(name: String): Int? = when (guideCategoryTokens(na
     else -> null
 }
 
+internal enum class GuideSelectionOrigin {
+    NONE,
+    AUTO_FALLBACK,
+    AUTO_PREFERRED,
+    EXPLICIT,
+}
+
+internal data class GuideResolution(
+    val entry: RailEntry?,
+    val origin: GuideSelectionOrigin,
+)
+
+private fun providerMatchTier(entry: RailEntry.Provider): Int? {
+    val tiers = listOfNotNull(
+        ukSkyTvMatchTier(entry.originalName),
+        ukSkyTvMatchTier(entry.category.name),
+    )
+    return tiers.minOrNull()
+}
+
 /**
  * Finds the preferred initial TV Guide category ("UK Sky TV") among visible, unlocked
  * provider categories for the active playlist without relying on hardcoded IDs or ordering.
+ * Considers both the original provider category name and the displayed (stripped/custom) name.
  */
 internal fun findPreferredGuideEntry(
     entries: List<RailEntry>,
@@ -57,18 +78,68 @@ internal fun findPreferredGuideEntry(
     val eligible = entries.filterIsInstance<RailEntry.Provider>().filter { entry ->
         !entry.category.hidden && !(parentalOn && entry.category.parentalLock)
     }
-    return eligible.firstOrNull { ukSkyTvMatchTier(it.category.name) == 1 }
-        ?: eligible.firstOrNull { ukSkyTvMatchTier(it.category.name) == 2 }
+    return eligible.firstOrNull { providerMatchTier(it) == 1 }
+        ?: eligible.firstOrNull { providerMatchTier(it) == 2 }
 }
 
 /**
- * Resolves which TV Guide category to display according to Matflix TV's priority order:
+ * Resolves which TV Guide category to display according to Matflix TV's priority order,
+ * tracking whether the result came from an explicit choice or an automatic fallback/default:
  * 1. Explicit category navigation request (e.g. switching playlist to a target category).
- * 2. Active in-memory category (preserving navigation across Home, VOD, Settings, fullscreen, or startOn/showInGuide).
+ * 2. Active explicit in-memory category (user selection, startOn/showInGuide, or restored preference).
  * 3. Active playing stream's category (never jumping away from an already-playing channel).
  * 4. Previously saved TV Guide category for the active playlist (persisted across app restarts).
- * 5. First normal TV Guide visit: preferred "UK Sky TV" category when available and unlocked.
- * 6. Standard fallback: first non-Catch-Up entry, or the first entry if only Catch-Up exists.
+ * 5. First normal TV Guide visit: preferred "UK Sky TV" category when available and unlocked
+ *    (superseding any temporary automatic fallback chosen while the playlist was still loading).
+ * 6. Existing automatic fallback if still present, or standard fallback (first non-Catch-Up entry).
+ */
+internal fun resolveGuideEntryWithOrigin(
+    entries: List<RailEntry>,
+    pendingEntryKey: String?,
+    currentEntryKey: String?,
+    currentOrigin: GuideSelectionOrigin,
+    playingCategoryId: Long?,
+    savedChannelEntryKey: String?,
+    savedGuideEntryKey: String?,
+    parentalOn: Boolean,
+): GuideResolution {
+    if (entries.isEmpty()) return GuideResolution(null, GuideSelectionOrigin.NONE)
+    pendingEntryKey?.let { key ->
+        entries.firstOrNull { it.key == key }?.let { return GuideResolution(it, GuideSelectionOrigin.EXPLICIT) }
+    }
+    if (currentOrigin == GuideSelectionOrigin.EXPLICIT) {
+        currentEntryKey?.let { key ->
+            entries.firstOrNull { it.key == key }?.let { return GuideResolution(it, GuideSelectionOrigin.EXPLICIT) }
+        }
+    }
+    if (playingCategoryId != null) {
+        savedChannelEntryKey?.let { key ->
+            entries.firstOrNull { it.key == key }?.let { return GuideResolution(it, GuideSelectionOrigin.EXPLICIT) }
+        }
+        entries.firstOrNull { it is RailEntry.Provider && it.category.id == playingCategoryId }
+            ?.let { return GuideResolution(it, GuideSelectionOrigin.EXPLICIT) }
+    }
+    savedGuideEntryKey?.let { key ->
+        entries.firstOrNull { it.key == key }?.let { return GuideResolution(it, GuideSelectionOrigin.EXPLICIT) }
+    }
+    findPreferredGuideEntry(entries, parentalOn)?.let {
+        return GuideResolution(it, GuideSelectionOrigin.AUTO_PREFERRED)
+    }
+    if (currentOrigin == GuideSelectionOrigin.AUTO_FALLBACK) {
+        currentEntryKey?.let { key ->
+            entries.firstOrNull { it.key == key }?.let { return GuideResolution(it, GuideSelectionOrigin.AUTO_FALLBACK) }
+        }
+    }
+    val fallback = entries.firstOrNull { it != RailEntry.CatchUp } ?: entries.firstOrNull()
+    return GuideResolution(
+        entry = fallback,
+        origin = if (fallback != null) GuideSelectionOrigin.AUTO_FALLBACK else GuideSelectionOrigin.NONE,
+    )
+}
+
+/**
+ * Convenience wrapper retaining compatibility for callers/tests where a non-null [currentEntryKey]
+ * represents an already-confirmed explicit category selection.
  */
 internal fun resolveGuideEntry(
     entries: List<RailEntry>,
@@ -78,22 +149,13 @@ internal fun resolveGuideEntry(
     savedChannelEntryKey: String?,
     savedGuideEntryKey: String?,
     parentalOn: Boolean,
-): RailEntry? {
-    pendingEntryKey?.let { key ->
-        entries.firstOrNull { it.key == key }?.let { return it }
-    }
-    currentEntryKey?.let { key ->
-        entries.firstOrNull { it.key == key }?.let { return it }
-    }
-    if (playingCategoryId != null) {
-        savedChannelEntryKey?.let { key ->
-            entries.firstOrNull { it.key == key }?.let { return it }
-        }
-        entries.firstOrNull { it is RailEntry.Provider && it.category.id == playingCategoryId }?.let { return it }
-    }
-    savedGuideEntryKey?.let { key ->
-        entries.firstOrNull { it.key == key }?.let { return it }
-    }
-    findPreferredGuideEntry(entries, parentalOn)?.let { return it }
-    return entries.firstOrNull { it != RailEntry.CatchUp } ?: entries.firstOrNull()
-}
+): RailEntry? = resolveGuideEntryWithOrigin(
+    entries = entries,
+    pendingEntryKey = pendingEntryKey,
+    currentEntryKey = currentEntryKey,
+    currentOrigin = if (currentEntryKey != null) GuideSelectionOrigin.EXPLICIT else GuideSelectionOrigin.NONE,
+    playingCategoryId = playingCategoryId,
+    savedChannelEntryKey = savedChannelEntryKey,
+    savedGuideEntryKey = savedGuideEntryKey,
+    parentalOn = parentalOn,
+).entry

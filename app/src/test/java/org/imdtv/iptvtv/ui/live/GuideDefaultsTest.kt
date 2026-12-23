@@ -280,4 +280,228 @@ class GuideDefaultsTest {
         assertFalse("English Series category must stay visible", seriesCats.getValue("s1").hidden)
         assertFalse("Spanish Series category must NOT be hidden by Live TV Match TV Language", seriesCats.getValue("s2").hidden)
     }
+
+    @Test
+    fun temporaryFallbackDuringIncrementalLoadingUpgradesToUkSkyTvWhenAvailable() {
+        val usa = cat(10, "USA | Entertainment")
+        val ukSkyTv = cat(13, "UK | SKY TV")
+        val ukNews = cat(14, "UK | News")
+
+        // Chunk 1: only USA channels have loaded so far -> temporary AUTO_FALLBACK.
+        val first = resolveGuideEntryWithOrigin(
+            entries = listOf(RailEntry.CatchUp, usa),
+            pendingEntryKey = null,
+            currentEntryKey = null,
+            currentOrigin = GuideSelectionOrigin.NONE,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = null,
+            parentalOn = false,
+        )
+        assertEquals("c10", first.entry?.key)
+        assertEquals(GuideSelectionOrigin.AUTO_FALLBACK, first.origin)
+
+        // Chunk 2: UK | SKY TV arrives -> supersedes temporary AUTO_FALLBACK.
+        val second = resolveGuideEntryWithOrigin(
+            entries = listOf(RailEntry.CatchUp, usa, ukSkyTv, ukNews),
+            pendingEntryKey = null,
+            currentEntryKey = first.entry?.key,
+            currentOrigin = first.origin,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = null,
+            parentalOn = false,
+        )
+        assertEquals("c13", second.entry?.key)
+        assertEquals(GuideSelectionOrigin.AUTO_PREFERRED, second.origin)
+    }
+
+    @Test
+    fun temporaryFallbackDuringIncrementalLoadingStillRestoresSavedCategoryWhenItArrives() {
+        val usa = cat(10, "USA | Entertainment")
+        val ukSkyTv = cat(13, "UK | SKY TV")
+        val ukNews = cat(14, "UK | News")
+
+        val first = resolveGuideEntryWithOrigin(
+            entries = listOf(usa),
+            pendingEntryKey = null,
+            currentEntryKey = null,
+            currentOrigin = GuideSelectionOrigin.NONE,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = "c14",
+            parentalOn = false,
+        )
+        assertEquals("c10", first.entry?.key)
+        assertEquals(GuideSelectionOrigin.AUTO_FALLBACK, first.origin)
+
+        val second = resolveGuideEntryWithOrigin(
+            entries = listOf(usa, ukSkyTv, ukNews),
+            pendingEntryKey = null,
+            currentEntryKey = first.entry?.key,
+            currentOrigin = first.origin,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = "c14",
+            parentalOn = false,
+        )
+        assertEquals("c14", second.entry?.key)
+        assertEquals(GuideSelectionOrigin.EXPLICIT, second.origin)
+    }
+
+    @Test
+    fun explicitSelectionIsPreservedWhenRailUpdatesEvenIfUkSkyTvExists() {
+        val usa = cat(10, "USA | Entertainment")
+        val ukSkyTv = cat(13, "UK | SKY TV")
+
+        val resolved = resolveGuideEntryWithOrigin(
+            entries = listOf(usa, ukSkyTv),
+            pendingEntryKey = null,
+            currentEntryKey = "c10",
+            currentOrigin = GuideSelectionOrigin.EXPLICIT,
+            playingCategoryId = null,
+            savedChannelEntryKey = null,
+            savedGuideEntryKey = "c10",
+            parentalOn = false,
+        )
+        assertEquals("c10", resolved.entry?.key)
+        assertEquals(GuideSelectionOrigin.EXPLICIT, resolved.origin)
+    }
+
+    @Test
+    fun strippedCategoryNameStillMatchesOriginalUkSkyTvNameThroughRailRepository() = runTest {
+        val providerId = db.providerDao().insert(
+            org.imdtv.iptvtv.data.db.ProviderEntity(
+                name = "Matflix TV",
+                type = org.imdtv.iptvtv.data.db.ProviderType.XTREAM,
+                url = "https://matflixtv.xyz",
+                username = "u",
+                password = "p",
+                userAgent = null,
+                streamFormat = org.imdtv.iptvtv.data.model.StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+                categoryStrip = "UK |",
+            )
+        )
+        db.categoryDao().upsert(
+            listOf(
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "usa", name = "USA | Entertainment", sortOrder = 0),
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "uksky", name = "UK | SKY TV", sortOrder = 1),
+            )
+        )
+        val cats = db.categoryDao().byRemoteIds(providerId, Kind.LIVE).associateBy { it.remoteId }
+        val usaId = cats.getValue("usa").id
+        val ukSkyId = cats.getValue("uksky").id
+        db.channelDao().upsert(
+            listOf(
+                org.imdtv.iptvtv.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = usaId, remoteId = "ch1",
+                    name = "USA One", logo = null, number = 1, tvgId = null, streamUrl = "http://example.com/1.ts",
+                ),
+                org.imdtv.iptvtv.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = ukSkyId, remoteId = "ch2",
+                    name = "Sky Showcase", logo = null, number = 2, tvgId = null, streamUrl = "http://example.com/2.ts",
+                ),
+            )
+        )
+
+        val items = org.imdtv.iptvtv.data.repo.RailRepository(db).rail(providerId).first { it.size == 2 }
+        val ukEntry = items.map { it.entry }.filterIsInstance<RailEntry.Provider>().first { it.category.id == ukSkyId }
+        assertEquals("SKY TV", ukEntry.category.name)
+        assertEquals("UK | SKY TV", ukEntry.originalName)
+
+        val preferred = findPreferredGuideEntry(items.map { it.entry }, parentalOn = false)
+        assertEquals("c$ukSkyId", preferred?.key)
+    }
+
+    @Test
+    fun liveViewModelFreshInstallIncrementalLoadSelectsUkSkyTvAndRespectsLaterUserChoice(): Unit = kotlinx.coroutines.runBlocking {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<org.imdtv.iptvtv.IptvApp>()
+        runCatching { androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().build()) }
+        val c = app.container
+        c.playerManager.stop()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { c.db.clearAllTables() }
+        c.settings.update { it.copy(lastGuideCategories = emptyMap(), lastLiveChannelId = null, lastLiveEntryKey = null, parentalOn = false) }
+
+        fun awaitMain(timeoutMs: Long = 5_000, condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!condition()) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (System.currentTimeMillis() >= deadline) break
+                Thread.sleep(10)
+            }
+            assertTrue("Timed out waiting for condition", condition())
+        }
+
+        val providerId = c.db.providerDao().insert(
+            org.imdtv.iptvtv.data.db.ProviderEntity(
+                name = "Matflix TV",
+                type = org.imdtv.iptvtv.data.db.ProviderType.XTREAM,
+                url = "https://matflixtv.xyz",
+                username = "u",
+                password = "p",
+                userAgent = null,
+                streamFormat = org.imdtv.iptvtv.data.model.StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+            )
+        )
+        c.providerRepository.setActive(providerId)
+        c.db.categoryDao().upsert(
+            listOf(
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "usa", name = "USA | Entertainment", sortOrder = 0),
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "uksky", name = "UK | SKY TV", sortOrder = 1),
+            )
+        )
+        val cats = c.db.categoryDao().byRemoteIds(providerId, Kind.LIVE).associateBy { it.remoteId }
+        val usaCatId = cats.getValue("usa").id
+        val ukSkyCatId = cats.getValue("uksky").id
+
+        val live = LiveViewModel(app)
+        try {
+            // Chunk 1: only USA channels are present initially while sync is still running.
+            c.db.channelDao().upsert(
+                listOf(
+                    org.imdtv.iptvtv.data.db.ChannelEntity(
+                        providerId = providerId, categoryId = usaCatId, remoteId = "u1",
+                        name = "USA Channel", logo = null, number = 1, tvgId = null, streamUrl = "http://127.0.0.1:9/u1.ts",
+                    )
+                )
+            )
+            awaitMain { live.entry.value?.key == "c$usaCatId" }
+            // Temporary fallback during loading must NOT be persisted as a user preference.
+            assertNull(c.settings.settings.first().lastGuideCategories[providerId])
+
+            // Chunk 2: UK | SKY TV channels finish loading.
+            c.db.channelDao().upsert(
+                listOf(
+                    org.imdtv.iptvtv.data.db.ChannelEntity(
+                        providerId = providerId, categoryId = ukSkyCatId, remoteId = "k1",
+                        name = "Sky Atlantic", logo = null, number = 2, tvgId = null, streamUrl = "http://127.0.0.1:9/k1.ts",
+                    )
+                )
+            )
+            awaitMain { live.entry.value?.key == "c$ukSkyCatId" }
+
+            // Entering guide from either Live tab or Home TV Guide shortcut keeps UK | SKY TV.
+            live.onEnterGuide()
+            assertEquals("c$ukSkyCatId", live.entry.value?.key)
+
+            // Intentional user selection persists and is respected on subsequent guide visits and restarts.
+            val usaEntry = live.rail.value.orEmpty().map { it.entry }.first { it.key == "c$usaCatId" }
+            live.select(usaEntry)
+            awaitMain { live.settings.value.lastGuideCategories[providerId] == "c$usaCatId" }
+            live.onEnterGuide()
+            assertEquals("c$usaCatId", live.entry.value?.key)
+
+            // Simulated app restart with a fresh LiveViewModel restores USA | Entertainment rather than forcing UK | SKY TV.
+            val restarted = LiveViewModel(app)
+            awaitMain { restarted.entry.value?.key == "c$usaCatId" }
+            restarted.onEnterGuide()
+            assertEquals("c$usaCatId", restarted.entry.value?.key)
+        } finally {
+            c.playerManager.stop()
+        }
+    }
 }

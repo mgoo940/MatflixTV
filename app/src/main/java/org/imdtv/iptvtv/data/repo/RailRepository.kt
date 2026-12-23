@@ -37,7 +37,10 @@ sealed interface RailEntry {
         override val title get() = genre.name
         override val titleRes get() = genre.titleRes
     }
-    data class Provider(val category: CategoryEntity) : RailEntry {
+    data class Provider(
+        val category: CategoryEntity,
+        val originalName: String = category.name,
+    ) : RailEntry {
         override val key get() = "c${category.id}"
         override val title get() = category.name.ifEmpty { "Uncategorised" }
         override val titleRes get() = if (category.name.isEmpty()) org.imdtv.iptvtv.R.string.live_uncategorised else 0
@@ -56,7 +59,13 @@ class RailRepository(private val db: AppDatabase, /** #190 Favourites per playli
     fun rail(providerId: Long, globalGroups: Boolean = false): Flow<List<RailItem>> = combine(
         db.providerDao().observe(providerId).map { parseStripList(it?.categoryStrip.orEmpty()) }.distinctUntilChanged(),
         railRaw(providerId, globalGroups),
-    ) { strip, items -> items.map { i -> (i.entry as? RailEntry.Provider)?.let { RailItem(RailEntry.Provider(it.category.cleaned(strip)), i.count) } ?: i } }
+    ) { strip, items ->
+        items.map { i ->
+            (i.entry as? RailEntry.Provider)?.let {
+                RailItem(RailEntry.Provider(it.category.cleaned(strip), originalName = it.category.name), i.count)
+            } ?: i
+        }
+    }
 
     private fun railRaw(providerId: Long, globalGroups: Boolean): Flow<List<RailItem>> = combine(
         combine(favourites(providerId), db.recentDao().observe(providerId), db.channelDao().observeCatchUpCount(providerId).distinctUntilChanged(), ::Triple),

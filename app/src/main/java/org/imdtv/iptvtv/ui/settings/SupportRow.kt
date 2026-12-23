@@ -1,39 +1,32 @@
 package org.imdtv.iptvtv.ui.settings
 
-import androidx.compose.ui.res.stringResource
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.Image
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.graphics.asImageBitmap
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.qrcode.QRCodeWriter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
-import org.imdtv.iptvtv.data.support.LogCollector
-import org.imdtv.iptvtv.data.support.LogServer
-import org.imdtv.iptvtv.data.support.lanAddress
-import org.imdtv.iptvtv.data.support.scrubLog
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.platform.LocalContext
-import kotlinx.coroutines.launch
-import org.imdtv.iptvtv.IptvApp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,53 +35,158 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.res.imageResource
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.tv.material3.Text
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.imdtv.iptvtv.BuildConfig
+import org.imdtv.iptvtv.IptvApp
 import org.imdtv.iptvtv.R
+import org.imdtv.iptvtv.data.support.LogCollector
+import org.imdtv.iptvtv.data.support.LogServer
+import org.imdtv.iptvtv.data.support.lanAddress
+import org.imdtv.iptvtv.data.support.scrubLog
 import org.imdtv.iptvtv.ui.MenuFrame
 import org.imdtv.iptvtv.ui.MenuItem
+import org.imdtv.iptvtv.ui.theme.LocalTheme
 
-const val SUPPORT_URL = "https://ko-fi.com/majorleeevil"
-const val SUPPORT_LABEL = "ko-fi.com/majorleeevil"
-const val WEBSITE_LABEL = "imd-tv.com"
-const val WEBSITE_URL = "https://$WEBSITE_LABEL/"
-const val SITE_LABEL = "majorleeevil.github.io/imd-tv"
-const val SITE_URL = "https://$SITE_LABEL/"
-const val CONTACT_EMAIL = "support@imd-tv.com"
+/** Installed application version metadata displayed dynamically in Settings › About. */
+data class AppVersionInfo(
+    val versionName: String,
+    val versionCode: Long,
+)
 
-/** Settings › About: version, website, source, licence, contact, and the quiet Support IMD TV entry. */
-@Composable
-fun AboutRows(first: Modifier) {
-    // Support IMD TV first (user, 15 Dec).
-    SettingsHeading(R.string.set_h_support, top = false)
-    QrRow(stringResource(R.string.set_b_support), stringResource(R.string.set_b_support_expl), null, R.drawable.support_qr, SUPPORT_LABEL, first)
-    SettingsHeading(R.string.app_name)
-    VersionRow(Modifier)
-    QrRow(stringResource(R.string.set_b_website), stringResource(R.string.set_b_website_expl), WEBSITE_LABEL, R.drawable.website_qr, WEBSITE_LABEL)
-    QrRow(stringResource(R.string.set_b_source), stringResource(R.string.set_b_source_expl), SITE_LABEL, R.drawable.site_qr, SITE_LABEL)
-    SettingRow(stringResource(R.string.set_b_licence), stringResource(R.string.set_b_licence_expl), "GPL-3.0") {}
-    SettingRow(stringResource(R.string.set_b_contact), stringResource(R.string.set_b_contact_expl), CONTACT_EMAIL) {}
-    SendLogsRow()
+/** Reads the installed version name and build number dynamically, falling back to [BuildConfig]. */
+internal fun readAppVersionInfo(ctx: Context): AppVersionInfo = runCatching {
+    val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+    val name = info.versionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+    val code = PackageInfoCompat.getLongVersionCode(info).takeIf { it > 0L } ?: BuildConfig.VERSION_CODE.toLong()
+    AppVersionInfo(versionName = name, versionCode = code)
+}.getOrElse {
+    AppVersionInfo(versionName = BuildConfig.VERSION_NAME, versionCode = BuildConfig.VERSION_CODE.toLong())
 }
 
-/** Version: OK opens the update prompt when there is one, else checks GitHub now. */
+/** Settings › About: Matflix TV brand header, dynamic version/build, Matflix TV Support, Send Logs and Open Source Licences. */
 @Composable
-private fun VersionRow(first: Modifier) {
-    val updater = (LocalContext.current.applicationContext as IptvApp).container.updater
-    val update by updater.available.collectAsState()
+fun AboutRows(first: Modifier) {
+    val ctx = LocalContext.current
+    val versionInfo = remember(ctx) { readAppVersionInfo(ctx) }
+    AboutBrandHeader(versionInfo)
+    VersionRow(versionInfo, first)
+    SettingsHeading(R.string.set_h_support)
+    SupportInfoRow(versionInfo)
+    SendLogsRow()
+    OpenSourceLicencesRow()
+}
+
+@Composable
+private fun AboutBrandHeader(versionInfo: AppVersionInfo) {
+    val ctx = LocalContext.current
+    val theme = LocalTheme.current.colors
+    val logoBitmap = remember(ctx) {
+        BitmapFactory.decodeResource(
+            ctx.resources,
+            R.drawable.logo,
+            BitmapFactory.Options().apply { inScaled = false },
+        )?.asImageBitmap()
+    }
+    val logoPainter = remember(logoBitmap) {
+        logoBitmap?.let { BitmapPainter(it, filterQuality = FilterQuality.High) }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0x18FFFFFF))
+            .border(1.dp, theme.accent.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .testTag("aboutBrandHeader"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Image(
+            painter = logoPainter ?: painterResource(R.drawable.logo),
+            contentDescription = stringResource(R.string.app_name),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .size(52.dp)
+                .testTag("aboutLogo"),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = stringResource(R.string.app_name),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                modifier = Modifier.testTag("aboutAppName"),
+            )
+            Text(
+                text = stringResource(R.string.set_b_about_tagline),
+                fontSize = 12.sp,
+                color = theme.muted,
+            )
+            Spacer(Modifier.height(1.dp))
+            Text(
+                text = stringResource(
+                    R.string.set_b_about_version_badge,
+                    versionInfo.versionName,
+                    versionInfo.versionCode,
+                ),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = theme.accent,
+                modifier = Modifier.testTag("aboutVersionBadge"),
+            )
+        }
+    }
+}
+
+/** Version: displays dynamic version and build number; checks updates only when auto-updates are enabled. */
+@Composable
+private fun VersionRow(versionInfo: AppVersionInfo, first: Modifier) {
+    val updater = (LocalContext.current.applicationContext as? IptvApp)?.container?.updater
+    val update = updater?.available?.collectAsState()?.value
     var checking by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val u = update
     val msgCheckFailed = stringResource(R.string.set_b_check_failed)
     val msgLatest = stringResource(R.string.set_b_latest)
-    SettingRow(stringResource(R.string.set_b_version), result ?: if (u != null) stringResource(R.string.set_b_version_available, u.version) else stringResource(R.string.set_b_version_check),
-        BuildConfig.VERSION_NAME, first, busy = checking) {
-        if (!org.imdtv.iptvtv.data.update.Updater.AUTO_UPDATES_ENABLED) return@SettingRow
+    val versionDisplay = stringResource(
+        R.string.set_b_about_version_build,
+        versionInfo.versionName,
+        versionInfo.versionCode,
+    )
+    SettingRow(
+        title = stringResource(R.string.set_b_version),
+        explanation = result ?: if (u != null && org.imdtv.iptvtv.data.update.Updater.AUTO_UPDATES_ENABLED) {
+            stringResource(R.string.set_b_version_available, u.version)
+        } else {
+            stringResource(R.string.set_b_about_version_expl)
+        },
+        value = versionDisplay,
+        modifier = first.testTag("aboutVersionRow"),
+        busy = checking,
+    ) {
+        if (!org.imdtv.iptvtv.data.update.Updater.AUTO_UPDATES_ENABLED || updater == null) return@SettingRow
         if (u != null) updater.prompt.value = true
         else if (!checking) scope.launch {
             checking = true
@@ -99,20 +197,59 @@ private fun VersionRow(first: Modifier) {
     }
 }
 
-/** A row whose OK shows a QR code for [label] (a TV has no browser) with the address written out. Never prompts. */
 @Composable
-private fun QrRow(title: String, explanation: String, value: String?, qr: Int, label: String, modifier: Modifier = Modifier) {
+private fun SupportInfoRow(versionInfo: AppVersionInfo) {
     var open by remember { mutableStateOf(false) }
-    SettingRow(title, explanation, value, modifier) { open = true }
-    if (open) MenuFrame(title, onDismiss = { open = false }) { first ->
-        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-            // The QR is drawn at 1 px per module: scale without smoothing or phones can't read it.
-            Image(ImageBitmap.imageResource(qr), contentDescription = stringResource(R.string.set_b_qr_for, label), filterQuality = FilterQuality.None,
-                modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White).padding(12.dp).size(200.dp))
+    SettingRow(
+        title = stringResource(R.string.set_b_about_support_title),
+        explanation = stringResource(R.string.set_b_about_support_expl),
+        value = "›",
+        modifier = Modifier.testTag("aboutSupportRow"),
+    ) { open = true }
+    if (open) {
+        MenuFrame(stringResource(R.string.set_b_about_support_title), onDismiss = { open = false }) { first ->
+            Text(
+                text = stringResource(
+                    R.string.set_b_about_support_dialog_body,
+                    versionInfo.versionName,
+                    versionInfo.versionCode,
+                ),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = Color.White,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .testTag("aboutSupportDialog"),
+            )
+            MenuItem(stringResource(R.string.set_b_close), Modifier.focusRequester(first)) { open = false }
         }
-        Text(stringResource(R.string.set_b_scan_visit, label), fontSize = 15.sp, color = Color.White, textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
-        MenuItem(stringResource(R.string.set_b_close), Modifier.focusRequester(first)) { open = false }
+    }
+}
+
+@Composable
+private fun OpenSourceLicencesRow() {
+    var open by remember { mutableStateOf(false) }
+    SettingRow(
+        title = stringResource(R.string.set_b_about_licences_title),
+        explanation = stringResource(R.string.set_b_about_licences_expl),
+        value = stringResource(R.string.set_b_about_licences_value),
+        modifier = Modifier.testTag("aboutLicencesRow"),
+    ) { open = true }
+    if (open) {
+        MenuFrame(stringResource(R.string.set_b_about_licences_title), onDismiss = { open = false }) { first ->
+            Text(
+                text = stringResource(R.string.set_b_about_licences_body),
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = Color.White,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .testTag("aboutLicencesDialog"),
+            )
+            MenuItem(stringResource(R.string.set_b_close), Modifier.focusRequester(first)) { open = false }
+        }
     }
 }
 
@@ -159,7 +296,7 @@ fun PhoneFormQr(path: String, title: String, types: List<String>, type: String, 
     // Under the last row of a settings page it opened below the screen's edge, and nothing in it takes focus to scroll there (#199).
     val view = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
     LaunchedEffect(qr != null) { if (qr != null) { androidx.compose.runtime.withFrameNanos { }; view.bringIntoView() } }
-    androidx.compose.foundation.layout.Column(modifier.bringIntoViewRequester(view), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(modifier.bringIntoViewRequester(view), horizontalAlignment = Alignment.CenterHorizontally) {
         val img = qr
         if (img != null) Image(img, contentDescription = stringResource(R.string.set_b_use_phone), filterQuality = FilterQuality.None,
             modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White).padding(10.dp).size(170.dp))
@@ -175,7 +312,12 @@ fun PhoneFormQr(path: String, title: String, types: List<String>, type: String, 
 @Composable
 private fun SendLogsRow() {
     var open by remember { mutableStateOf(false) }
-    SettingRow(stringResource(R.string.set_b_send_logs), stringResource(R.string.set_b_send_logs_expl), null) { open = true }
+    SettingRow(
+        title = stringResource(R.string.set_b_send_logs),
+        explanation = stringResource(R.string.set_b_send_logs_expl),
+        value = null,
+        modifier = Modifier.testTag("aboutSendLogsRow"),
+    ) { open = true }
     if (open) SendLogsPage { open = false }
 }
 
@@ -184,7 +326,7 @@ private val EXIT_REASONS = listOf("unknown", "exited", "killed", "low memory", "
     "other", "frozen", "package state change", "package updated")
 
 /** Install and update times, and (Android 11+) why the last runs ended: tells a reinstall, a data clear or a crash apart. */
-internal fun installHistory(ctx: android.content.Context): String = runCatching {
+internal fun installHistory(ctx: Context): String = runCatching {
     val f = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT)
     val p = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
     val s = StringBuilder("Installed: ${f.format(p.firstInstallTime)}, updated: ${f.format(p.lastUpdateTime)}\n")
@@ -201,7 +343,7 @@ internal fun installHistory(ctx: android.content.Context): String = runCatching 
 @Composable
 fun SendLogsPage(extraSecrets: List<String> = emptyList(), onClose: () -> Unit) {
     val ctx = LocalContext.current
-    val app = ctx.applicationContext as IptvApp
+    val app = ctx.applicationContext as? IptvApp
     var server by remember { mutableStateOf<LogServer?>(null) }
     var qr by remember { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -209,10 +351,11 @@ fun SendLogsPage(extraSecrets: List<String> = emptyList(), onClose: () -> Unit) 
         val s = withContext(Dispatchers.IO) {
             runCatching {
                 val addr = lanAddress() ?: return@runCatching null
-                val c = app.container
+                val c = app?.container ?: return@runCatching null
                 val providers = c.db.providerDao().all()
                 val (prev, cur) = LogCollector.read(ctx)
-                val header = "Matflix TV ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n" +
+                val versionInfo = readAppVersionInfo(ctx)
+                val header = "Matflix TV ${versionInfo.versionName} (${versionInfo.versionCode})\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n" +
                     // Guide layout reports (multi-line names, email 11 Dec) depend on these.
                     ctx.resources.configuration.let { "Screen: ${it.screenWidthDp}x${it.screenHeightDp} dp, ${it.densityDpi} dpi, font ${it.fontScale}\n" } +
                     "Theme: ${c.settings.settings.first().theme}\nPlaylists: ${providers.size} ${providers.map { it.type }}\n" +
@@ -238,7 +381,7 @@ fun SendLogsPage(extraSecrets: List<String> = emptyList(), onClose: () -> Unit) 
                 modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White).padding(12.dp).size(200.dp))
         }
         Text(when {
-            img != null -> stringResource(R.string.set_b_log_ready, server?.url ?: "", CONTACT_EMAIL)
+            img != null -> stringResource(R.string.set_b_about_log_ready, server?.url ?: "")
             failed -> stringResource(R.string.set_b_log_no_net)
             else -> stringResource(R.string.set_b_log_preparing)
         }, fontSize = 15.sp, color = Color.White, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
