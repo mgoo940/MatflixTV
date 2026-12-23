@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Ετικέτα LIVE στην προεπισκόπηση</string>
+    <string name="set_b_live_badge_expl">Η κόκκινη ετικέτα LIVE πάνω από την εικόνα προεπισκόπησης του οδηγού TV</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Αρχική</string>
+    <string name="q_menu_guide">Οδηγός TV</string>
+    <string name="q_menu_catchup">Catch-up TV</string>
+    <string name="q_home_movies">Συνέχεια ταινιών</string>
+    <string name="q_home_series">Συνέχεια σειρών</string>
+    <string name="q_home_channels">Πρόσφατα κανάλια</string>
+    <string name="q_home_empty">Δεν υπάρχει τίποτα ακόμα. Τα κανάλια, οι ταινίες και οι σειρές που βλέπετε εμφανίζονται εδώ.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

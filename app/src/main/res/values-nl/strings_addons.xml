@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB-beoordelingen</string>
+    <string name="addons_tmdb_on_expl">Toont de TMDB-score van elke film en serie op de pagina. Heeft je eigen gratis TMDB-sleutel nodig.</string>
+    <string name="addons_tmdb_key">TMDB API-sleutel</string>
+    <string name="addons_tmdb_key_expl">De API-sleutel of het API-leestoken van themoviedb.org › Instellingen › API (gratis account).</string>
+    <string name="addons_tmdb_status">Sleutelstatus</string>
+    <string name="addons_tmdb_notice">OK controleert opnieuw. Dit product gebruikt de TMDB API, maar wordt niet goedgekeurd of gecertificeerd door TMDB.</string>
+    <string name="addons_tmdb_checking">Controleren…</string>
+    <string name="addons_tmdb_works">Verbonden</string>
+    <string name="addons_tmdb_refused">Ongeldige sleutel</string>
+    <string name="addons_tmdb_busy">Te veel verzoeken, probeer het later opnieuw</string>
+    <string name="addons_tmdb_offline">TMDB is niet bereikbaar</string>
+</resources>

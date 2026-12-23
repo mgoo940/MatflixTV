@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">Οι ρυθμίσεις πρόσβασης δικτύου του Dispatcharr μπλοκάρουν αυτή την τηλεόραση (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">Ο διακομιστής Dispatcharr απέρριψε το κλειδί API</string>
+    <string name="dis_no_recordings">Αυτός ο χρήστης Dispatcharr δεν επιτρέπεται να διαχειρίζεται εγγραφές</string>
+    <string name="dis_unreachable">Δεν είναι δυνατή η σύνδεση με τον διακομιστή Dispatcharr</string>
+    <string name="dis_key_hint">Απαιτείται για εγγραφές στον διακομιστή. Δημιουργήστε ένα στο Dispatcharr: ο χρήστης σας › API key.</string>
+    <string name="dis_ready">Έτοιμο: αυτός ο διακομιστής καταγράφει τα κανάλια αυτής της λίστας. Τα κανάλια άλλων λιστών καταγράφονται σε αυτή τη συσκευή.</string>
+    <string name="dis_box_records">Οι εγγραφές αυτής της λίστας γίνονται σε αυτή τη συσκευή. Προσθέστε ένα κλειδί API για εγγραφή στον διακομιστή</string>
+    <string name="dis_gone">Αυτή η εγγραφή δεν υπάρχει πλέον στον διακομιστή</string>
+    <string name="dis_stopped_server">Διακόπηκε στον διακομιστή</string>
+    <string name="dis_failed_server">Απέτυχε στον διακομιστή</string>
+    <string name="dis_save_anyway">Αποθήκευση ούτως ή άλλως</string>
+    <string name="dis_api_key">Κλειδί API (προαιρετικό)</string>
+</resources>

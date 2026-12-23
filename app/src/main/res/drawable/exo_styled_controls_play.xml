@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Replaces media3's filled-disc play icon in the movie player: the plain one Live TV's round buttons use (user, 21 Dec). -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/exo_icon_play" android:inset="0dp" />

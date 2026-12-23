@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB puanları</string>
+    <string name="addons_tmdb_on_expl">Her film ve dizinin TMDB puanını sayfasında gösterir. Kendi ücretsiz TMDB anahtarını gerektirir.</string>
+    <string name="addons_tmdb_key">TMDB API anahtarı</string>
+    <string name="addons_tmdb_key_expl">themoviedb.org › Ayarlar › API adresindeki API anahtarı veya API okuma erişim belirteci (ücretsiz hesap).</string>
+    <string name="addons_tmdb_status">Anahtar durumu</string>
+    <string name="addons_tmdb_notice">OK yeniden kontrol eder. Bu ürün TMDB API\'sini kullanır ancak TMDB tarafından onaylanmamış veya sertifikalandırılmamıştır.</string>
+    <string name="addons_tmdb_checking">Kontrol ediliyor…</string>
+    <string name="addons_tmdb_works">Bağlandı</string>
+    <string name="addons_tmdb_refused">Geçersiz anahtar</string>
+    <string name="addons_tmdb_busy">Çok fazla istek var, daha sonra deneyin</string>
+    <string name="addons_tmdb_offline">TMDB\'ye ulaşılamıyor</string>
+</resources>

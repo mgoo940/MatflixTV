@@ -1,0 +1,104 @@
+name: Build Test APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build (optional; leave blank to build the branch selected in the "Use workflow from" dropdown above)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-apk:
+    name: Build Matflix TV Test APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Android SDK 35 and build tools
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Ensure debug signing keystore is available
+        run: |
+          if [ -f "debug.keystore" ]; then
+            echo "Using existing debug.keystore."
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64."
+            base64 -d debug.keystore.base64 > debug.keystore
+          else
+            echo "Generating new debug.keystore compatible with debugConfig."
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        id: build
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon :app:assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Report compilation errors on failure
+        if: failure()
+        run: |
+          echo "### Build Test APK Failed" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build.log ]; then
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            if grep -E "^(e: |FAILURE:|> Task .* FAILED|.*error:|Caused by:)" build.log > build_errors.log; then
+              tail -n 80 build_errors.log >> "$GITHUB_STEP_SUMMARY"
+            else
+              tail -n 80 build.log >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "::error::Debug APK compilation failed. Review the Build Debug APK step log and workflow summary for details."
+
+      - name: Prepare renamed APK artifact
+        run: |
+          apk_path="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$apk_path" ]; then
+            echo "::error::Expected compiled APK not found at $apk_path"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk_path" dist/Matflix-TV-Test.apk
+          ls -lh dist/Matflix-TV-Test.apk
+
+      - name: Upload Matflix-TV-Test-APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Matflix-TV-Test-APK
+          path: dist/Matflix-TV-Test.apk
+          retention-days: 30
+          if-no-files-found: error

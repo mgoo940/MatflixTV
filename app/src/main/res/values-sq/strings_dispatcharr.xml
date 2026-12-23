@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">Cilësimet e aksesit në rrjet të Dispatcharr e bllokojnë këtë TV (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">Serveri Dispatcharr e refuzoi çelësin API</string>
+    <string name="dis_no_recordings">Ky përdorues i Dispatcharr nuk lejohet të menaxhojë regjistrime</string>
+    <string name="dis_unreachable">Serveri Dispatcharr nuk mund të arrihet</string>
+    <string name="dis_key_hint">Duhet për regjistrime në server. Krijoni një në Dispatcharr: përdoruesi juaj › API key.</string>
+    <string name="dis_ready">Gati: ky server regjistron kanalet e kësaj liste. Kanalet e listave të tjera regjistrohen në këtë pajisje.</string>
+    <string name="dis_box_records">Regjistrimet e kësaj liste bëhen në këtë pajisje. Shtoni një çelës API për të regjistruar në server</string>
+    <string name="dis_gone">Ky regjistrim nuk është më në server</string>
+    <string name="dis_stopped_server">U ndal në server</string>
+    <string name="dis_failed_server">Dështoi në server</string>
+    <string name="dis_save_anyway">Ruaje gjithsesi</string>
+    <string name="dis_api_key">Çelësi API (opsional)</string>
+</resources>

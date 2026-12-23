@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">Note TMDB</string>
+    <string name="addons_tmdb_on_expl">Afișează scorul TMDB al fiecărui film și serial pe pagina lui. Necesită propria ta cheie TMDB gratuită.</string>
+    <string name="addons_tmdb_key">Cheie API TMDB</string>
+    <string name="addons_tmdb_key_expl">Cheia API sau tokenul de acces API de citire de la themoviedb.org › Setări › API (cont gratuit).</string>
+    <string name="addons_tmdb_status">Starea cheii</string>
+    <string name="addons_tmdb_notice">OK verifică din nou. Acest produs folosește API-ul TMDB, dar nu este aprobat sau certificat de TMDB.</string>
+    <string name="addons_tmdb_checking">Se verifică…</string>
+    <string name="addons_tmdb_works">Conectat</string>
+    <string name="addons_tmdb_refused">Cheie invalidă</string>
+    <string name="addons_tmdb_busy">Prea multe cereri, încearcă mai târziu</string>
+    <string name="addons_tmdb_offline">Nu se poate contacta TMDB</string>
+</resources>

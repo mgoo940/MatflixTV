@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="rec_player_buttons">プレーヤーの録画ボタン</string>
+    <string name="rec_player_buttons_expl">ライブプレーヤーの「録画」と「録画停止」。オフにするとボタンだけが隠れます。番組表からの録画とキャッチアップのダウンロードはそのまま使えます。</string>
+</resources>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Znacznik LIVE w podglądzie</string>
+    <string name="set_b_live_badge_expl">Czerwony znacznik LIVE na obrazie podglądu w przewodniku TV</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Start</string>
+    <string name="q_menu_guide">Przewodnik TV</string>
+    <string name="q_menu_catchup">TV wstecz</string>
+    <string name="q_home_movies">Kontynuuj filmy</string>
+    <string name="q_home_series">Kontynuuj seriale</string>
+    <string name="q_home_channels">Ostatnie kanały</string>
+    <string name="q_home_empty">Na razie nic tu nie ma. Oglądane kanały, filmy i seriale pojawią się tutaj.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

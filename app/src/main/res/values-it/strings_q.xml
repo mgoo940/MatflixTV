@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Etichetta LIVE nell\'anteprima</string>
+    <string name="set_b_live_badge_expl">L\'etichetta rossa LIVE sull\'immagine di anteprima della guida TV</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Home</string>
+    <string name="q_menu_guide">Guida TV</string>
+    <string name="q_menu_catchup">TV Catch-up</string>
+    <string name="q_home_movies">Continua a guardare i film</string>
+    <string name="q_home_series">Continua a guardare le serie</string>
+    <string name="q_home_channels">Canali recenti</string>
+    <string name="q_home_empty">Ancora niente. I canali, i film e le serie che guardi compaiono qui.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

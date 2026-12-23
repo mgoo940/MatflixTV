@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">Βαθμολογίες TMDB</string>
+    <string name="addons_tmdb_on_expl">Εμφανίζει τη βαθμολογία TMDB κάθε ταινίας και σειράς στη σελίδα της. Χρειάζεται ένα δικό σας δωρεάν κλειδί TMDB.</string>
+    <string name="addons_tmdb_key">Κλειδί API TMDB</string>
+    <string name="addons_tmdb_key_expl">Το κλειδί API ή το διακριτικό ανάγνωσης API από το themoviedb.org › Ρυθμίσεις › API (δωρεάν λογαριασμός).</string>
+    <string name="addons_tmdb_status">Κατάσταση κλειδιού</string>
+    <string name="addons_tmdb_notice">Το OK ελέγχει ξανά. Αυτό το προϊόν χρησιμοποιεί το API του TMDB, αλλά δεν εγκρίνεται ούτε πιστοποιείται από το TMDB.</string>
+    <string name="addons_tmdb_checking">Έλεγχος…</string>
+    <string name="addons_tmdb_works">Συνδέθηκε</string>
+    <string name="addons_tmdb_refused">Μη έγκυρο κλειδί</string>
+    <string name="addons_tmdb_busy">Πολλά αιτήματα, δοκιμάστε αργότερα</string>
+    <string name="addons_tmdb_offline">Δεν είναι δυνατή η σύνδεση με το TMDB</string>
+</resources>

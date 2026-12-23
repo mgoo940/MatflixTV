@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">Classificações TMDB</string>
+    <string name="addons_tmdb_on_expl">Mostra a classificação TMDB de cada filme e série na respetiva página. Precisa da sua própria chave TMDB gratuita.</string>
+    <string name="addons_tmdb_key">Chave da API TMDB</string>
+    <string name="addons_tmdb_key_expl">A chave da API ou o token de acesso de leitura da API em themoviedb.org › Definições › API (conta gratuita).</string>
+    <string name="addons_tmdb_status">Estado da chave</string>
+    <string name="addons_tmdb_notice">OK volta a verificar. Este produto utiliza a API TMDB, mas não é aprovado nem certificado pela TMDB.</string>
+    <string name="addons_tmdb_checking">A verificar…</string>
+    <string name="addons_tmdb_works">Conectado</string>
+    <string name="addons_tmdb_refused">Chave inválida</string>
+    <string name="addons_tmdb_busy">Demasiados pedidos, tente mais tarde</string>
+    <string name="addons_tmdb_offline">Não é possível contactar a TMDB</string>
+</resources>

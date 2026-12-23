@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB-betyg</string>
+    <string name="addons_tmdb_on_expl">Visar varje films och series TMDB-betyg på dess sida. Kräver en egen gratis TMDB-nyckel.</string>
+    <string name="addons_tmdb_key">TMDB API-nyckel</string>
+    <string name="addons_tmdb_key_expl">API-nyckeln eller API-läsåtkomsttoken från themoviedb.org › Inställningar › API (gratis konto).</string>
+    <string name="addons_tmdb_status">Nyckelstatus</string>
+    <string name="addons_tmdb_notice">OK kontrollerar igen. Den här produkten använder TMDB API men är varken godkänd eller certifierad av TMDB.</string>
+    <string name="addons_tmdb_checking">Kontrollerar…</string>
+    <string name="addons_tmdb_works">Ansluten</string>
+    <string name="addons_tmdb_refused">Ogiltig nyckel</string>
+    <string name="addons_tmdb_busy">För många förfrågningar, försök igen senare</string>
+    <string name="addons_tmdb_offline">Kan inte nå TMDB</string>
+</resources>

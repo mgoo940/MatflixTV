@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Önizlemede LIVE etiketi</string>
+    <string name="set_b_live_badge_expl">TV rehberindeki önizleme resminin üzerindeki kırmızı LIVE etiketi</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Ana sayfa</string>
+    <string name="q_menu_guide">TV Rehberi</string>
+    <string name="q_menu_catchup">Geri izleme TV</string>
+    <string name="q_home_movies">Filmlere devam et</string>
+    <string name="q_home_series">Dizilere devam et</string>
+    <string name="q_home_channels">Son kanallar</string>
+    <string name="q_home_empty">Burada henüz bir şey yok. İzlediğiniz kanallar, filmler ve diziler burada görünür.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

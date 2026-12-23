@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Eticheta LIVE din previzualizare</string>
+    <string name="set_b_live_badge_expl">Eticheta roșie LIVE de pe imaginea de previzualizare a ghidului TV</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Acasă</string>
+    <string name="q_menu_guide">Ghid TV</string>
+    <string name="q_menu_catchup">TV Catch-up</string>
+    <string name="q_home_movies">Continuă filmele</string>
+    <string name="q_home_series">Continuă serialele</string>
+    <string name="q_home_channels">Canale recente</string>
+    <string name="q_home_empty">Nimic încă. Canalele, filmele și serialele pe care le vizionezi apar aici.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

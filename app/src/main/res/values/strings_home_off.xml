@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Home Page</string>
+    <string name="home_page_on_expl">Off: no Home tab, and the app opens on Live TV.</string>
+    <string name="home_tv_guide_title">TV Guide</string>
+    <string name="home_tv_guide_view_all">View all</string>
+    <string name="home_tv_guide_desc">Browse all live channels and programmes</string>
+</resources>

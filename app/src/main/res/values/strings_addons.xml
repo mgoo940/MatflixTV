@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB Ratings</string>
+    <string name="addons_tmdb_on_expl">Shows each movie\'s and series\' TMDB score on its poster and page. Needs your own free TMDB key.</string>
+    <string name="addons_tmdb_key">TMDB API Key</string>
+    <string name="addons_tmdb_key_expl">The API key or the API read access token from themoviedb.org › Settings › API (free account).</string>
+    <string name="addons_tmdb_status">Key Status</string>
+    <string name="addons_tmdb_notice">OK checks again. This product uses the TMDB API but is not endorsed or certified by TMDB.</string>
+    <string name="addons_tmdb_checking">Checking…</string>
+    <string name="addons_tmdb_works">Connected</string>
+    <string name="addons_tmdb_refused">Key Invalid</string>
+    <string name="addons_tmdb_busy">Too many requests, try later</string>
+    <string name="addons_tmdb_offline">Can\'t reach TMDB</string>
+</resources>

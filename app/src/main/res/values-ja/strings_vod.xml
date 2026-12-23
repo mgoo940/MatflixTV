@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navigation labels (XMB, Xcube) -->
+    <string name="vod_nav_search">検索</string>
+    <string name="vod_nav_live">ライブTV</string>
+    <string name="vod_nav_movies">映画</string>
+    <string name="vod_nav_series">シリーズ</string>
+    <string name="vod_nav_recordings">録画</string>
+    <string name="vod_nav_settings">設定</string>
+
+    <!-- Retro -->
+    <string name="vod_retro_tab_search">検索</string>
+    <string name="vod_retro_tab_guide">番組表</string>
+    <string name="vod_retro_tab_movies">映画</string>
+    <string name="vod_retro_tab_series">シリーズ</string>
+    <string name="vod_retro_tab_recordings">録画</string>
+    <string name="vod_retro_tab_settings">設定</string>
+    <string name="vod_retro_more">その他…</string>
+    <string name="vod_retro_back">戻る</string>
+    <string name="vod_retro_press">""</string>
+    <string name="vod_retro_select">選択</string>
+    <string name="vod_retro_to_view">"で表示"</string>
+
+    <!-- Xcube -->
+    <string name="vod_xcube_blade_search">検索</string>
+    <string name="vod_xcube_blade_live">ライブTV</string>
+    <string name="vod_xcube_blade_movies">映画</string>
+    <string name="vod_xcube_blade_series">シリーズ</string>
+    <string name="vod_xcube_blade_recordings">録画</string>
+    <string name="vod_xcube_blade_settings">設定</string>
+    <string name="vod_xcube_back">↩ 戻る</string>
+    <string name="vod_xcube_select_ok">OKで選択</string>
+    <string name="vod_xcube_blades">◀ ブレード ▶</string>
+
+    <!-- Shared -->
+    <string name="vod_uncategorised">未分類</string>
+    <string name="vod_live_categories_hidden">すべてのライブカテゴリが非表示です。設定 › チャンネルとカテゴリで再表示できます。</string>
+    <string name="vod_all">すべて</string>
+    <string name="vod_all_movies">すべての映画</string>
+    <string name="vod_all_series">すべてのシリーズ</string>
+    <string name="vod_search_in">%1$sを検索…</string>
+    <string name="vod_no_matches">一致するものがありません</string>
+    <string name="vod_nothing_here">何もありません</string>
+    <string name="vod_no_channels">チャンネルがありません</string>
+    <string name="vod_no_guide_info">番組表の情報がありません</string>
+    <string name="vod_next_programme">次: %1$s %2$s</string>
+    <string name="vod_now_programme">現在: %1$s %2$s–%3$s</string>
+    <string name="vod_cancel">キャンセル</string>
+    <string name="vod_ok">OK</string>
+    <string name="vod_minutes_short">%1$d分</string>
+    <string name="vod_hours_short">%1$d時間</string>
+    <string name="vod_hours_minutes_short">%1$d時間%2$d分</string>
+
+    <!-- Search -->
+    <string name="vod_search_hint">チャンネル、映画、シリーズを検索</string>
+    <string name="vod_search_prompt">名前の一部を入力または音声入力</string>
+    <string name="vod_search_channels">チャンネル</string>
+    <string name="vod_search_movies">映画</string>
+    <string name="vod_search_series">シリーズ</string>
+    <string name="vod_search_no_channels">チャンネルが見つかりません</string>
+    <string name="vod_search_no_movies">映画が見つかりません</string>
+    <string name="vod_search_no_series">シリーズが見つかりません</string>
+    <string name="vod_search_none_found">見つかりません</string>
+    <string name="vod_search_count_of">%1$d/%2$d</string>
+    <string name="vod_search_heading">"%1$s  %2$s"</string>
+    <string name="vod_xmb_search">検索…</string>
+    <string name="vod_xmb_search_query">検索: %1$s</string>
+    <string name="vod_xmb_search_section">%1$s (%2$s)</string>
+    <string name="vod_xmb_no_recordings">録画はまだありません。ライブTVでチャンネルのOKを長押しすると録画できます。</string>
+
+    <!-- Movies and series -->
+    <string name="vod_continue_watching">続きを見る</string>
+    <string name="vod_updating_movies">映画を更新中…</string>
+    <string name="vod_updating_series">シリーズを更新中…</string>
+    <string name="vod_category">カテゴリ</string>
+    <string name="vod_category_pill">◀ %1$s</string>
+    <string name="vod_favourites_row">★ お気に入り</string>
+    <string name="vod_categories_header">カテゴリ</string>
+    <string name="vod_director">監督: %1$s</string>
+    <string name="vod_cast">出演: %1$s</string>
+    <string name="vod_btn_resume_from">"▶  %1$sから再開"</string>
+    <string name="vod_btn_from_start">"↺  最初から"</string>
+    <string name="vod_btn_play">"▶  再生"</string>
+    <string name="vod_btn_choose_source">ソースを選択</string>
+    <string name="vod_btn_favourited">"★  お気に入り登録済み"</string>
+    <string name="vod_btn_favourite">"☆  お気に入り"</string>
+    <string name="vod_btn_watched">"✓  視聴済み"</string>
+    <string name="vod_btn_mark_watched">視聴済みにする</string>
+    <string name="vod_btn_resume_episode">"▶  S%1$d · E%2$dを再開"</string>
+    <string name="vod_btn_play_episode">"▶  S%1$d · E%2$dを再生"</string>
+    <string name="vod_btn_mark_episode_watched">E%1$dを視聴済みにする</string>
+    <string name="vod_more_like_this">類似の作品</string>
+    <string name="vod_loading_episodes">エピソードを読み込み中…</string>
+    <string name="vod_season_tab">シーズン%1$d</string>
+    <string name="vod_episode_short">E%1$d</string>
+    <string name="vod_season_episode">S%1$d · E%2$d</string>
+    <string name="vod_episode_title">%1$s S%2$dE%3$d</string>
+    <string name="vod_menu_play_from_start">最初から再生</string>
+    <string name="vod_menu_mark_unwatched">未視聴にする</string>
+    <plurals name="vod_seasons">
+        <item quantity="other">%dシーズン</item>
+    </plurals>
+
+    <!-- Recording: prompts and notices -->
+    <string name="vod_rec_starts_soon">まもなく録画が始まります</string>
+    <string name="vod_rec_starts_soon_body">%2$sの%1$sの録画が1分後に始まります。ログインで利用できるストリームは1つのため、視聴は停止します。</string>
+    <string name="vod_rec_record">録画</string>
+    <string name="vod_rec_keep_watching">視聴を続ける</string>
+    <string name="vod_rec_stop_q">録画を停止しますか?</string>
+    <string name="vod_rec_stop_to_watch_body">視聴には唯一の接続が必要なため、%1$sの録画は停止します。録画を停止しますか?</string>
+    <string name="vod_rec_keep_recording">録画を続ける</string>
+    <string name="vod_rec_stop_recording">録画を停止</string>
+    <string name="vod_rec_record_channel_q">%1$sを録画しますか?</string>
+    <string name="vod_rec_record_now_body">録画には唯一の接続が必要なため、視聴は停止します。</string>
+    <string name="vod_rec_notice_recording">%1$sを録画中</string>
+    <string name="vod_rec_notice_no_free">空き接続がありません: %1$sを録画中です</string>
+    <string name="vod_rec_notice_scheduled">%1$sを予約しました (%2$s %3$s)</string>
+    <string name="vod_rec_notice_watching_stopped">%1$sを録画中 — 視聴を停止しました</string>
+    <string name="vod_rec_notice_only_connection">%1$sの録画が唯一の接続を使用しています</string>
+    <string name="vod_rec_notice_no_usb">録画に失敗しました: USBドライブが見つかりません</string>
+    <string name="vod_rec_notice_title_reason">%1$s: %2$s</string>
+
+    <!-- Recording: notification -->
+    <string name="vod_rec_channel_name">録画</string>
+    <string name="sync_channel_name">プレイリストの更新</string>
+    <string name="sync_notification">プレイリストを更新中…</string>
+    <string name="vod_rec_notification_starting">録画を開始しています</string>
+    <string name="vod_rec_notification_one">%1$sを録画中</string>
+    <plurals name="vod_rec_notification_many">
+        <item quantity="other">%1$d件の番組を録画中</item>
+    </plurals>
+
+    <!-- Recording: list -->
+    <string name="vod_rec_status_scheduled">予約済み</string>
+    <string name="vod_rec_status_recording">録画中 · %1$sに終了</string>
+    <string name="vod_rec_status_saving">見逃し配信から保存中 · %1$s</string>
+    <string name="vod_rec_resume_q">%1$sのダウンロードが中断されました。再開しますか?</string>
+    <string name="vod_rec_resume">ダウンロードを再開</string>
+    <string name="vod_rec_not_now">今はしない</string>
+    <string name="vod_rec_reason_cant_resume">停止 — プロバイダーがこのダウンロードの再開に対応していません</string>
+    <string name="vod_rec_status_stopped">停止</string>
+    <string name="vod_rec_status_failed">失敗</string>
+    <string name="vod_rec_reason_app_closed">停止 — アプリが終了されました</string>
+    <string name="vod_rec_reason_missed">録画できず — ボックスの電源が切れていました</string>
+    <string name="vod_rec_reason_skipped">スキップ — 視聴中でした</string>
+    <string name="vod_rec_reason_channel_gone">このチャンネルはプレイリストにありません</string>
+    <string name="vod_rec_reason_no_connection">空き接続がありません</string>
+    <string name="vod_rec_reason_cant_start">失敗 — 録画を開始できませんでした</string>
+    <string name="vod_rec_reason_no_usb">失敗 — USBドライブが見つかりません</string>
+    <string name="vod_rec_reason_stream_lost">停止 — ストリームが途切れました</string>
+    <string name="vod_rec_reason_second_stream">失敗 — プロバイダーが2つ目のストリームを拒否しました</string>
+    <string name="vod_rec_reason_storage_full">停止 — 空き容量がありません</string>
+    <string name="vod_rec_reason_drm">このチャンネルはDRM (%1$s) を使用しているため録画できません</string>
+    <string name="vod_rec_reason_unsupported">このチャンネルは録画できません (%1$s)</string>
+    <string name="vod_rec_reason_no_start">失敗 — チャンネルが開始しませんでした</string>
+    <string name="vod_rec_reason_no_start_http">失敗 — チャンネルが開始しませんでした (HTTP %1$s)</string>
+    <string name="vod_rec_reason_cant_save">失敗 — %1$sに保存できませんでした: %2$s</string>
+    <string name="vod_rec_store_internal">内部ストレージ</string>
+    <string name="vod_rec_store_usb">USBドライブ</string>
+    <string name="vod_rec_store_smb">ネットワーク共有</string>
+    <string name="vod_rec_delete_q">%1$sを削除しますか?</string>
+    <string name="vod_rec_delete">削除</string>
+    <string name="vod_rec_play">再生</string>
+    <string name="vod_rec_cancel_recording">録画をキャンセル</string>
+    <string name="vod_rec_none_guide">録画はまだありません。番組表でチャンネルのOKを長押しすると録画できます。</string>
+
+    <!-- Recording: settings -->
+    <string name="vod_rec_title">録画</string>
+    <string name="vod_rec_switch_expl">番組表からライブチャンネルを録画します (チャンネルのOKを長押し)</string>
+    <string name="vod_rec_save_to">保存先</string>
+    <string name="vod_rec_save_to_expl">新しい録画の保存先</string>
+    <string name="vod_rec_store_internal_title">内部ストレージ</string>
+    <string name="vod_rec_store_smb_title">ネットワーク共有</string>
+    <string name="vod_rec_usb">USBドライブ</string>
+    <string name="vod_rec_usb_none">USBドライブ (見つかりません)</string>
+    <string name="vod_rec_usb_expl">録画の保存先ドライブ</string>
+    <string name="vod_rec_plug_usb">先にUSBドライブを接続してください</string>
+    <string name="vod_rec_not_set">未設定</string>
+    <string name="vod_rec_server">サーバー</string>
+    <string name="vod_rec_server_expl">名前またはアドレス (例: nas、192.168.1.20)</string>
+    <string name="vod_rec_share">共有</string>
+    <string name="vod_rec_share_expl">サーバー上の共有フォルダ名</string>
+    <string name="vod_rec_folder">フォルダ</string>
+    <string name="vod_rec_folder_expl">共有内のフォルダ。空欄で最上位</string>
+    <string name="vod_rec_folder_top">共有の最上位</string>
+    <string name="vod_rec_username">ユーザー名</string>
+    <string name="vod_rec_username_expl">空欄でゲスト</string>
+    <string name="vod_rec_guest">ゲスト</string>
+    <string name="vod_rec_password">パスワード</string>
+    <string name="vod_rec_password_expl">このボックスに暗号化して保存されます。バックアップには含まれません</string>
+    <string name="vod_rec_test">テスト</string>
+    <string name="vod_rec_test_expl">小さなファイルを書き込んで削除します</string>
+    <string name="vod_rec_testing">テスト中…</string>
+    <string name="vod_rec_test_failed">失敗: %1$s</string>
+    <string name="vod_rec_free_space_title">空き容量</string>
+    <string name="vod_rec_free_space_expl">録画の保存先</string>
+    <string name="vod_rec_free_unknown">空き容量は不明です</string>
+    <string name="vod_rec_free_space">空き約%1$s GB ≈ HD画質で%2$s</string>
+    <string name="vod_rec_start_early">早めに開始</string>
+    <string name="vod_rec_start_early_expl">番組表の時刻はずれることがあります。予約録画をこの分だけ早く開始します</string>
+    <string name="vod_rec_end_late">遅めに終了</string>
+    <string name="vod_rec_end_late_expl">…そしてこの分だけ遅く終了します</string>
+    <string name="vod_rec_keep_awake">録画中はボックスをスリープさせない</string>
+    <string name="vod_rec_keep_awake_expl">録画中にボックスがスリープしたりWi-Fiがオフになったりするのを防ぎます</string>
+    <string name="vod_rec_before_title">録画する前に</string>
+    <string name="vod_rec_info">別のチャンネルを視聴しながら録画するには、プロバイダーから2つの接続が必要です。Xtreamのログインでは接続数の上限がアプリに通知されますが、M3Uプレイリストでは通知されません。小型のボックスは容量に余裕がありません。Chromecast with Google TVの空きは約4 GBで、HD画質で約2時間分です。もっと保存するにはUSBドライブまたはネットワーク共有を使用してください。ボックスやUSBドライブ上の録画は、アプリをアンインストールすると削除されます。</string>
+    <string name="vod_rec_off_title">録画をオフにしますか?</string>
+    <string name="vod_rec_off_body">予約済みの録画はキャンセルされ、録画中のものも停止します。保存済みの録画は残ります。</string>
+    <string name="vod_rec_turn_off">オフにする</string>
+
+    <!-- Files and logo packs -->
+    <string name="vod_files_internal">内部ストレージ</string>
+    <string name="vod_files_usb">USB</string>
+    <string name="vod_files_choose_manager">ファイルマネージャーを選択</string>
+    <string name="vod_pack_no_space">このパックをインポートする空き容量が足りません</string>
+    <string name="vod_pack_no_images">このzipに画像がありません</string>
+    <string name="vod_pack_unreadable">このzipを読み取れませんでした</string>
+    <string name="vod_search_later">あとで</string>
+    <string name="vod_search_no_programmes">番組が見つかりません</string>
+    <string name="vod_search_on_now">放送中</string>
+    <string name="vod_stremio_no_stream">再生できるストリームがありません: この作品のアドオンはトレントのみ、または何も提供していません</string>
+    <string name="vod_external_none">この端末にはこれを再生できるアプリがありません</string>
+    <string name="vod_skip_intro">イントロをスキップ</string>
+    <string name="vod_next_episode">次のエピソード</string>
+    <string name="vod_rec_browse">参照</string>
+    <string name="vod_rec_browse_expl">サーバーから共有とフォルダーを選びます。先にサーバーとログインを入力してください</string>
+    <string name="vod_rec_use_folder">このフォルダーを使う</string>
+    <string name="vod_rec_up">1つ上へ</string>
+    <string name="vod_rec_none_here">ここにフォルダーはありません</string>
+    <string name="vod_rec_looking">検索中…</string>
+    <string name="vod_trending">トレンド</string>
+    <string name="vod_see_more">もっと見る</string>
+</resources>

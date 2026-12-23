@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Strona główna</string>
+    <string name="home_page_on_expl">Wyłączone: brak karty Start, aplikacja otwiera się na TV na żywo.</string>
+</resources>

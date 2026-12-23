@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Ana sayfa</string>
+    <string name="home_page_on_expl">Kapalı: Ana sayfa sekmesi yok, uygulama Canlı TV ile açılır.</string>
+</resources>

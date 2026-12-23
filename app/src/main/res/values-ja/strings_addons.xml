@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB評価</string>
+    <string name="addons_tmdb_on_expl">各映画・各シリーズのページに TMDB のスコアを表示します。ご自身の無料の TMDB キーが必要です。</string>
+    <string name="addons_tmdb_key">TMDB APIキー</string>
+    <string name="addons_tmdb_key_expl">themoviedb.org › 設定 › API にある APIキーまたは APIの読み取りアクセストークン（無料アカウント）。</string>
+    <string name="addons_tmdb_status">キーの状態</string>
+    <string name="addons_tmdb_notice">OK で再確認します。この製品は TMDB API を使用していますが、TMDB による推奨や認定は受けていません。</string>
+    <string name="addons_tmdb_checking">確認中…</string>
+    <string name="addons_tmdb_works">接続済み</string>
+    <string name="addons_tmdb_refused">無効なキー</string>
+    <string name="addons_tmdb_busy">リクエストが多すぎます。後でもう一度お試しください</string>
+    <string name="addons_tmdb_offline">TMDB に接続できません</string>
+</resources>

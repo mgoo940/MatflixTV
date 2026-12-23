@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">As definições de acesso à rede do Dispatcharr bloqueiam esta TV (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">O servidor Dispatcharr recusou a chave API</string>
+    <string name="dis_no_recordings">Este utilizador do Dispatcharr não pode gerir gravações</string>
+    <string name="dis_unreachable">Não é possível contactar o servidor Dispatcharr</string>
+    <string name="dis_key_hint">Necessária para gravar no servidor. Crie uma no Dispatcharr: o seu utilizador › API key.</string>
+    <string name="dis_ready">Pronto: este servidor grava os canais desta lista. Os canais de outras listas gravam nesta box.</string>
+    <string name="dis_box_records">As gravações desta lista são feitas nesta box. Adicione uma chave API para gravar no servidor</string>
+    <string name="dis_gone">Essa gravação já não está no servidor</string>
+    <string name="dis_stopped_server">Parada no servidor</string>
+    <string name="dis_failed_server">Falhou no servidor</string>
+    <string name="dis_save_anyway">Guardar mesmo assim</string>
+    <string name="dis_api_key">Chave API (opcional)</string>
+</resources>

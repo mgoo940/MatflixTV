@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">Setările de acces la rețea din Dispatcharr blochează acest televizor (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">Serverul Dispatcharr a refuzat cheia API</string>
+    <string name="dis_no_recordings">Acest utilizator Dispatcharr nu are voie să gestioneze înregistrări</string>
+    <string name="dis_unreachable">Serverul Dispatcharr nu poate fi contactat</string>
+    <string name="dis_key_hint">Necesară pentru înregistrări pe server. Creează una în Dispatcharr: utilizatorul tău › API key.</string>
+    <string name="dis_ready">Gata: acest server înregistrează canalele acestei liste. Canalele altor liste se înregistrează pe acest dispozitiv.</string>
+    <string name="dis_box_records">Înregistrările acestei liste se fac pe acest dispozitiv. Adaugă o cheie API pentru a înregistra pe server</string>
+    <string name="dis_gone">Înregistrarea nu mai este pe server</string>
+    <string name="dis_stopped_server">Oprită pe server</string>
+    <string name="dis_failed_server">Eșuată pe server</string>
+    <string name="dis_save_anyway">Salvează oricum</string>
+    <string name="dis_api_key">Cheie API (opțional)</string>
+</resources>

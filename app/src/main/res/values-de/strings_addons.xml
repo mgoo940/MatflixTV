@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">TMDB-Bewertungen</string>
+    <string name="addons_tmdb_on_expl">Zeigt die TMDB-Bewertung jedes Films und jeder Serie auf deren Seite. Benötigt deinen eigenen kostenlosen TMDB-Schlüssel.</string>
+    <string name="addons_tmdb_key">TMDB-API-Schlüssel</string>
+    <string name="addons_tmdb_key_expl">Der API-Schlüssel oder das API-Lesezugriffstoken von themoviedb.org › Einstellungen › API (kostenloses Konto).</string>
+    <string name="addons_tmdb_status">Schlüsselstatus</string>
+    <string name="addons_tmdb_notice">OK prüft erneut. Dieses Produkt nutzt die TMDB-API, wird aber weder von TMDB unterstützt noch zertifiziert.</string>
+    <string name="addons_tmdb_checking">Wird geprüft…</string>
+    <string name="addons_tmdb_works">Verbunden</string>
+    <string name="addons_tmdb_refused">Schlüssel ungültig</string>
+    <string name="addons_tmdb_busy">Zu viele Anfragen, versuche es später erneut</string>
+    <string name="addons_tmdb_offline">TMDB nicht erreichbar</string>
+</resources>

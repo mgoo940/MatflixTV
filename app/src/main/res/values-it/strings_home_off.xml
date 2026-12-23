@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Pagina Home</string>
+    <string name="home_page_on_expl">Disattivato: nessuna scheda Home, l\'app si apre sulla TV in diretta.</string>
+</resources>

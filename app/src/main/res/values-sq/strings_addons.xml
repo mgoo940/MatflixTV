@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addons_tmdb_on">Vlerësimet TMDB</string>
+    <string name="addons_tmdb_on_expl">Shfaq vlerësimin TMDB të çdo filmi dhe serie në faqen e tyre. Kërkon çelësin tënd falas TMDB.</string>
+    <string name="addons_tmdb_key">Çelësi API i TMDB</string>
+    <string name="addons_tmdb_key_expl">Çelësi API ose shenja e leximit të API nga themoviedb.org › Cilësimet › API (llogari falas).</string>
+    <string name="addons_tmdb_status">Gjendja e çelësit</string>
+    <string name="addons_tmdb_notice">OK kontrollon përsëri. Ky produkt përdor API-n e TMDB, por nuk miratohet dhe nuk certifikohet nga TMDB.</string>
+    <string name="addons_tmdb_checking">Duke kontrolluar…</string>
+    <string name="addons_tmdb_works">I lidhur</string>
+    <string name="addons_tmdb_refused">Çelës i pavlefshëm</string>
+    <string name="addons_tmdb_busy">Shumë kërkesa, provo më vonë</string>
+    <string name="addons_tmdb_offline">Nuk mund të lidhet me TMDB</string>
+</resources>

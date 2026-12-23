@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Αρχική σελίδα</string>
+    <string name="home_page_on_expl">Ανενεργό: χωρίς καρτέλα Αρχική, η εφαρμογή ανοίγει στη Ζωντανή TV.</string>
+</resources>

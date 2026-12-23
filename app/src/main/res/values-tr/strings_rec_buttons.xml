@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="rec_player_buttons">Oynatıcıda kayıt düğmeleri</string>
+    <string name="rec_player_buttons_expl">Canlı oynatıcıda Kaydet ve Kaydı durdur. Kapalı yalnızca düğmeleri gizler: rehberden kayıt ve catch-up indirmeleri çalışmaya devam eder.</string>
+</resources>

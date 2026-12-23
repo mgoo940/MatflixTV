@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- #164 -->
+    <string name="set_b_live_badge">プレビューのLIVEタグ</string>
+    <string name="set_b_live_badge_expl">番組表のプレビュー画像に重なる赤いLIVEタグ</string>
+    <!-- Celestial Q theme -->
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">ホーム</string>
+    <string name="q_menu_guide">番組表</string>
+    <string name="q_menu_catchup">見逃し配信</string>
+    <string name="q_home_movies">映画の続きを見る</string>
+    <string name="q_home_series">シリーズの続きを見る</string>
+    <string name="q_home_channels">最近見たチャンネル</string>
+    <string name="q_home_empty">まだ何もありません。視聴したチャンネル、映画、シリーズがここに表示されます。</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

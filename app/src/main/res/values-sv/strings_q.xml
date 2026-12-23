@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">LIVE-märke på förhandsvisningen</string>
+    <string name="set_b_live_badge_expl">Det röda LIVE-märket över förhandsbilden i tv-guiden</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Hem</string>
+    <string name="q_menu_guide">TV-guide</string>
+    <string name="q_menu_catchup">Catch-up TV</string>
+    <string name="q_home_movies">Fortsätt titta på filmer</string>
+    <string name="q_home_series">Fortsätt titta på serier</string>
+    <string name="q_home_channels">Senaste kanaler</string>
+    <string name="q_home_empty">Inget här än. Kanaler, filmer och serier du tittar på visas här.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">Dispatcharr のネットワークアクセス設定がこのテレビをブロックしています (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">Dispatcharr サーバーが API キーを拒否しました</string>
+    <string name="dis_no_recordings">この Dispatcharr ユーザーは録画を管理できません</string>
+    <string name="dis_unreachable">Dispatcharr サーバーに接続できません</string>
+    <string name="dis_key_hint">サーバーでの録画に必要です。Dispatcharr で作成: ユーザー › API key。</string>
+    <string name="dis_ready">準備完了: このサーバーがこのプレイリストのチャンネルを録画します。他のプレイリストのチャンネルはこの端末で録画します。</string>
+    <string name="dis_box_records">このプレイリストの録画はこの端末で行われます。サーバーで録画するには API キーを追加してください</string>
+    <string name="dis_gone">その録画はサーバーにもうありません</string>
+    <string name="dis_stopped_server">サーバーで停止しました</string>
+    <string name="dis_failed_server">サーバーで失敗しました</string>
+    <string name="dis_save_anyway">このまま保存</string>
+    <string name="dis_api_key">API キー (任意)</string>
+</resources>

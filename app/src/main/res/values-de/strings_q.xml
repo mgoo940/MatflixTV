@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">LIVE-Label in der Vorschau</string>
+    <string name="set_b_live_badge_expl">Das rote LIVE-Label über dem Vorschaubild im TV-Programm</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Start</string>
+    <string name="q_menu_guide">TV-Programm</string>
+    <string name="q_menu_catchup">Catch-up TV</string>
+    <string name="q_home_movies">Filme weiterschauen</string>
+    <string name="q_home_series">Serien weiterschauen</string>
+    <string name="q_home_channels">Zuletzt gesehene Sender</string>
+    <string name="q_home_empty">Noch nichts vorhanden. Sender, Filme und Serien, die Sie ansehen, erscheinen hier.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

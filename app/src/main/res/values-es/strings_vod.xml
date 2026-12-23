@@ -1,0 +1,256 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Etiquetas de navegación (XMB, Xcube) -->
+    <string name="vod_nav_search">Buscar</string>
+    <string name="vod_nav_live">TV en directo</string>
+    <string name="vod_nav_movies">Películas</string>
+    <string name="vod_nav_series">Series</string>
+    <string name="vod_nav_recordings">Grabaciones</string>
+    <string name="vod_nav_settings">Ajustes</string>
+
+    <!-- Retro -->
+    <string name="vod_retro_tab_search">BUSCAR</string>
+    <string name="vod_retro_tab_guide">GUÍA DE TV</string>
+    <string name="vod_retro_tab_movies">PELÍCULAS</string>
+    <string name="vod_retro_tab_series">SERIES</string>
+    <string name="vod_retro_tab_recordings">GRABACIONES</string>
+    <string name="vod_retro_tab_settings">AJUSTES</string>
+    <string name="vod_retro_more">MÁS…</string>
+    <string name="vod_retro_back">ATRÁS</string>
+    <string name="vod_retro_press">"Pulsa "</string>
+    <string name="vod_retro_select">SELECT</string>
+    <string name="vod_retro_to_view">" para ver"</string>
+
+    <!-- Xcube -->
+    <string name="vod_xcube_blade_search">buscar</string>
+    <string name="vod_xcube_blade_live">tv en directo</string>
+    <string name="vod_xcube_blade_movies">películas</string>
+    <string name="vod_xcube_blade_series">series</string>
+    <string name="vod_xcube_blade_recordings">grabaciones</string>
+    <string name="vod_xcube_blade_settings">ajustes</string>
+    <string name="vod_xcube_back">↩ Atrás</string>
+    <string name="vod_xcube_select_ok">Seleccionar OK</string>
+    <string name="vod_xcube_blades">◀ paneles ▶</string>
+
+    <!-- Común -->
+    <string name="vod_uncategorised">Sin categoría</string>
+    <string name="vod_live_categories_hidden">Todas las categorías de TV en directo están ocultas. Vuelve a mostrarlas en Ajustes › Canales y categorías.</string>
+    <string name="vod_all">Todo</string>
+    <string name="vod_all_movies">Todas las películas</string>
+    <string name="vod_all_series">Todas las series</string>
+    <string name="vod_search_in">Buscar en %1$s…</string>
+    <string name="vod_no_matches">Sin coincidencias</string>
+    <string name="vod_nothing_here">No hay nada aquí</string>
+    <string name="vod_no_channels">Sin canales</string>
+    <string name="vod_no_guide_info">Sin información de guía</string>
+    <string name="vod_next_programme">Siguiente: %1$s %2$s</string>
+    <string name="vod_now_programme">Ahora: %1$s %2$s–%3$s</string>
+    <string name="vod_cancel">Cancelar</string>
+    <string name="vod_ok">OK</string>
+    <string name="vod_minutes_short">%1$d min</string>
+    <string name="vod_hours_short">%1$d h</string>
+    <string name="vod_hours_minutes_short">%1$d h %2$d min</string>
+
+    <!-- Búsqueda -->
+    <string name="vod_search_hint">Buscar canales, películas y series</string>
+    <string name="vod_search_prompt">Escribe o di parte de un nombre</string>
+    <string name="vod_search_channels">Canales</string>
+    <string name="vod_search_movies">Películas</string>
+    <string name="vod_search_series">Series</string>
+    <string name="vod_search_no_channels">No se encontraron canales</string>
+    <string name="vod_search_no_movies">No se encontraron películas</string>
+    <string name="vod_search_no_series">No se encontraron series</string>
+    <string name="vod_search_none_found">No se encontró nada</string>
+    <string name="vod_search_count_of">%1$d de %2$d</string>
+    <string name="vod_search_heading">"%1$s  %2$s"</string>
+    <string name="vod_xmb_search">Buscar…</string>
+    <string name="vod_xmb_search_query">Búsqueda: %1$s</string>
+    <string name="vod_xmb_search_section">%1$s (%2$s)</string>
+    <string name="vod_xmb_no_recordings">Aún no hay grabaciones. Mantén OK sobre un canal en TV en directo para grabarlo.</string>
+
+    <!-- Películas y series -->
+    <string name="vod_continue_watching">Seguir viendo</string>
+    <string name="vod_updating_movies">Actualizando películas…</string>
+    <string name="vod_updating_series">Actualizando series…</string>
+    <string name="vod_category">Categoría</string>
+    <string name="vod_category_pill">◀ %1$s</string>
+    <string name="vod_favourites_row">★ Favoritos</string>
+    <string name="vod_categories_header">CATEGORÍAS</string>
+    <string name="vod_director">Director: %1$s</string>
+    <string name="vod_cast">Reparto: %1$s</string>
+    <string name="vod_btn_resume_from">"▶  Continuar desde %1$s"</string>
+    <string name="vod_btn_from_start">"↺  Desde el principio"</string>
+    <string name="vod_btn_play">"▶  Reproducir"</string>
+    <string name="vod_btn_choose_source">Elegir fuente</string>
+    <string name="vod_btn_favourited">"★  En favoritos"</string>
+    <string name="vod_btn_favourite">"☆  Favorito"</string>
+    <string name="vod_btn_watched">"✓  Visto"</string>
+    <string name="vod_btn_mark_watched">Marcar como visto</string>
+    <string name="vod_btn_resume_episode">"▶  Continuar T%1$d · E%2$d"</string>
+    <string name="vod_btn_play_episode">"▶  Reproducir T%1$d · E%2$d"</string>
+    <string name="vod_btn_mark_episode_watched">Marcar E%1$d como visto</string>
+    <string name="vod_more_like_this">Más como esto</string>
+    <string name="vod_loading_episodes">Cargando episodios…</string>
+    <string name="vod_season_tab">Temporada %1$d</string>
+    <string name="vod_episode_short">E%1$d</string>
+    <string name="vod_season_episode">T%1$d · E%2$d</string>
+    <string name="vod_episode_title">%1$s T%2$dE%3$d</string>
+    <string name="vod_menu_play_from_start">Reproducir desde el principio</string>
+    <string name="vod_menu_mark_unwatched">Marcar como no visto</string>
+    <plurals name="vod_seasons">
+        <item quantity="one">%d temporada</item>
+        <item quantity="other">%d temporadas</item>
+    </plurals>
+
+    <!-- Grabación: avisos -->
+    <string name="vod_rec_starts_soon">La grabación empieza pronto</string>
+    <string name="vod_rec_starts_soon_body">La grabación de %1$s en %2$s empieza en 1 minuto. Tu acceso permite una sola transmisión, así que se detendrá la reproducción.</string>
+    <string name="vod_rec_record">Grabar</string>
+    <string name="vod_rec_keep_watching">Seguir viendo</string>
+    <string name="vod_rec_stop_q">¿Detener la grabación?</string>
+    <string name="vod_rec_stop_to_watch_body">Ver necesita tu única conexión, por lo que la grabación de %1$s se detendrá. ¿Detener la grabación?</string>
+    <string name="vod_rec_keep_recording">Seguir grabando</string>
+    <string name="vod_rec_stop_recording">Detener grabación</string>
+    <string name="vod_rec_record_channel_q">¿Grabar %1$s?</string>
+    <string name="vod_rec_record_now_body">Grabar necesita tu única conexión, por lo que se detendrá la reproducción.</string>
+    <string name="vod_rec_notice_recording">Grabando %1$s</string>
+    <string name="vod_rec_notice_no_free">Sin conexión libre: %1$s se está grabando</string>
+    <string name="vod_rec_notice_scheduled">%1$s programado, %2$s %3$s</string>
+    <string name="vod_rec_notice_watching_stopped">Grabando %1$s — reproducción detenida</string>
+    <string name="vod_rec_notice_only_connection">La grabación de %1$s está usando tu única conexión</string>
+    <string name="vod_rec_notice_no_usb">Error al grabar: no se encontró ninguna unidad USB</string>
+    <string name="vod_rec_notice_title_reason">%1$s: %2$s</string>
+
+    <!-- Grabación: notificación -->
+    <string name="vod_rec_channel_name">Grabación</string>
+    <string name="sync_channel_name">Actualizaciones de listas</string>
+    <string name="sync_notification">Actualizando listas…</string>
+    <string name="vod_rec_notification_starting">Iniciando una grabación</string>
+    <string name="vod_rec_notification_one">Grabando %1$s</string>
+    <plurals name="vod_rec_notification_many">
+        <item quantity="one">Grabando %1$d programa</item>
+        <item quantity="other">Grabando %1$d programas</item>
+    </plurals>
+
+    <!-- Grabación: lista -->
+    <string name="vod_rec_status_scheduled">Programada</string>
+    <string name="vod_rec_status_recording">Grabando · termina %1$s</string>
+    <string name="vod_rec_status_saving">Guardando desde catch-up · %1$s</string>
+    <string name="vod_rec_resume_q">La descarga de %1$s se interrumpió. ¿Reanudar?</string>
+    <string name="vod_rec_resume">Reanudar descarga</string>
+    <string name="vod_rec_not_now">Ahora no</string>
+    <string name="vod_rec_reason_cant_resume">Detenida — el proveedor no puede reanudar esta descarga</string>
+    <string name="vod_rec_status_stopped">Detenida</string>
+    <string name="vod_rec_status_failed">Fallida</string>
+    <string name="vod_rec_reason_app_closed">Detenida — se cerró la aplicación</string>
+    <string name="vod_rec_reason_missed">Perdida — el equipo estaba apagado</string>
+    <string name="vod_rec_reason_skipped">Omitida — estabas viendo la TV</string>
+    <string name="vod_rec_reason_channel_gone">El canal ya no está en la lista de reproducción</string>
+    <string name="vod_rec_reason_no_connection">Sin conexión libre</string>
+    <string name="vod_rec_reason_cant_start">Fallida — no se pudo iniciar la grabación</string>
+    <string name="vod_rec_reason_no_usb">Fallida — no se encontró ninguna unidad USB</string>
+    <string name="vod_rec_reason_stream_lost">Detenida — se perdió la transmisión</string>
+    <string name="vod_rec_reason_second_stream">Fallida — el proveedor rechazó una segunda transmisión</string>
+    <string name="vod_rec_reason_storage_full">Detenida — almacenamiento lleno</string>
+    <string name="vod_rec_reason_drm">Este canal usa DRM (%1$s) y no se puede grabar</string>
+    <string name="vod_rec_reason_unsupported">Este canal no se puede grabar (%1$s)</string>
+    <string name="vod_rec_reason_no_start">Fallida — el canal no arrancó</string>
+    <string name="vod_rec_reason_no_start_http">Fallida — el canal no arrancó (HTTP %1$s)</string>
+    <string name="vod_rec_reason_cant_save">Fallida — no se pudo guardar en %1$s: %2$s</string>
+    <string name="vod_rec_store_internal">el almacenamiento interno</string>
+    <string name="vod_rec_store_usb">la unidad USB</string>
+    <string name="vod_rec_store_smb">la carpeta de red</string>
+    <string name="vod_rec_delete_q">¿Eliminar %1$s?</string>
+    <string name="vod_rec_delete">Eliminar</string>
+    <string name="vod_rec_play">Reproducir</string>
+    <string name="vod_rec_cancel_recording">Cancelar grabación</string>
+    <string name="vod_rec_none_guide">Aún no hay grabaciones. Mantén OK sobre un canal en la guía para grabarlo.</string>
+
+    <!-- Grabación: ajustes -->
+    <string name="vod_rec_title">Grabación</string>
+    <string name="vod_rec_switch_expl">Graba canales en directo desde la guía (mantén OK sobre un canal)</string>
+    <string name="vod_rec_save_to">Guardar en</string>
+    <string name="vod_rec_save_to_expl">Dónde se guardan las nuevas grabaciones</string>
+    <string name="vod_rec_store_internal_title">Almacenamiento interno</string>
+    <string name="vod_rec_store_smb_title">Carpeta de red</string>
+    <string name="vod_rec_usb">Unidad USB</string>
+    <string name="vod_rec_usb_none">Unidad USB (no se encontró ninguna)</string>
+    <string name="vod_rec_usb_expl">En qué unidad se guardan las grabaciones</string>
+    <string name="vod_rec_plug_usb">Conecta primero una unidad USB</string>
+    <string name="vod_rec_not_set">Sin definir</string>
+    <string name="vod_rec_server">Servidor</string>
+    <string name="vod_rec_server_expl">Nombre o dirección, p. ej. nas o 192.168.1.20</string>
+    <string name="vod_rec_share">Recurso compartido</string>
+    <string name="vod_rec_share_expl">El nombre de la carpeta compartida en el servidor</string>
+    <string name="vod_rec_folder">Carpeta</string>
+    <string name="vod_rec_folder_expl">Dentro del recurso compartido; vacío = la raíz</string>
+    <string name="vod_rec_folder_top">Raíz del recurso compartido</string>
+    <string name="vod_rec_username">Usuario</string>
+    <string name="vod_rec_username_expl">Vacío = invitado</string>
+    <string name="vod_rec_guest">Invitado</string>
+    <string name="vod_rec_password">Contraseña</string>
+    <string name="vod_rec_password_expl">Se guarda cifrada en este equipo; no entra en las copias de seguridad</string>
+    <string name="vod_rec_test">Probar</string>
+    <string name="vod_rec_test_expl">Escribe y borra un archivo pequeño</string>
+    <string name="vod_rec_testing">Probando…</string>
+    <string name="vod_rec_test_failed">Error: %1$s</string>
+    <string name="vod_rec_free_space_title">Espacio libre</string>
+    <string name="vod_rec_free_space_expl">Donde se guardan las grabaciones</string>
+    <string name="vod_rec_free_unknown">Espacio libre desconocido</string>
+    <string name="vod_rec_free_space">Unos %1$s GB libres ≈ %2$s HD</string>
+    <string name="vod_rec_start_early">Empezar antes</string>
+    <string name="vod_rec_start_early_expl">Los horarios de la guía se desajustan: las grabaciones programadas empiezan antes por este tiempo</string>
+    <string name="vod_rec_end_late">Terminar después</string>
+    <string name="vod_rec_end_late_expl">…y terminan después por este tiempo</string>
+    <string name="vod_rec_keep_awake">Mantener el equipo activo al grabar</string>
+    <string name="vod_rec_keep_awake_expl">Evita que el equipo se suspenda o apague el Wi-Fi durante una grabación</string>
+    <string name="vod_rec_before_title">Antes de grabar</string>
+    <string name="vod_rec_info">Grabar un canal mientras ves otro requiere dos conexiones de tu proveedor. Los accesos Xtream informan de su límite a la aplicación; las listas M3U no. Los equipos pequeños tienen poco espacio: un Chromecast with Google TV tiene unos 4 GB libres, unas 2 horas en HD. Usa una unidad USB o una carpeta de red para tener más. Las grabaciones del equipo o de la unidad USB se borran si desinstalas la aplicación.</string>
+    <string name="vod_rec_off_title">¿Desactivar la grabación?</string>
+    <string name="vod_rec_off_body">Las grabaciones programadas se cancelan y cualquier grabación en curso se detiene. Tus grabaciones se conservan.</string>
+    <string name="vod_rec_turn_off">Desactivar</string>
+
+    <!-- Archivos y paquetes de logos -->
+    <string name="vod_files_internal">Almacenamiento interno</string>
+    <string name="vod_files_usb">USB</string>
+    <string name="vod_files_choose_manager">Elige un administrador de archivos</string>
+    <string name="vod_pack_no_space">No hay espacio suficiente para importar este paquete</string>
+    <string name="vod_pack_no_images">No hay imágenes en este zip</string>
+    <string name="vod_pack_unreadable">No se pudo leer este zip</string>
+    <string name="vod_search_later">Más tarde</string>
+    <string name="vod_search_no_programmes">No se han encontrado programas</string>
+    <string name="vod_search_on_now">En emisión</string>
+    <string name="vod_stremio_no_stream">No hay ninguna transmisión reproducible: los complementos de este título ofrecen solo torrents o nada</string>
+    <string name="vod_external_none">Ninguna app de este dispositivo puede reproducirlo</string>
+    <string name="vod_skip_intro">Saltar intro</string>
+    <string name="vod_next_episode">Siguiente episodio</string>
+    <string name="vod_recently_added">Añadido recientemente</string>
+    <string name="vod_rec_notice_scheduled_over">Programado %1$s, %2$s %3$s. Coincide con más grabaciones de las que tu lista permite a la vez.</string>
+    <string name="vod_rule_title">Series y palabras clave</string>
+    <string name="vod_rule_expl">Graba cada episodio nuevo de una serie, o cada programa con tus palabras en el título</string>
+    <string name="vod_rule_add">Añadir palabra clave</string>
+    <string name="vod_rule_hint">Palabras en el título del programa</string>
+    <string name="vod_rule_this_channel">Solo este canal</string>
+    <string name="vod_rule_any_channel">Cualquier canal</string>
+    <string name="vod_rule_all_categories">Todas las categorías</string>
+    <string name="vod_rule_categories">Categorías elegidas: %1$d</string>
+    <string name="vod_rule_pick">Buscar en estas categorías</string>
+    <string name="vod_rule_delete">Dejar de grabarlo</string>
+    <string name="vod_rule_saved">%1$s: se grabarán los episodios nuevos. Programados ahora: %2$d</string>
+    <string name="vod_rec_h_scheduled">Programadas</string>
+    <string name="vod_rec_h_recorded">Grabadas</string>
+    <string name="vod_rec_over_limit">Coincide con más grabaciones de las que tu lista permite a la vez</string>
+    <string name="vod_rec_change_times">Cambiar horas</string>
+    <string name="vod_rec_start_earlier">Empezar 5 min antes</string>
+    <string name="vod_rec_start_later">Empezar 5 min después</string>
+    <string name="vod_rec_end_earlier">Terminar 5 min antes</string>
+    <string name="vod_rec_end_later">Terminar 5 min después</string>
+    <string name="vod_rec_browse">Explorar</string>
+    <string name="vod_rec_browse_expl">Elige la carpeta compartida y la carpeta en el servidor. Rellena antes el servidor y el inicio de sesión</string>
+    <string name="vod_rec_use_folder">Usar esta carpeta</string>
+    <string name="vod_rec_up">Subir un nivel</string>
+    <string name="vod_rec_none_here">No hay carpetas aquí</string>
+    <string name="vod_rec_looking">Buscando…</string>
+    <string name="vod_trending">Tendencias</string>
+    <string name="vod_see_more">Ver más</string>
+</resources>

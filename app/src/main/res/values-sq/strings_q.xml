@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">Etiketa LIVE te pamja paraprake</string>
+    <string name="set_b_live_badge_expl">Etiketa e kuqe LIVE mbi figurën paraprake të programit TV</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Kryefaqja</string>
+    <string name="q_menu_guide">Programi TV</string>
+    <string name="q_menu_catchup">TV Rishikim</string>
+    <string name="q_home_movies">Vazhdo filmat</string>
+    <string name="q_home_series">Vazhdo serialet</string>
+    <string name="q_home_channels">Kanalet e fundit</string>
+    <string name="q_home_empty">Ende asgjë këtu. Kanalet, filmat dhe serialet që shikoni shfaqen këtu.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

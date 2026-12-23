@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">Dispatcharr\'s network access settings block this TV (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">The Dispatcharr server refused the API key</string>
+    <string name="dis_no_recordings">This Dispatcharr user isn\'t allowed to manage recordings</string>
+    <string name="dis_unreachable">Can\'t reach the Dispatcharr server</string>
+    <string name="dis_key_hint">Needed for recordings on the server. Make one in Dispatcharr: your user › API key.</string>
+    <string name="dis_ready">Ready: this server records this playlist\'s channels. Other playlists\' channels record on this box.</string>
+    <string name="dis_box_records">Recordings of this playlist are made on this box. Add an API key to record on the server</string>
+    <string name="dis_gone">That recording is no longer on the server</string>
+    <string name="dis_stopped_server">Stopped on the server</string>
+    <string name="dis_failed_server">Failed on the server</string>
+    <string name="dis_save_anyway">Save Anyway</string>
+    <string name="dis_api_key">API Key (optional)</string>
+</resources>

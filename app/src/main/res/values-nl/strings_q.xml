@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="set_b_live_badge">LIVE-label op het voorbeeld</string>
+    <string name="set_b_live_badge_expl">Het rode LIVE-label op de voorbeeldafbeelding van de TV-gids</string>
+    <string name="set_a_theme_celestial_q">Celestial Q</string>
+    <string name="q_menu_home">Home</string>
+    <string name="q_menu_guide">TV-gids</string>
+    <string name="q_menu_catchup">Terugkijk-tv</string>
+    <string name="q_home_movies">Films verder kijken</string>
+    <string name="q_home_series">Series verder kijken</string>
+    <string name="q_home_channels">Recente zenders</string>
+    <string name="q_home_empty">Nog niets hier. Zenders, films en series die je kijkt verschijnen hier.</string>
+    <string name="q_ping">Ping: %1$dms</string>
+</resources>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dis_blocked">De netwerktoegangsinstellingen van Dispatcharr blokkeren deze tv (Settings › Network Access › M3U/EPG)</string>
+    <string name="dis_key_refused">De Dispatcharr-server weigerde de API-sleutel</string>
+    <string name="dis_no_recordings">Deze Dispatcharr-gebruiker mag geen opnames beheren</string>
+    <string name="dis_unreachable">Kan de Dispatcharr-server niet bereiken</string>
+    <string name="dis_key_hint">Nodig voor opnames op de server. Maak er een in Dispatcharr: je gebruiker › API key.</string>
+    <string name="dis_ready">Klaar: deze server neemt de zenders van deze playlist op. Zenders van andere playlists worden op dit kastje opgenomen.</string>
+    <string name="dis_box_records">Opnames van deze playlist worden op dit kastje gemaakt. Voeg een API-sleutel toe om op de server op te nemen</string>
+    <string name="dis_gone">Die opname staat niet meer op de server</string>
+    <string name="dis_stopped_server">Gestopt op de server</string>
+    <string name="dis_failed_server">Mislukt op de server</string>
+    <string name="dis_save_anyway">Toch opslaan</string>
+    <string name="dis_api_key">API-sleutel (optioneel)</string>
+</resources>

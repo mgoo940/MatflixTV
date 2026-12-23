@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_page_on">Page d\'accueil</string>
+    <string name="home_page_on_expl">Désactivé : pas d\'onglet Accueil, l\'app s\'ouvre sur la TV en direct.</string>
+</resources>
