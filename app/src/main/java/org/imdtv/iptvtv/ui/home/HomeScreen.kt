@@ -63,6 +63,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -151,16 +153,55 @@ internal fun evening(now: Long, zone: java.time.ZoneId = java.time.ZoneId.system
 /** How far through [p] [now] is, 0..1. */
 internal fun progressOf(p: GuideProgramme, now: Long): Float = if (p.stop <= p.start) 0f else ((now - p.start).toFloat() / (p.stop - p.start)).coerceIn(0f, 1f)
 
-/** A Home row: its settings key, title and cards (channels, games on a channel, or posters). [hasGuideTile]: starts with the dedicated TV Guide tile. [later]: the programmes haven't started. */
-private class HomeRow(
+internal const val HOME_FAVOURITES_ROW_KEY = "favourites"
+internal const val HOME_NOW_PLAYING_KEY = "$HOME_FAVOURITES_ROW_KEY:now_playing"
+internal const val HOME_GUIDE_TILE_KEY = "$HOME_FAVOURITES_ROW_KEY:guide"
+
+/** A Home row: its settings key, title and cards (channels, games on a channel, or posters). [nowPlaying]: live preview shortcut tile placed before [hasGuideTile]. [later]: the programmes haven't started. */
+internal class HomeRow(
     val key: String,
     val title: Int,
     val channels: List<Pair<ChannelEntity, GuideProgramme?>> = emptyList(),
     val posters: List<VodItem> = emptyList(),
+    val nowPlaying: Pair<ChannelEntity, GuideProgramme?>? = null,
     val hasGuideTile: Boolean = false,
     val later: Boolean = false,
 ) {
-    val cardCount: Int get() = (if (hasGuideTile) 1 else 0) + maxOf(channels.size, posters.size)
+    val leadingCount: Int get() = (if (nowPlaying != null) 1 else 0) + (if (hasGuideTile) 1 else 0)
+    val cardCount: Int get() = leadingCount + maxOf(channels.size, posters.size)
+
+    fun keyAt(slot: Int): String {
+        var cursor = 0
+        if (nowPlaying != null) {
+            if (slot == cursor) return "$key:now_playing"
+            cursor++
+        }
+        if (hasGuideTile) {
+            if (slot == cursor) return "$key:guide"
+            cursor++
+        }
+        val idx = slot - cursor
+        return "$key:" + (channels.getOrNull(idx)?.first?.id ?: posters.getOrNull(idx)?.id)
+    }
+}
+
+/**
+ * Resolves the initial focus key for Home:
+ * - Restores [savedBackKey] when returning from fullscreen/detail if that card still exists.
+ * - On initial startup with Home Page Preview enabled ([preferNowPlayingOnStartup]), focuses the
+ *   active Now Playing tile so pressing OK immediately transfers to fullscreen.
+ * - Otherwise focuses the first available card on the top row (or Multi-Watch).
+ */
+internal fun resolveHomeFocusTarget(
+    rows: List<HomeRow>,
+    savedBackKey: String?,
+    multiVisible: Boolean,
+    preferNowPlayingOnStartup: Boolean,
+): String? {
+    val validKeys = rows.flatMap { r -> (0 until r.cardCount).map { r.keyAt(it) } }
+    savedBackKey?.takeIf { it in validKeys || (it == "multiview" && multiVisible) }?.let { return it }
+    if (preferNowPlayingOnStartup && HOME_NOW_PLAYING_KEY in validKeys) return HOME_NOW_PLAYING_KEY
+    return rows.firstOrNull { it.cardCount > 0 }?.keyAt(0) ?: "multiview".takeIf { multiVisible }
 }
 
 /**
@@ -192,7 +233,8 @@ fun HomeScreen(
     val now by live.now.collectAsState()
     val strip by live.strip.collectAsState()
     val logoSource by live.logoSource.collectAsState()
-    val previewingId by live.previewingId.collectAsState()
+    val previewingChannel by live.previewingChannel.collectAsState()
+    val previewingId = previewingChannel?.id
 
     // Sport On Now (approach taken from the naijaping fork, user 18 Dec): what's on now on the channels of the visible live
     // categories named like "Sport". One query and the guide, so it's there at once; SportsHub's game lookups took seconds each.
@@ -206,11 +248,20 @@ fun HomeScreen(
         if (!sportOn) emptyList() else sportChannels.mapNotNull { ch -> sportNow?.let { onNow(it, ch, now) }?.takeIf { isSportEvent(it, playing) }?.let { ch to it } }.take(20)
     }
 
+    val allProgs = remember(liveProgs, progs, sportNow) { liveProgs + progs + sportNow.orEmpty() }
+    val activeNowPlaying = previewingChannel?.let { ch -> ch to onNow(allProgs, ch, now) }
+
     val rows = listOfNotNull(
         movies?.takeIf { it.isNotEmpty() && "movies" !in hidden }?.let { HomeRow("movies", R.string.home_row_movies, posters = it) },
         series?.takeIf { it.isNotEmpty() && "series" !in hidden }?.let { HomeRow("series", R.string.home_row_series, posters = it) },
-        // Always keep the top Favourites row visible (even with no favourites or EPG yet) so the TV Guide tile is immediately accessible.
-        if ("favourites" !in hidden) HomeRow("favourites", R.string.home_row_favourites, favourites.map { it to onNow(progs, it, now) }, hasGuideTile = true) else null,
+        // Always keep the top Favourites / On Now row visible (even with no favourites or EPG yet) so Now Playing and TV Guide are immediately accessible.
+        if (HOME_FAVOURITES_ROW_KEY !in hidden) HomeRow(
+            HOME_FAVOURITES_ROW_KEY,
+            R.string.home_row_favourites,
+            favourites.map { it to onNow(progs, it, now) },
+            nowPlaying = activeNowPlaying,
+            hasGuideTile = true,
+        ) else null,
         sport.takeIf { it.isNotEmpty() }?.let { l -> HomeRow("sport", R.string.home_row_sport, l) },
         // From the guide already loaded for these two rows' channels.
         startingIn(progs, favourites + recents, now + 1, now + HOUR).takeIf { it.isNotEmpty() && "soon" !in hidden }?.let { l -> HomeRow("soon", R.string.home_row_soon, l.map { it.ch to it.p }, later = true) },
@@ -234,8 +285,7 @@ fun HomeScreen(
     val resumingHomePreview = !touched &&
         settings.lastChannelOnStart == org.imdtv.iptvtv.data.settings.LastChannelOnStart.HOME_PREVIEW &&
         settings.lastLiveChannelId != null
-    val playingCh = live.previewing
-        ?: (recents + favourites).find { it.id == previewingId }
+    val playingCh = previewingChannel
         ?: liveFocused.takeIf { resumingHomePreview && it?.id == settings.lastLiveChannelId }
     val (effectiveHero, heroCh) = resolveHomeHero(hero, playingCh, touched)
     (effectiveHero as? VodItem)?.let { item -> LaunchedEffect(item.detailKey) { delay(500); vod.loadDetail(item) } }
@@ -244,18 +294,16 @@ fun HomeScreen(
         if (settings.autoplayOnScroll && touched) LaunchedEffect(ch.id) { delay(1_000); if (previewingId != ch.id) live.preview(ch) }
     }
 
-    // Back from a details page or full screen lands on the card opened; a fresh Home on the first card.
-    val keyOf = { r: HomeRow, i: Int ->
-        if (r.hasGuideTile && i == 0) "${r.key}:guide"
-        else {
-            val idx = if (r.hasGuideTile) i - 1 else i
-            r.key + ":" + (r.channels.getOrNull(idx)?.first?.id ?: r.posters.getOrNull(idx)?.id)
-        }
-    }
+    // Back from a details page or full screen lands on the card opened; a fresh Home on the first card (or Now Playing on startup preview).
     val back = remember { live.homeKey }
     val first = remember { FocusRequester() }
-    val target = back?.takeIf { k -> rows.any { r -> (0 until r.cardCount).any { keyOf(r, it) == k } } || (k == "multiview" && multi) }
-        ?: rows.firstOrNull()?.takeIf { it.cardCount > 0 }?.let { keyOf(it, 0) } ?: "multiview".takeIf { multi }
+    val target = resolveHomeFocusTarget(
+        rows = rows,
+        savedBackKey = back,
+        multiVisible = multi,
+        preferNowPlayingOnStartup = !touched &&
+            settings.lastChannelOnStart == org.imdtv.iptvtv.data.settings.LastChannelOnStart.HOME_PREVIEW,
+    )
     val loaded = movies != null && series != null
     val col = rememberLazyListState()
     // The card's row is scrolled to first: a row off screen isn't composed, so its card can't take focus.
@@ -263,7 +311,13 @@ fun HomeScreen(
     var waited by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { delay(1_000); waited = true }
     val settled = loaded && (sportNow != null || !sportOn) || waited
-    LaunchedEffect(settled, rows.firstOrNull()?.key) { if (settled && !touched) { col.scrollToItem(targetRow); androidx.compose.runtime.withFrameNanos { }; runCatching { first.requestFocus() } } }
+    LaunchedEffect(settled, target) {
+        if (settled && !touched) {
+            col.scrollToItem(targetRow)
+            androidx.compose.runtime.withFrameNanos { }
+            runCatching { first.requestFocus() }
+        }
+    }
 
     val backdrop = LocalGlassBackdrop.current
     val colors = LocalTheme.current.colors
@@ -308,7 +362,7 @@ fun HomeScreen(
         HomeHero(
             hero = effectiveHero,
             ch = heroCh,
-            progs = liveProgs + progs + sportNow.orEmpty(),
+            progs = allProgs,
             now = now,
             strip = strip,
             logoSource = logoSource,
@@ -325,33 +379,60 @@ fun HomeScreen(
             if (settled) rows.forEach { r ->
                 item(r.key) {
                     RowTitle(stringResource(r.title), start)
-                    val firstCard = (0 until r.cardCount).firstOrNull { keyOf(r, it) == target } ?: 0
-                    LazyRow(state = rememberLazyListState(firstCard), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    val firstCard = (0 until r.cardCount).firstOrNull { r.keyAt(it) == target } ?: 0
+                    val rowState = rememberLazyListState(firstCard)
+                    LaunchedEffect(settled, target, firstCard) {
+                        if (settled && !touched && target?.startsWith(r.key + ":") == true) {
+                            rowState.scrollToItem(firstCard)
+                            androidx.compose.runtime.withFrameNanos { }
+                            runCatching { first.requestFocus() }
+                        }
+                    }
+                    LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(start = start, end = 48.dp, top = 6.dp, bottom = 6.dp)) {
-                        if (r.hasGuideTile) item(key = "${r.key}:guide") {
-                            GuideTileCard(
-                                modifier = if (keyOf(r, 0) == target) Modifier.focusRequester(first) else Modifier,
-                                onFocused = {
-                                    // Preserve the resumed startup channel's hero until the user intentionally navigates.
-                                    // Deliberate navigation to TV Guide shows GuideTileHero without interrupting the stream.
-                                    if (touched || (playingCh == null && !resumingHomePreview)) {
-                                        hero = GuideTileHero
-                                    }
-                                },
-                                onClick = { live.homeKey = keyOf(r, 0); onOpenGuide() },
-                            )
+                        r.nowPlaying?.let { (nowCh, nowProg) ->
+                            val nowKey = r.keyAt(0)
+                            item(key = nowKey) {
+                                NowPlayingCard(
+                                    ch = nowCh,
+                                    p = nowProg,
+                                    now = now,
+                                    name = nowCh.displayName(strip),
+                                    logoSource = logoSource,
+                                    modifier = if (nowKey == target) Modifier.focusRequester(first) else Modifier,
+                                    onFocused = { hero = nowCh },
+                                    onClick = { live.homeKey = nowKey; onFullScreen(nowCh) },
+                                )
+                            }
+                        }
+                        if (r.hasGuideTile) {
+                            val guideSlot = if (r.nowPlaying != null) 1 else 0
+                            val guideKey = r.keyAt(guideSlot)
+                            item(key = guideKey) {
+                                GuideTileCard(
+                                    modifier = if (guideKey == target) Modifier.focusRequester(first) else Modifier,
+                                    onFocused = {
+                                        // Preserve the resumed startup channel's hero until the user intentionally navigates.
+                                        // Deliberate navigation to TV Guide shows GuideTileHero without interrupting the stream.
+                                        if (touched || (playingCh == null && !resumingHomePreview)) {
+                                            hero = GuideTileHero
+                                        }
+                                    },
+                                    onClick = { live.homeKey = guideKey; onOpenGuide() },
+                                )
+                            }
                         }
                         if (r.posters.isNotEmpty()) items(r.posters.size, key = { r.posters[it].id }) { i ->
                             val item = r.posters[i]
-                            val slot = if (r.hasGuideTile) i + 1 else i
-                            Poster(item, if (keyOf(r, slot) == target) Modifier.focusRequester(first) else Modifier, progress = progressFraction(item, progress), height = 150.dp,
-                                onFocused = { hero = item }, onClick = { live.homeKey = keyOf(r, slot); onOpen(item) })
+                            val slot = r.leadingCount + i
+                            Poster(item, if (r.keyAt(slot) == target) Modifier.focusRequester(first) else Modifier, progress = progressFraction(item, progress), height = 150.dp,
+                                onFocused = { hero = item }, onClick = { live.homeKey = r.keyAt(slot); onOpen(item) })
                         } else items(r.channels.size, key = { r.channels[it].first.id }) { i ->
                             val (ch, p) = r.channels[i]
-                            val slot = if (r.hasGuideTile) i + 1 else i
-                            ChannelCard(ch, p, now, (if (r.later && p != null) clockTime(p.start) + " · " else "") + ch.displayName(strip), logoSource, if (keyOf(r, slot) == target) Modifier.focusRequester(first) else Modifier,
+                            val slot = r.leadingCount + i
+                            ChannelCard(ch, p, now, (if (r.later && p != null) clockTime(p.start) + " · " else "") + ch.displayName(strip), logoSource, if (r.keyAt(slot) == target) Modifier.focusRequester(first) else Modifier,
                                 onFocused = { hero = if (r.later && p != null) GuideHit(ch, p) else ch }) {
-                                live.homeKey = keyOf(r, slot)
+                                live.homeKey = r.keyAt(slot)
                                 if (r.later && p != null) menus.menu = org.imdtv.iptvtv.ui.live.GuideMenu.Programme(ch, p) else onFullScreen(ch)
                             }
                         }
@@ -713,6 +794,162 @@ internal fun HomeHero(
                 p?.desc?.let { org.imdtv.iptvtv.ui.ScrollingText(it, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White.copy(alpha = .85f), maxLines = 4, modifier = Modifier.padding(top = 6.dp).testTag("homeHeroDesc")) }
             }
         }
+    }
+}
+
+/** Dynamic Now Playing shortcut tile placed immediately left of the TV Guide tile when a live channel is actively playing. */
+@Composable
+internal fun NowPlayingCard(
+    ch: ChannelEntity,
+    p: GuideProgramme?,
+    now: Long,
+    name: String,
+    logoSource: List<org.imdtv.iptvtv.data.settings.LogoKind>,
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val colors = LocalTheme.current.colors
+    val fullScreenDesc = stringResource(R.string.home_now_playing_fullscreen_desc, name)
+    FocusBox(
+        onClick = onClick,
+        onFocused = onFocused,
+        modifier = modifier
+            .testTag("homeNowPlayingTile")
+            .semantics { contentDescription = fullScreenDesc },
+    ) { f ->
+        Column(Modifier.width(196.dp)) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(110.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .glass(RoundedCornerShape(10.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                colors.focus.copy(alpha = if (f) .28f else .14f),
+                                Color(0x26FFFFFF),
+                            ),
+                        ),
+                    )
+                    .border(if (f) 3.dp else 1.dp, if (f) Color.White else Color(0x40FFFFFF), RoundedCornerShape(10.dp)),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 12.dp)
+                        .testTag("homeNowPlayingLogo"),
+                ) {
+                    ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
+                }
+                Row(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xA6000000))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .testTag("homeNowPlayingBadge"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(Modifier.size(5.dp).clip(CircleShape).background(Color(0xFFFF3B3B)))
+                    Text(
+                        stringResource(R.string.home_now_playing),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (f) colors.focus.copy(alpha = .45f) else Color(0x80000000))
+                        .testTag("homeNowPlayingFullscreenIcon"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    FullscreenExpandIcon(
+                        tint = Color.White.copy(alpha = if (f) 1f else .85f),
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+            Text(
+                p?.title ?: name,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp).testTag("homeNowPlayingTitle"),
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    name,
+                    fontSize = 11.sp,
+                    color = colors.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).testTag("homeNowPlayingChannelName"),
+                )
+                p?.takeIf { it.stop > it.start }?.let { prog ->
+                    Text(
+                        stringResource(R.string.home_now_playing_ends, clockTime(prog.stop)),
+                        fontSize = 11.sp,
+                        color = if (f) Color.White.copy(alpha = .85f) else colors.muted,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("homeNowPlayingEndTime"),
+                    )
+                }
+            }
+            p?.takeIf { it.start <= now && it.stop > it.start }?.let { prog ->
+                Box(
+                    Modifier
+                        .padding(top = 4.dp)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0x33FFFFFF))
+                        .testTag("homeNowPlayingProgress"),
+                ) {
+                    Box(Modifier.fillMaxWidth(progressOf(prog, now)).fillMaxHeight().background(Color.White))
+                }
+            }
+        }
+    }
+}
+
+/** Crisp four-corner fullscreen expand icon indicating direct transfer to fullscreen playback. */
+@Composable
+private fun FullscreenExpandIcon(tint: Color, modifier: Modifier) {
+    Canvas(modifier) {
+        val stroke = Stroke(1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val inset = size.minDimension * .10f
+        val arm = size.minDimension * .30f
+        val left = inset
+        val top = inset
+        val right = size.width - inset
+        val bottom = size.height - inset
+        val corners = Path().apply {
+            // Top-left
+            moveTo(left, top + arm); lineTo(left, top); lineTo(left + arm, top)
+            // Top-right
+            moveTo(right - arm, top); lineTo(right, top); lineTo(right, top + arm)
+            // Bottom-left
+            moveTo(left, bottom - arm); lineTo(left, bottom); lineTo(left + arm, bottom)
+            // Bottom-right
+            moveTo(right - arm, bottom); lineTo(right, bottom); lineTo(right, bottom - arm)
+        }
+        drawPath(corners, tint, style = stroke)
     }
 }
 

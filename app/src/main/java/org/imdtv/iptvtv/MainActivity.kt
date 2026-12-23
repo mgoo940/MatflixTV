@@ -397,10 +397,13 @@ class MainActivity : ComponentActivity() {
                     app.resumeLive = { live.focused.value?.let(live::preview) }
                     val full: (org.imdtv.iptvtv.data.db.ChannelEntity) -> Unit = { ch ->
                         if (!app.takeMultiPick(ch)) {
-                        live.focused.value = ch // #88/#99: from SportsHub the guide never focused it, so OK showed the old channel's info
-                        live.preview(ch)
-                        live.watched(ch)
-                        app.playFullScreen(ch.displayName(live.strip.value), live = true)
+                            val alreadyPlaying = live.isActivelyPlaying(ch)
+                            val key = if (alreadyPlaying) live.playingListKey(ch) else null
+                            if (alreadyPlaying) live.toPlayingList(ch)
+                            live.focused.value = ch // #88/#99: from SportsHub the guide never focused it, so OK showed the old channel's info
+                            if (!alreadyPlaying) live.preview(ch)
+                            if (alreadyPlaying) live.watched(ch, key) else live.watched(ch)
+                            app.playFullScreen(ch.displayName(live.strip.value), live = true)
                         }
                     }
                     // #65: a tile's channel full screen, as from search: Back lands on it in its own category. The paused stream isn't played again.

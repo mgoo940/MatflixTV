@@ -197,6 +197,11 @@ class PlayerManager(private val context: Context) {
     /** The stream loaded now; null once stopped (including while the app is in the background). */
     val playingUrl: StateFlow<String?> = _playingUrl
 
+    /** True when the live stream (or an active local timeshift / provider catch-up session for it) can transfer to full screen without reloading. */
+    fun canTransferLiveSessionWithoutReload(streamUrl: String?): Boolean =
+        !vod && streamUrl != null && streamUrl == url &&
+            (player.playbackState != Player.STATE_IDLE || catchUpActive || catchUpJob?.isActive == true)
+
     private val _buffering = MutableStateFlow(false)
     /** Loading (a new stream starting or a rebuffer): full screen shows a spinner instead of a bare black screen. */
     val buffering: StateFlow<Boolean> = _buffering
@@ -245,12 +250,19 @@ class PlayerManager(private val context: Context) {
                 Log.i(TAG, "state ${arrayOf("?", "IDLE", "BUFFERING", "READY", "ENDED")[state]} ${tail(url)}")
                 if (state == Player.STATE_READY) {
                     retries = 0; waiting = false; _errors.tryEmit(null); hlsPlayed = hlsForm != HlsForm.NONE
+                    if (catchUpActive) {
+                        catchUpEverReady = true
+                        if (player.currentPosition >= 5_000L) catchUpConsecutiveShortEnds = 0
+                    }
                     if (!vod && startedAt > 0 && android.os.SystemClock.elapsedRealtime() - startedAt < QUICK_MS) quickHost = host(url)
                     startedAt = 0
                 }
                 _buffering.value = state == Player.STATE_BUFFERING
                 holdGuide(state == Player.STATE_BUFFERING || state == Player.STATE_READY)
-                if (state == Player.STATE_ENDED && vod) url?.let { _ended.tryEmit(it) }
+                if (state == Player.STATE_ENDED) {
+                    if (vod) url?.let { _ended.tryEmit(it) }
+                    else if (catchUpActive) handleCatchUpStreamEnded()
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) = onPlayingChanged(isPlaying)
@@ -314,7 +326,8 @@ class PlayerManager(private val context: Context) {
         if (catchUpActive) {
             val activeUri = player.currentMediaItem?.localConfiguration?.uri?.toString()
             if (activeUri != null) {
-                openCatchUpStream(activeUri, loadGen)
+                val resumePos = player.currentPosition.coerceAtLeast(0L).takeIf { it > 0L } ?: catchUpInitialSeekOffsetMs
+                openCatchUpStream(activeUri, loadGen, initialSeekOffsetMs = resumePos)
                 return true
             }
         }
@@ -324,12 +337,25 @@ class PlayerManager(private val context: Context) {
 
     @androidx.annotation.VisibleForTesting
     internal fun streamError(error: PlaybackException) {
+        // Provider idle socket timeout while paused in catch-up live-rewind mode: preserve the paused
+        // timestamp and close the dead connection cleanly instead of showing an error or falling back.
+        if (usingProviderCatchUpRewind && !player.playWhenReady) {
+            val now = wallClockMs()
+            if (catchUpPausedAtMs == null) catchUpPausedAtMs = currentCatchUpPlayhead(now) ?: now
+            catchUpNeedsResumeReload = true
+            Log.i(TAG, "catch-up live rewind: paused stream closed (${error.errorCodeName}), preserving paused position for resume")
+            player.stop()
+            player.clearMediaItems()
+            closeLive()
+            player.playWhenReady = false
+            return
+        }
         if (catchUpActive) {
             val fb = catchUpFallbackUrl
             if (fb != null) {
                 catchUpFallbackUrl = null
                 Log.i(TAG, "catch-up live rewind: trying alternate link form")
-                openCatchUpStream(fb, loadGen)
+                openCatchUpStream(fb, loadGen, initialSeekOffsetMs = catchUpInitialSeekOffsetMs)
                 return
             }
             fallbackCatchUpToLocalLive("playback error ${error.errorCodeName}")
@@ -583,8 +609,15 @@ class PlayerManager(private val context: Context) {
             handler.postDelayed(this, WATCH_MS)
             // Paused for as long as is kept: goes on from there, before the picture's place is dropped.
             if (shift != null && !player.playWhenReady) shiftState()?.let { (behind, most) -> if (behind >= most - 5_000 && most > 60_000) { if (shift is Timeshift) shiftTo(0); player.playWhenReady = true } }
-            // IDLE = a retry is pending; not playing = paused on purpose.
-            if (player.playbackState == Player.STATE_IDLE || !player.playWhenReady) { frames.reset(); firstFrameClock.reset(); return stall.reset() }
+            // IDLE = a retry is pending; ENDED = natural archive completion; not playing = paused on purpose; catchUpJob active = awaiting parental PIN or catch-up URL.
+            if (catchUpActive && player.playbackState == Player.STATE_ENDED) {
+                handleCatchUpStreamEnded()
+                frames.reset(); firstFrameClock.reset(); return stall.reset()
+            }
+            if (catchUpActive && player.currentPosition >= 5_000L) catchUpConsecutiveShortEnds = 0
+            if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED || !player.playWhenReady || catchUpJob?.isActive == true) {
+                frames.reset(); firstFrameClock.reset(); return stall.reset()
+            }
             // Only up to what playing again waits for: a full buffer that doesn't play is a freeze.
             val loaded = if (player.playbackState == Player.STATE_BUFFERING) player.totalBufferedDuration.coerceAtMost(bufferMs(bufferSeconds).second.toLong()) else 0
             val nowMs = android.os.SystemClock.elapsedRealtime()
@@ -743,7 +776,14 @@ class PlayerManager(private val context: Context) {
     /** #79 Live pause: minutes of the channel kept on disk, 0 = off. Applied from settings before live playback starts. */
     var timeshiftMinutes = 0
         // Switched on or off with a channel playing: going back to that channel starts it again, with or without live pause (user, 2 Dec).
-        set(v) { if (v != field && url != null && !vod) shiftChanged = true; field = v }
+        set(v) {
+            if (v != field && url != null && !vod) shiftChanged = true
+            field = v
+            if (v <= 0) {
+                stopScan()
+                _shifting.value = false
+            }
+        }
     fun markShiftConfigChanged() { if (url != null && !vod) shiftChanged = true }
     private var shiftChanged = false
     private val shiftDir = java.io.File(context.cacheDir, "timeshift")
@@ -752,6 +792,9 @@ class PlayerManager(private val context: Context) {
     private val _shifting = MutableStateFlow(false)
     /** The channel playing can be paused and rewound (either via local buffer or provider catch-up). */
     val shifting: StateFlow<Boolean> = _shifting
+    /** Injectable wall clock for deterministic unit/Robolectric testing of live pause and catch-up timing. */
+    @androidx.annotation.VisibleForTesting
+    internal var wallClockMs: () -> Long = System::currentTimeMillis
     /** True when provider catch-up live rewind is configured for the active live channel (zero local buffer). */
     internal val usingProviderCatchUpRewind: Boolean get() = !vod && catchUpRewind != null && timeshiftMinutes > 0
     /** True when currently playing a provider catch-up stream initiated by live pause/rewind. */
@@ -761,6 +804,12 @@ class PlayerManager(private val context: Context) {
     private var catchUpRewind: CatchUpRewindConfig? = null
     private var catchUpActive = false
     private var catchUpStartMs = 0L
+    private var catchUpStopMs = 0L
+    private var catchUpInitialSeekOffsetMs = 0L
+    private var catchUpEverReady = false
+    private var catchUpNeedsResumeReload = false
+    private var catchUpConsecutiveShortEnds = 0
+    private var catchUpLiveLagMs = 0L
     private var catchUpPausedAtMs: Long? = null
     private var catchUpPendingTargetMs: Long? = null
     private var catchUpFallbackUrl: String? = null
@@ -805,6 +854,12 @@ class PlayerManager(private val context: Context) {
         catchUpJob?.cancel(); catchUpJob = null
         catchUpActive = false
         catchUpStartMs = 0L
+        catchUpStopMs = 0L
+        catchUpInitialSeekOffsetMs = 0L
+        catchUpEverReady = false
+        catchUpNeedsResumeReload = false
+        catchUpConsecutiveShortEnds = 0
+        catchUpLiveLagMs = 0L
         catchUpPausedAtMs = null
         catchUpPendingTargetMs = null
         catchUpFallbackUrl = null
@@ -812,19 +867,40 @@ class PlayerManager(private val context: Context) {
     }
 
     private fun currentCatchUpPlayhead(now: Long): Long? {
+        val cu = catchUpRewind ?: return null
         if (!usingProviderCatchUpRewind) return null
-        catchUpPendingTargetMs?.let { return it.coerceAtMost(now) }
+        val oldest = now - cu.windowMs
+        catchUpPendingTargetMs?.let { return it.coerceIn(oldest, now) }
         if (catchUpActive) {
-            return (catchUpStartMs + player.currentPosition.coerceAtLeast(0L)).coerceAtMost(now)
+            val raw = if (!player.playWhenReady && catchUpPausedAtMs != null) {
+                catchUpPausedAtMs!!
+            } else {
+                catchUpStartMs + player.currentPosition.coerceAtLeast(0L)
+            }
+            return raw.coerceIn(oldest, now)
         }
-        return catchUpPausedAtMs ?: now
+        val liveAt = catchUpPausedAtMs ?: (now - catchUpLiveLagMs)
+        return liveAt.coerceIn(oldest, now)
     }
+
+    /** Current wall-clock archive playhead while playing a provider catch-up live-rewind stream, or null when live. */
+    internal fun currentCatchUpPlayheadMs(now: Long = wallClockMs()): Long? =
+        if (catchUpActive) currentCatchUpPlayhead(now) else null
+
+    /** Actual provider archive start timestamp of the active catch-up segment (0 when live). */
+    @androidx.annotation.VisibleForTesting
+    internal val activeCatchUpSegmentStartMs: Long get() = if (catchUpActive) catchUpStartMs else 0L
+
+    /** Requested stop timestamp of the active catch-up segment (0 when live). */
+    @androidx.annotation.VisibleForTesting
+    internal val activeCatchUpSegmentStopMs: Long get() = if (catchUpActive) catchUpStopMs else 0L
 
     /** When what is on screen arrived. */
     private fun shiftPlayhead(): Long? = (shiftBase ?: (shift as? Timeshift)?.began)?.plus(player.currentPosition)
 
     /** How far behind live the picture is, and how far back it can go (both ms behind now); null = no live pause here. */
-    fun shiftState(now: Long = System.currentTimeMillis()): Pair<Long, Long>? {
+    fun shiftState(now: Long = wallClockMs()): Pair<Long, Long>? {
+        if (timeshiftMinutes <= 0) return null
         val cu = catchUpRewind
         if (usingProviderCatchUpRewind && cu != null) {
             val at = currentCatchUpPlayhead(now) ?: return null
@@ -841,31 +917,45 @@ class PlayerManager(private val context: Context) {
     }
 
     fun shiftPause(on: Boolean) {
-        if (usingProviderCatchUpRewind) {
-            val pending = catchUpPendingTargetMs
+        if (timeshiftMinutes <= 0) return
+        val cu = catchUpRewind
+        if (usingProviderCatchUpRewind && cu != null) {
+            val now = wallClockMs()
             stopScan()
             if (on) {
-                if (!catchUpActive && catchUpPausedAtMs == null) catchUpPausedAtMs = System.currentTimeMillis()
+                if (catchUpPausedAtMs == null) catchUpPausedAtMs = currentCatchUpPlayhead(now) ?: now
                 player.playWhenReady = false
                 view?.keepScreenOn = true
                 return
             }
-            if (pending != null) {
-                catchUpPendingTargetMs = null
-                seekCatchUpToTime(pending)
-                return
-            }
-            if (catchUpActive) {
-                player.playWhenReady = true
-                return
-            }
+            val pending = catchUpPendingTargetMs
             val pausedAt = catchUpPausedAtMs
+            val readyWithBuffer = !catchUpNeedsResumeReload && player.playbackState == Player.STATE_READY
+            val action = computeCatchUpResumeAction(
+                nowMs = now,
+                pausedAtMs = pausedAt,
+                pendingTargetMs = pending,
+                windowMs = cu.windowMs,
+                inCatchUpPlayback = catchUpActive,
+                playerReadyWithBuffer = readyWithBuffer,
+                liveBufferedMs = player.totalBufferedDuration.coerceAtLeast(0L),
+                granularityMs = cu.granularityMs,
+                minCatchUpBehindMs = CATCHUP_MIN_BEHIND_MS,
+            )
+            catchUpPendingTargetMs = null
             catchUpPausedAtMs = null
-            val behind = if (pausedAt != null) System.currentTimeMillis() - pausedAt else 0L
-            if (pausedAt != null && behind >= CATCHUP_MIN_BEHIND_MS) {
-                seekCatchUpToTime(pausedAt)
-            } else {
-                player.playWhenReady = true
+            catchUpNeedsResumeReload = false
+            when (action) {
+                CatchUpResumeAction.ResumeInPlace -> {
+                    if (!catchUpActive && pausedAt != null) {
+                        val buffered = player.totalBufferedDuration.coerceAtLeast(0L)
+                        val elapsed = (now - pausedAt).coerceAtLeast(0L)
+                        catchUpLiveLagMs = if (buffered > 0L) minOf(elapsed, buffered) else elapsed
+                    }
+                    player.playWhenReady = true
+                }
+                CatchUpResumeAction.ReconnectLive -> shiftToLive()
+                is CatchUpResumeAction.OpenCatchUp -> seekCatchUpToTime(action.targetMs, nowMs = now)
             }
             return
         }
@@ -883,26 +973,65 @@ class PlayerManager(private val context: Context) {
     fun skipMs(dir: Int, default: Long) = (if (dir > 0) skipForwardMs else skipBackMs).takeIf { it > 0 } ?: default
 
     fun shiftBy(ms: Long) {
+        if (timeshiftMinutes <= 0) return
         stopScan()
         moveBy(ms)
     }
     private fun moveBy(ms: Long) {
         val cu = catchUpRewind
         if (usingProviderCatchUpRewind && cu != null) {
-            val now = System.currentTimeMillis()
+            val now = wallClockMs()
             val cur = currentCatchUpPlayhead(now) ?: now
+            val target = computeCatchUpSeekTarget(now, cur, ms, cu.windowMs, minCatchUpBehindMs = CATCHUP_MIN_BEHIND_MS)
+            // While paused, step the target timestamp locally and open a single catch-up stream on resume.
+            if (!player.playWhenReady) {
+                when (target) {
+                    CatchUpSeekTarget.ToLive -> {
+                        catchUpPendingTargetMs = null
+                        catchUpPausedAtMs = now
+                    }
+                    is CatchUpSeekTarget.AtTime -> {
+                        catchUpPendingTargetMs = target.targetMs
+                        catchUpPausedAtMs = target.targetMs
+                    }
+                }
+                return
+            }
             catchUpPendingTargetMs = null
-            when (val target = computeCatchUpSeekTarget(now, cur, ms, cu.windowMs, minCatchUpBehindMs = CATCHUP_MIN_BEHIND_MS)) {
+            catchUpPausedAtMs = null
+            when (target) {
                 CatchUpSeekTarget.ToLive -> shiftToLive()
                 is CatchUpSeekTarget.AtTime -> {
                     // If already inside an open catch-up stream and the target is within its seekable range, seek locally first.
                     val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
                     val localPos = target.targetMs - catchUpStartMs
-                    if (catchUpActive && player.isCurrentMediaItemSeekable && localPos >= 0L && (dur == null || localPos < dur - 2_000L)) {
-                        player.seekTo(localPos)
-                        stall.reset(); frames.reset()
+                    val canSeekLocally = catchUpActive && !catchUpNeedsResumeReload && player.isCurrentMediaItemSeekable &&
+                        localPos >= 0L && (dur == null || localPos < dur - 2_000L)
+                    if (canSeekLocally) {
+                        if (!cu.parentalEnabled()) {
+                            player.seekTo(localPos)
+                            stall.reset(); frames.reset()
+                        } else {
+                            val gen = loadGen
+                            catchUpJob?.cancel()
+                            catchUpJob = scope.launch {
+                                val allowed = try {
+                                    cu.allowPlayback(target.targetMs)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "catch-up parental check failed: $e")
+                                    false
+                                }
+                                if (gen != loadGen || catchUpRewind !== cu || !catchUpActive) return@launch
+                                if (allowed) {
+                                    player.seekTo(localPos)
+                                    stall.reset(); frames.reset()
+                                }
+                            }
+                        }
                     } else {
-                        seekCatchUpToTime(target.targetMs)
+                        seekCatchUpToTime(target.targetMs, nowMs = now)
                     }
                 }
             }
@@ -912,11 +1041,40 @@ class PlayerManager(private val context: Context) {
         shiftPlayhead()?.let { shiftTo(it + ms) }
     }
     fun shiftToLive() {
+        if (timeshiftMinutes <= 0) return
         stopScan()
-        if (usingProviderCatchUpRewind) {
-            val wasCatchUp = catchUpActive || catchUpJob != null
+        val cu = catchUpRewind
+        if (usingProviderCatchUpRewind && cu != null) {
+            val wasCatchUp = catchUpActive
+            val needReload = catchUpActive || catchUpJob != null || catchUpNeedsResumeReload ||
+                catchUpLiveLagMs > 0L || player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED
             resetCatchUpSession(clearConfig = false)
-            if (wasCatchUp) {
+            if (needReload) {
+                if (wasCatchUp && cu.parentalEnabled()) {
+                    val gen = loadGen
+                    val now = wallClockMs()
+                    player.stop()
+                    player.clearMediaItems()
+                    closeLive()
+                    catchUpJob = scope.launch {
+                        val allowed = try {
+                            cu.allowPlayback(now)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "catch-up live return parental check failed: $e")
+                            false
+                        }
+                        if (gen != loadGen || catchUpRewind !== cu) return@launch
+                        if (allowed) {
+                            player.playWhenReady = true
+                            start()
+                        } else {
+                            cu.onParentalDenied()
+                        }
+                    }
+                    return
+                }
                 player.stop()
                 player.clearMediaItems()
                 closeLive()
@@ -931,24 +1089,118 @@ class PlayerManager(private val context: Context) {
         player.playWhenReady = true
     }
 
-    private fun seekCatchUpToTime(targetMs: Long) {
+    /**
+     * Handles natural `STATE_ENDED` of a provider catch-up live-rewind stream: continues seamlessly
+     * into the next archive segment while behind live, or returns automatically to live playback at
+     * the live edge without falsely marking catch-up as failed.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun handleCatchUpStreamEnded(
+        nowMs: Long = wallClockMs(),
+        playedPositionMs: Long = player.currentPosition.coerceAtLeast(0L),
+        everReady: Boolean = catchUpEverReady,
+    ) {
+        if (!catchUpActive || vod) return
+        val cu = catchUpRewind ?: return
+        if (!player.playWhenReady) {
+            if (catchUpPausedAtMs == null) catchUpPausedAtMs = currentCatchUpPlayhead(nowMs) ?: nowMs
+            catchUpNeedsResumeReload = true
+            return
+        }
+        val posMs = playedPositionMs.coerceAtLeast(0L)
+        val action = resolveCatchUpStreamEnd(
+            nowMs = nowMs,
+            segmentStartMs = catchUpStartMs,
+            segmentStopMs = catchUpStopMs,
+            playedPositionMs = posMs,
+            everReady = everReady,
+            consecutiveShortEnds = catchUpConsecutiveShortEnds,
+            granularityMs = cu.granularityMs,
+            liveEdgeMarginMs = CATCHUP_LIVE_EDGE_MARGIN_MS,
+        )
+        when (action) {
+            CatchUpEndAction.ReturnToLive -> {
+                Log.i(TAG, "catch-up live rewind reached live edge, returning to live ${tail(url)}")
+                catchUpConsecutiveShortEnds = 0
+                shiftToLive()
+            }
+            is CatchUpEndAction.ContinueSegment -> {
+                val advancedMs = action.nextStartMs - catchUpStartMs
+                if (posMs < 5_000L && !everReady) catchUpConsecutiveShortEnds++
+                else if (posMs in 1L..4_999L && advancedMs < 15_000L) catchUpConsecutiveShortEnds++
+                else catchUpConsecutiveShortEnds = 0
+                Log.i(TAG, "catch-up live rewind segment completed, continuing at ${(nowMs - action.nextStartMs) / 1000} s behind ${tail(url)}")
+                seekCatchUpToTime(action.nextStartMs, nowMs = nowMs, fromSegmentEnd = true)
+            }
+            CatchUpEndAction.FallbackToLocal -> {
+                fallbackCatchUpToLocalLive("catch-up segment ended prematurely without playback")
+            }
+        }
+    }
+
+    private fun seekCatchUpToTime(targetMs: Long, nowMs: Long = wallClockMs(), fromSegmentEnd: Boolean = false) {
         val cu = catchUpRewind ?: return
         val gen = loadGen
+        val request = computeCatchUpSegmentRequest(
+            nowMs = nowMs,
+            desiredTargetMs = targetMs,
+            windowMs = cu.windowMs,
+            chunkMs = CATCHUP_CHUNK_MS,
+            granularityMs = cu.granularityMs,
+            minCatchUpBehindMs = CATCHUP_MIN_BEHIND_MS,
+        )
+        val checkParental = cu.parentalEnabled()
+        val wasPlaying = player.playWhenReady
         catchUpJob?.cancel()
         catchUpPausedAtMs = null
-        catchUpPendingTargetMs = targetMs
+        catchUpNeedsResumeReload = false
+        catchUpLiveLagMs = 0L
+        catchUpPendingTargetMs = request.effectivePlayStartMs
         catchUpFallbackUrl = null
-        // Stop live or previous catch-up stream BEFORE opening the new catch-up stream (single provider connection).
-        player.stop()
-        player.clearMediaItems()
-        closeLive()
-        val stopMs = (targetMs + CATCHUP_CHUNK_MS).coerceAtMost(System.currentTimeMillis())
-        val effectiveStopMs = maxOf(stopMs, targetMs + 60_000L)
-        Log.i(TAG, "catch-up live rewind: seeking to ${(System.currentTimeMillis() - targetMs) / 1000} s behind ${tail(url)}")
+        if (checkParental) {
+            // Pause while awaiting parental verification so locked content cannot play, without tearing down
+            // the current unlocked stream prematurely if the user cancels the PIN prompt.
+            player.playWhenReady = false
+        } else {
+            // Stop live or previous catch-up stream BEFORE opening the new catch-up stream (single provider connection).
+            player.stop()
+            player.clearMediaItems()
+            closeLive()
+        }
+        Log.i(TAG, "catch-up live rewind: seeking to ${(nowMs - request.effectivePlayStartMs) / 1000} s behind (archive start ${(nowMs - request.actualStartMs) / 1000} s, offset ${request.initialSeekOffsetMs / 1000} s) ${tail(url)}")
         catchUpJob = scope.launch {
+            if (checkParental) {
+                val allowed = try {
+                    cu.allowPlayback(request.effectivePlayStartMs)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "catch-up live rewind parental check failed: $e")
+                    false
+                }
+                if (gen != loadGen || catchUpRewind !== cu) return@launch
+                if (!allowed) {
+                    // Parental denial is not a provider error: do not mark catch-up failed or fall back to local buffer.
+                    catchUpPendingTargetMs = null
+                    if (fromSegmentEnd) {
+                        resetCatchUpSession(clearConfig = false)
+                        player.stop()
+                        player.clearMediaItems()
+                        closeLive()
+                        cu.onParentalDenied()
+                    } else {
+                        player.playWhenReady = wasPlaying
+                    }
+                    return@launch
+                }
+                // Approved: now stop live or previous catch-up stream BEFORE opening the new catch-up stream.
+                player.stop()
+                player.clearMediaItems()
+                closeLive()
+            }
             val links = try {
                 kotlinx.coroutines.withTimeoutOrNull(CATCHUP_RESOLVE_TIMEOUT_MS) {
-                    cu.resolveUrls(targetMs, effectiveStopMs)
+                    cu.resolveUrls(request.actualStartMs, request.requestStopMs)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -961,15 +1213,18 @@ class PlayerManager(private val context: Context) {
                 fallbackCatchUpToLocalLive("no catch-up URLs returned")
                 return@launch
             }
-            catchUpStartMs = targetMs
+            catchUpStartMs = request.actualStartMs
+            catchUpStopMs = request.requestStopMs
+            catchUpInitialSeekOffsetMs = request.initialSeekOffsetMs
+            catchUpEverReady = false
             catchUpPendingTargetMs = null
             catchUpActive = true
             catchUpFallbackUrl = links.getOrNull(1)
-            openCatchUpStream(links.first(), gen)
+            openCatchUpStream(links.first(), gen, initialSeekOffsetMs = request.initialSeekOffsetMs)
         }
     }
 
-    private fun openCatchUpStream(address: String, gen: Long) {
+    private fun openCatchUpStream(address: String, gen: Long, initialSeekOffsetMs: Long = 0L) {
         if (gen != loadGen) return
         lastFrame = null; loggedLag = null; firstFrameRendered = false; firstFrameClock.reset()
         val req = org.imdtv.iptvtv.data.source.streamRequest(address, userAgent, login)
@@ -992,7 +1247,8 @@ class PlayerManager(private val context: Context) {
             return
         }
         player.playWhenReady = true
-        player.setMediaSource(source)
+        if (initialSeekOffsetMs > 0L) player.setMediaSource(source, initialSeekOffsetMs)
+        else player.setMediaSource(source)
         player.prepare()
         stall.reset(START_STALL_MS)
         frames.reset()
@@ -1031,6 +1287,10 @@ class PlayerManager(private val context: Context) {
     var onRewindPastStart: ((behindMs: Long) -> Unit)? = null
 
     fun setScan(speed: Int) {
+        if (timeshiftMinutes <= 0) {
+            stopScan()
+            return
+        }
         if (usingProviderCatchUpRewind) {
             handler.removeCallbacks(scanTick)
             val prevSpeed = _scan.value
@@ -1060,7 +1320,7 @@ class PlayerManager(private val context: Context) {
             // speed < 0: visually scrub wall-clock timestamp smoothly while paused, then commit once when released/stopped.
             player.setPlaybackSpeed(1f)
             player.playWhenReady = false
-            val now = System.currentTimeMillis()
+            val now = wallClockMs()
             val cur = currentCatchUpPlayhead(now) ?: now
             scanAt = cur
             catchUpPendingTargetMs = cur
@@ -1087,13 +1347,14 @@ class PlayerManager(private val context: Context) {
 
     private val scanTick = object : Runnable {
         override fun run() {
+            if (timeshiftMinutes <= 0) return stopScan()
             val speed = _scan.value
             val (behind, most) = shiftState() ?: return setScan(0)
             if (usingProviderCatchUpRewind) {
                 if (speed > 0 && behind <= LIVE_MS + SCAN_TICK_MS * speed) { shiftToLive(); return }
                 if (speed < 0) {
                     val cu = catchUpRewind ?: return setScan(0)
-                    val now = System.currentTimeMillis()
+                    val now = wallClockMs()
                     val stepMs = speed * SCAN_TICK_MS * 4L // smooth scrubbing through catch-up archive
                     val next = ((scanAt ?: now) + stepMs).coerceAtLeast(now - cu.windowMs)
                     scanAt = next
@@ -1328,6 +1589,8 @@ class PlayerManager(private val context: Context) {
         const val QUICK_STALL_MS = 4_000L
         /** Minimum pause/rewind distance behind live before requesting a provider catch-up stream. */
         const val CATCHUP_MIN_BEHIND_MS = 15_000L
+        /** Distance from live edge at which a completed catch-up segment automatically returns to live. */
+        const val CATCHUP_LIVE_EDGE_MARGIN_MS = 15_000L
         /** Duration requested per provider catch-up live rewind stream segment. */
         const val CATCHUP_CHUNK_MS = 60 * 60_000L
         const val CATCHUP_RESOLVE_TIMEOUT_MS = 8_000L

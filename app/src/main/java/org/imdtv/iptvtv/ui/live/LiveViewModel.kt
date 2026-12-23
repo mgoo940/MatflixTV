@@ -249,12 +249,21 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The channel the player is showing; cleared when the player stops or plays something else (a movie). */
-    val previewingId: StateFlow<Long?> = combine(previewed, previewedUrl, player.playingUrl) { ch, u, url -> ch?.id?.takeIf { u == url } }
+    /** The channel the player is actively showing; cleared immediately when the player stops or plays something else (e.g. VOD). */
+    val previewingChannel: StateFlow<ChannelEntity?> = combine(previewed, previewedUrl, player.playingUrl) { ch, u, url ->
+        ch?.takeIf { u != null && u == url }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** The channel ID the player is showing; cleared when the player stops or plays something else (a movie). */
+    val previewingId: StateFlow<Long?> = previewingChannel.map { it?.id }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** The channel the guide's preview is playing, or null. */
-    val previewing: ChannelEntity? get() = previewed.value?.takeIf { it.id == previewingId.value }
+    val previewing: ChannelEntity? get() = previewingChannel.value
+
+    /** True when [ch] is already loaded in the shared live player and can transfer to full screen without reloading or reconnecting. */
+    fun isActivelyPlaying(ch: ChannelEntity): Boolean =
+        previewingChannel.value?.id == ch.id && player.canTransferLiveSessionWithoutReload(previewedUrl.value)
     /** Pending startup channel while guide preview initialises, so transient row-0 focus cannot override it. */
     val startupChannelId = MutableStateFlow<Long?>(null)
 
@@ -446,7 +455,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** [startMs] = position in the programme. A programme still on air keeps its full length: the stream ends at now. */
     fun playCatchUp(ch: ChannelEntity, p: org.imdtv.iptvtv.data.repo.GuideProgramme, startMs: Long = 0) {
         viewModelScope.launch {
-            if (!c.parental.allow(lockedNow(ch, p), "c${ch.id}@${p.start}", p.stop, ask = true)) return@launch
+            if (!allowCatchUpAccess(ch, p, p.start)) return@launch
             val prov = c.db.providerDao().get(ch.providerId) ?: return@launch
             val urls = c.catchUpLinks(prov, ch, p.start, p.stop)
             if (urls.isEmpty()) return@launch
@@ -470,12 +479,12 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** Channels where provider catch-up live rewind failed during this session (avoids retry loops). */
     private val failedCatchUpChannels = mutableSetOf<Long>()
 
-    // #140: rewinding live past what live pause kept (or with it off) goes on in catch-up, 30 s further back,
-    // unless the user explicitly selected Local Buffer Only.
+    // #140: rewinding live past what live pause kept goes on in catch-up, 30 s further back,
+    // only when master Live Pause & Rewind is enabled and Live Rewind Source is Automatic.
     init {
         player.onRewindPastStart = { behind ->
             val s = settings.value
-            if (s.catchUpOn && s.liveRewindSource != org.imdtv.iptvtv.data.settings.LiveRewindSource.LOCAL_BUFFER_ONLY) {
+            if (org.imdtv.iptvtv.player.shouldAutoSwitchToCatchUpOnRewindPastStart(s.timeshiftMinutes, s.catchUpOn, s.liveRewindSource)) {
                 previewed.value?.takeIf { it.archiveDays != null && it.id !in failedCatchUpChannels }?.let { ch ->
                     viewModelScope.launch {
                         val at = System.currentTimeMillis() - behind - 30_000
@@ -500,8 +509,47 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.parentalOn) return false
         return s.parentalLocked(ch.parentalLock || ch.categoryId?.let { c.db.categoryDao().get(it) }?.parentalLock == true, on?.ageRating)
     }
-    private suspend fun onNow(ch: ChannelEntity): GuideProgramme? = System.currentTimeMillis().let { now ->
-        guide.programmes(listOf(ch), now, now + 1)[ch.id].orEmpty().firstOrNull { it.start <= now && now < it.stop }
+    private suspend fun programmeAt(ch: ChannelEntity, atMs: Long): GuideProgramme? =
+        guide.programmes(listOf(ch), atMs, atMs + 1)[ch.id].orEmpty().firstOrNull { it.start <= atMs && atMs < it.stop }
+
+    private suspend fun onNow(ch: ChannelEntity): GuideProgramme? = programmeAt(ch, System.currentTimeMillis())
+
+    /**
+     * Shared channel-level and programme-level parental control check used by both explicit
+     * [playCatchUp] and provider catch-up live rewind (including seeks across programme boundaries).
+     */
+    internal suspend fun allowCatchUpAccess(ch: ChannelEntity, p: GuideProgramme?, atMs: Long): Boolean {
+        val key = p?.let { "c${ch.id}@${it.start}" } ?: "c${ch.id}"
+        val until = p?.stop ?: (atMs + 3_600_000L)
+        return c.parental.allow(lockedNow(ch, p), key, until, ask = true)
+    }
+
+    /**
+     * Verifies parental controls when provider catch-up live rewind seeks or continues to [targetMs].
+     * Reuses [allowCatchUpAccess] so programme boundaries and channel/category locks are always enforced.
+     */
+    private suspend fun allowCatchUpAt(ch: ChannelEntity, targetMs: Long): Boolean {
+        val s = c.settings.settings.first()
+        if (!s.parentalOn) return true
+        val prog = programmeAt(ch, targetMs)
+        val locked = lockedNow(ch, prog)
+        if (!locked) {
+            allowedOn = ch.id to prog?.start
+            return true
+        }
+        // If the user already unlocked this exact currently-airing programme in live preview(), honour that unlock
+        // (respecting UnlockFor.EVERY_TIME, where allow(..., ask = false) returns false and still prompts).
+        if (prog != null && allowedOn == ch.id to prog.start &&
+            c.parental.allow(locked = true, key = "c${ch.id}", until = prog.stop, ask = false)
+        ) {
+            return true
+        }
+        val allowed = allowCatchUpAccess(ch, prog, targetMs)
+        if (allowed) {
+            allowedOn = ch.id to prog?.start
+            lockedChannel.value = null
+        }
+        return allowed
     }
     /** The channel and programme start last let through: a new programme on the same channel is checked again. */
     private var allowedOn: Pair<Long, Long?>? = null
@@ -561,10 +609,21 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                     catchUpEnabledGlobally = s.catchUpOn,
                     catchUpFailedForChannel = src.id in failedCatchUpChannels,
                 )
+                val isXtreamCatchUp = p.type != org.imdtv.iptvtv.data.db.ProviderType.M3U ||
+                    src.catchupSource?.substringBefore('|')?.equals("xc", ignoreCase = true) == true
                 val catchUpConfig = if (rewindMode == org.imdtv.iptvtv.player.LiveRewindMode.PROVIDER_CATCHUP) {
                     org.imdtv.iptvtv.player.CatchUpRewindConfig(
                         channelId = src.id,
                         windowMs = org.imdtv.iptvtv.player.computeCatchUpWindowMs(src.archiveDays),
+                        granularityMs = org.imdtv.iptvtv.player.catchUpGranularityMs(isXtreamCatchUp),
+                        parentalEnabled = { settings.value.parentalOn },
+                        allowPlayback = { targetMs -> allowCatchUpAt(ch, targetMs) },
+                        onParentalDenied = {
+                            if (previewed.value?.id == ch.id) {
+                                previewed.value = null
+                                lockedChannel.value = ch
+                            }
+                        },
                         resolveUrls = { startMs, stopMs -> c.catchUpLinks(p, src, startMs, stopMs) },
                         onFailed = { failedCatchUpChannels += src.id },
                     )
@@ -608,15 +667,48 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun saveLast(ch: ChannelEntity, key: String?) = c.settings.update { it.copy(lastLiveChannelId = ch.id, lastLiveEntryKey = key) }
 
     init {
-        // Parental controls: a rated programme starting on the channel being watched is checked like a new channel.
+        // Parental controls: a rated programme starting on the channel being watched (live or catch-up rewind) is checked like a new channel.
         viewModelScope.launch {
             now.collect {
                 val ch = previewed.value ?: return@collect
                 if (!settings.value.parentalOn || previewJob?.isActive == true) return@collect
+                val catchUpAt = player.currentCatchUpPlayheadMs()
+                if (catchUpAt != null) {
+                    val on = programmeAt(ch, catchUpAt)
+                    if (allowedOn == ch.id to on?.start) return@collect
+                    if (lockedNow(ch, on)) {
+                        player.shiftPause(true)
+                        if (allowCatchUpAccess(ch, on, catchUpAt)) {
+                            allowedOn = ch.id to on?.start
+                            lockedChannel.value = null
+                            player.shiftPause(false)
+                        } else {
+                            player.stop()
+                            if (previewed.value?.id == ch.id) { previewed.value = null; lockedChannel.value = ch }
+                        }
+                    } else {
+                        allowedOn = ch.id to on?.start
+                    }
+                    return@collect
+                }
                 val on = onNow(ch)
                 if (allowedOn == ch.id to on?.start) return@collect
                 if (lockedNow(ch, on)) preview(ch) else allowedOn = ch.id to on?.start
             }
+        }
+        // Re-apply Live Pause & Rewind or Live Rewind Source setting changes immediately to an actively playing live channel.
+        viewModelScope.launch {
+            c.settings.settings
+                .map { Triple(it.timeshiftMinutes, it.liveRewindSource, it.catchUpOn) }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    val ch = previewed.value ?: return@collect
+                    val activeUrl = previewedUrl.value ?: return@collect
+                    if (player.playingUrl.value == activeUrl && previewJob?.isActive != true) {
+                        preview(ch, ask = false, key = previewedKey)
+                    }
+                }
         }
     }
 

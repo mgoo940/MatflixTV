@@ -5,4 +5,7 @@
     <string name="home_tv_guide_title">TV Guide</string>
     <string name="home_tv_guide_view_all">View all</string>
     <string name="home_tv_guide_desc">Browse all live channels and programmes</string>
+    <string name="home_now_playing">Now Playing</string>
+    <string name="home_now_playing_ends">Ends %1$s</string>
+    <string name="home_now_playing_fullscreen_desc">Watch %1$s full screen</string>
 </resources>
