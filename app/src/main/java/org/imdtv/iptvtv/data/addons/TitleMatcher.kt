@@ -35,13 +35,15 @@ object TitleMatcher {
     private val LEADING_BAR_TAG = Regex("""^\s*\|[^|]{1,14}\|\s*""")
     private val LEADING_BRACKET_TAG = Regex("""^\s*[\[\(][^\]\)]{1,18}[\]\)]\s*""")
     private val LEADING_PREFIX = Regex(
-        """^\s*(?:[A-Z]{2,4}|4K|8K|UHD|FHD|HD|SD|3D|VIP|RAW|NEW|TOP|CAM|HDR|DV|MULTI|VOSTFR|SUB|DUB|IMAX|IMDB|HEVC|H265|H264|X265|X264|NF|AMZN|DSNP|ATVP|HMAX|APPLE|NETFLIX|DISNEY|PRIME)\s*(?:\||:|-\s+|–\s+|—\s+|/\s*)\s*""",
+        """^\s*(?:[A-Z]{2,4}|4K|8K|UHD|FHD|HD|SD|3D|VIP|RAW|NEW|TOP(?:\s*250)?|CAM|HDR|DV|MULTI|VOSTFR|SUB|DUB|IMAX|IMDB|HEVC|H265|H264|X265|X264|NF|AMZN|DSNP|ATVP|HMAX|APPLE|NETFLIX|DISNEY|PRIME|MOVIES?|SERIES|SHOWS|VOD|KIDS|ANIME|DOCS?|DOCUMENTARY|BOXSET|NEW\s*RELEASES|LATEST|POPULAR|TRENDING|CINEMA|ENGLISH|BRITISH|INDIAN|HINDI|ARABIC|FRENCH|SPANISH|GERMAN|ITALIAN|TURKISH)\s*(?:\||:|-\s+|–\s+|—\s+|/\s*)\s*""",
         RegexOption.IGNORE_CASE,
     )
     private val LEADING_TWO_LETTER_SPACE = Regex(
         """^\s*(?:UK|US|EN|FR|DE|ES|IT|NL|PT|PL|TR|AR|IN|CA|AU|SE|NO|DK|FI|RU|GR|RO|BG|HU|CZ|SK|HR|RS|AL|BR|MX|LAT|EU)\s*[\|\-–—:]\s*""",
         RegexOption.IGNORE_CASE,
     )
+    /** Dots separating multi-character words/years in scene-style IPTV names ("The.Dark.Knight.2008"), preserving "S.W.A.T.", "Mr.", "H.265". */
+    private val WORD_DOT = Regex("""(?<=[\p{L}\p{N}]{2})\.(?=[\p{L}\p{N}]{2})""")
     private val BRACKETED_TAG = Regex(
         """[\(\[\{]\s*(?:4K|8K|UHD|FHD|HD|SD|CAM|TS|2160P|1080P|720P|480P|HDR10\+?|HDR|DV|DOLBY\s*VISION|DOLBY\s*ATMOS|ATMOS|HEVC|H\.?265|H\.?264|X265|X264|AV1|10BIT|60FPS|50FPS|30FPS|WEB-?DL|WEBRIP|BLU-?RAY|BDRIP|BRRIP|DVDRIP|REMUX|PROPER|REPACK|MULTI(?:\s*AUDIO)?|DUAL(?:\s*AUDIO)?|VOSTFR|SUB(?:BED)?|DUB(?:BED)?|EXTENDED(?:\s*(?:CUT|EDITION))?|DIRECTOR'?S\s*CUT|THEATRICAL(?:\s*CUT)?|UNRATED|UNCUT|REMASTERED|IMAX|3D|HSBS|HOU|RAW|VIP|NF|AMZN|DSNP|ATVP|HMAX|UK|US|EN|FR|DE|ES|IT|NL|PT|TR|AR|PL|RU|IN|LAT|SUB\s*[A-Z]{2}|DUB\s*[A-Z]{2}|tt\d{6,9})\s*[\)\]\}]""",
         RegexOption.IGNORE_CASE,
@@ -52,7 +54,6 @@ object TitleMatcher {
     )
     private val TRAILING_SHORT_LANG = Regex("""(?:\s*[\|\-–—/]\s*|\s+)(?:SUB|DUB)\s*$""", RegexOption.IGNORE_CASE)
     private val EDGE_SEPARATORS = Regex("""^[\s\|:\-–—/•·._]+|[\s\|:\-–—/•·._]+$""")
-    private val COMBINING_MARKS = Regex("""\p{InCombiningDiacriticalMarks}+""")
     private val APOSTROPHES = Regex("""['’`´]""")
     private val NON_ALNUM = Regex("""[^\p{L}\p{N}]+""")
     private val MULTI_SPACE = Regex("""\s+""")
@@ -97,6 +98,9 @@ object TitleMatcher {
             }
             if (s == before) return@repeat
         }
+
+        // 1b. Normalise underscore and scene-style dot word separators ("The.Dark.Knight.2008.1080p") without breaking abbreviations.
+        s = WORD_DOT.replace(s.replace('_', ' '), " ")
 
         // 2. Strip bracketed quality / audio / edition / IMDb tags anywhere in the title.
         s = BRACKETED_TAG.replace(s, " ")
@@ -172,7 +176,7 @@ object TitleMatcher {
     fun normalizeTitle(raw: String): String {
         if (raw.isBlank()) return ""
         val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
-        val noDiacritics = COMBINING_MARKS.replace(decomposed, "")
+        val noDiacritics = decomposed.filter { Character.getType(it) != Character.NON_SPACING_MARK.toInt() }
         val withAnd = noDiacritics.replace("&", " and ")
         val noApostrophes = APOSTROPHES.replace(withAnd, "")
         return MULTI_SPACE.replace(NON_ALNUM.replace(noApostrophes.lowercase(), " ").trim(), " ")
@@ -225,9 +229,17 @@ object TitleMatcher {
             if (nearYear.size == 1) return nearYear[0].id.lowercase()
             val articleExactYear = articleMatches.filter { it.year == targetYear }
             if (articleExactYear.size == 1) return articleExactYear[0].id.lowercase()
+            val articleNearYear = articleMatches.filter { it.year != null && abs(it.year - targetYear) == 1 }
+            if (articleNearYear.size == 1) return articleNearYear[0].id.lowercase()
             return null
         } else {
             if (exactMatches.size == 1) return exactMatches[0].id.lowercase()
+            if (exactMatches.size > 1) {
+                val primary = exactMatches.filter { normalizeTitle(it.name) == targetNorm }
+                if (primary.size == 1) return primary[0].id.lowercase()
+                return null
+            }
+            if (articleMatches.size == 1) return articleMatches[0].id.lowercase()
             return null
         }
     }

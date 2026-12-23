@@ -199,6 +199,86 @@ class BetterPostersTest {
         )
     }
 
+    @Test
+    fun iptvPlaylistTitlesUseLiteralSearchEqualsResolveNumericIdsAndDiscardV1NegativeCache() = runBlocking {
+        var baseUrl = ""
+        val seenCinemetaPaths = mutableListOf<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/api/addonCollectionGet" -> MockResponse().setBody(
+                        """{"result":{"addons":[{"transportUrl":"$baseUrl/bp/manifest.json","manifest":${betterPostersManifestJson()}}]}}""",
+                    )
+                    path.startsWith("/cinemeta/catalog/movie/top/search=") -> {
+                        seenCinemetaPaths += path
+                        when {
+                            path.contains("The%20Dark%20Knight") -> MockResponse().setBody(
+                                """{"metas":[{"id":"tt0468569","type":"movie","name":"The Dark Knight","releaseInfo":"2008","poster":"https://cinemeta.example/do-not-use.jpg"}]}""",
+                            )
+                            path.contains("Dune") -> MockResponse().setBody(
+                                """{"metas":[{"id":"tt0087182","type":"movie","name":"Dune","releaseInfo":"1984"},{"id":"tt1160419","type":"movie","name":"Dune","releaseInfo":"2021"}]}""",
+                            )
+                            else -> MockResponse().setBody("""{"metas":[]}""")
+                        }
+                    }
+                    path.startsWith("/cinemeta/catalog/series/top/search=") -> {
+                        seenCinemetaPaths += path
+                        MockResponse().setBody(
+                            """{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013","poster":"https://cinemeta.example/series-do-not-use.jpg"}]}""",
+                        )
+                    }
+                    path == "/bp/meta/movie/tt0468569.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0468569","poster":"https://images.btttr.cc/tt0468569.jpg"}}""",
+                    )
+                    path == "/bp/meta/series/tt0903747.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0903747","poster":"https://images.btttr.cc/tt0903747.jpg"}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        baseUrl = server.url("").toString().trimEnd('/')
+
+        val cacheDir = tmp.newFolder("cache_iptv")
+        // Seed a stale v1 disk cache containing a poisoned negative IMDb miss for The Dark Knight.
+        File(cacheDir, "better_posters_cache.json").writeText(
+            """{"version":1,"configFingerprint":"old","imdb":{"movie|the dark knight|2008":{"value":null,"updatedAt":${System.currentTimeMillis()}}},"posters":{}}""",
+        )
+
+        val prefs = newPrefs("bp_iptv")
+        val settings = SettingsRepository(prefs)
+        val repo = BetterPostersRepository(
+            cacheDir = cacheDir,
+            providerDao = FakeProviderDao(listOf(stremioProvider())),
+            stremioAuth = StremioAuth(http, json, api = baseUrl, link = baseUrl),
+            http = http,
+            settings = settings,
+            json = json,
+            scope = scope,
+            cinemetaManifestUrl = "$baseUrl/cinemeta/manifest.json",
+            discoveryRefreshMs = 60_000L,
+            discoveryRetryMs = 60_000L,
+        )
+
+        withTimeout(5_000) { repo.state.first { it.status == BetterPostersStatus.DETECTED } }
+
+        // Numeric Xtream movie ID + dot-separated IPTV title resolves via Cinemeta (literal search=) -> BetterPosters (NOT Cinemeta poster)
+        val moviePoster = repo.resolvePoster(Kind.MOVIE, "123456", "MOVIES | The.Dark.Knight.2008.1080p.BluRay", year = null)
+        assertEquals("https://images.btttr.cc/tt0468569.jpg", moviePoster)
+
+        // Numeric Xtream series ID + underscore/prefixed title resolves via Cinemeta -> BetterPosters
+        val seriesPoster = repo.resolvePoster(Kind.SERIES, "98765", "UK | Breaking_Bad_(2008)_4K", year = null)
+        assertEquals("https://images.btttr.cc/tt0903747.jpg", seriesPoster)
+
+        // Ambiguous title without year returns null so original playlist poster is preserved
+        assertNull(repo.resolvePoster(Kind.MOVIE, "55555", "Dune", year = null))
+
+        assertTrue("Cinemeta requests must use literal search= path syntax", seenCinemetaPaths.isNotEmpty())
+        assertTrue(seenCinemetaPaths.none { it.contains("search%3D", ignoreCase = true) })
+    }
+
     private class FakeProviderDao(initial: List<ProviderEntity>) : ProviderDao() {
         private val flow = MutableStateFlow(initial)
         override suspend fun insertRaw(p: ProviderEntity): Long { flow.value = flow.value + p; return p.id }

@@ -41,8 +41,8 @@ fun VodPosterImage(
         return
     }
     val bpState by repo.state.collectAsState()
-    val lookupKey = remember(item.kind, item.remoteId, item.name, item.year, bpState.active, bpState.configFingerprint, bpState.generation) {
-        "${item.kind.name}|${item.remoteId}|${item.name}|${item.year}|${bpState.active}|${bpState.configFingerprint}|${bpState.generation}"
+    val lookupKey = remember(item.providerId, item.kind, item.remoteId, item.name, item.year, bpState.active, bpState.configFingerprint, bpState.generation) {
+        "${item.providerId}|${item.kind.name}|${item.remoteId}|${item.name}|${item.year}|${bpState.active}|${bpState.configFingerprint}|${bpState.generation}"
     }
     var resolvedUrl by remember(lookupKey) {
         mutableStateOf(
@@ -95,8 +95,8 @@ fun rememberPreferredPoster(item: VodItem?, enabled: Boolean = true): String? {
     val repo = LocalBetterPosters.current ?: return item.poster
     if (!enabled) return item.poster
     val bpState by repo.state.collectAsState()
-    val lookupKey = remember(item.kind, item.remoteId, item.name, item.year, bpState.active, bpState.configFingerprint, bpState.generation) {
-        "${item.kind.name}|${item.remoteId}|${item.name}|${item.year}|${bpState.active}|${bpState.configFingerprint}|${bpState.generation}"
+    val lookupKey = remember(item.providerId, item.kind, item.remoteId, item.name, item.year, bpState.active, bpState.configFingerprint, bpState.generation) {
+        "${item.providerId}|${item.kind.name}|${item.remoteId}|${item.name}|${item.year}|${bpState.active}|${bpState.configFingerprint}|${bpState.generation}"
     }
     var resolvedUrl by remember(lookupKey) {
         mutableStateOf(

@@ -467,13 +467,20 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // #140: rewinding live past what live pause kept (or with it off) goes on in catch-up, 30 s further back.
+    /** Channels where provider catch-up live rewind failed during this session (avoids retry loops). */
+    private val failedCatchUpChannels = mutableSetOf<Long>()
+
+    // #140: rewinding live past what live pause kept (or with it off) goes on in catch-up, 30 s further back,
+    // unless the user explicitly selected Local Buffer Only.
     init {
         player.onRewindPastStart = { behind ->
-            previewed.value?.takeIf { it.hasCatchUp }?.let { ch ->
-                viewModelScope.launch {
-                    val at = System.currentTimeMillis() - behind - 30_000
-                    catchUpTarget(guide.programmes(listOf(ch), at, at + 1)[ch.id].orEmpty(), at)?.let { (p, off) -> playCatchUp(ch, p, off) }
+            val s = settings.value
+            if (s.catchUpOn && s.liveRewindSource != org.imdtv.iptvtv.data.settings.LiveRewindSource.LOCAL_BUFFER_ONLY) {
+                previewed.value?.takeIf { it.archiveDays != null && it.id !in failedCatchUpChannels }?.let { ch ->
+                    viewModelScope.launch {
+                        val at = System.currentTimeMillis() - behind - 30_000
+                        catchUpTarget(guide.programmes(listOf(ch), at, at + 1)[ch.id].orEmpty(), at)?.let { (p, off) -> playCatchUp(ch, p, off) }
+                    }
                 }
             }
         }
@@ -522,7 +529,8 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         previewedKey = key
         previewJob?.cancel() // a latency check for the channel scrolled past stops here
         previewJob = viewModelScope.launch {
-            val on = if (c.settings.settings.first().parentalOn) onNow(ch) else null
+            val s = c.settings.settings.first()
+            val on = if (s.parentalOn) onNow(ch) else null
             val locked = lockedNow(ch, on)
             val until = on?.stop ?: (System.currentTimeMillis() + 3_600_000L)
             if (!c.parental.allow(locked, "c${ch.id}", until, ask = false)) {
@@ -542,8 +550,34 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                 else c.db.providerDao().get(ch.providerId) ?: return@launch
             // Merged channels play their best source (Settings › Channels › Merge by); others play themselves at once.
             val src = source ?: if (ch.mergeHead) org.imdtv.iptvtv.data.repo.ChannelMerge.pick(c.db, c.http, ch,
-                settings.value.mergeBy, p.userAgent, p.login()) else ch
-            if (previewed.value?.id == ch.id) { previewedUrl.value = src.streamUrl; playingSource = src.id; player.play(src.streamUrl, p.userAgent, p.login(), drm = src.drm(), channelAudioDelayMs = channelAudioDelay(ch)) }
+                s.mergeBy, p.userAgent, p.login()) else ch
+            if (previewed.value?.id == ch.id) {
+                // Ensure persisted live pause setting is applied before the very first cold-start stream opens.
+                player.timeshiftMinutes = s.timeshiftMinutes
+                val rewindMode = org.imdtv.iptvtv.player.resolveLiveRewindMode(
+                    timeshiftMinutes = s.timeshiftMinutes,
+                    source = s.liveRewindSource,
+                    channelSupportsCatchUp = src.archiveDays != null,
+                    catchUpEnabledGlobally = s.catchUpOn,
+                    catchUpFailedForChannel = src.id in failedCatchUpChannels,
+                )
+                val catchUpConfig = if (rewindMode == org.imdtv.iptvtv.player.LiveRewindMode.PROVIDER_CATCHUP) {
+                    org.imdtv.iptvtv.player.CatchUpRewindConfig(
+                        channelId = src.id,
+                        windowMs = org.imdtv.iptvtv.player.computeCatchUpWindowMs(src.archiveDays),
+                        resolveUrls = { startMs, stopMs -> c.catchUpLinks(p, src, startMs, stopMs) },
+                        onFailed = { failedCatchUpChannels += src.id },
+                    )
+                } else null
+                previewedUrl.value = src.streamUrl
+                playingSource = src.id
+                player.play(
+                    src.streamUrl, p.userAgent, p.login(),
+                    drm = src.drm(),
+                    channelAudioDelayMs = channelAudioDelay(ch),
+                    catchUpRewind = catchUpConfig,
+                )
+            }
             saveLast(ch, key)
         }
     }

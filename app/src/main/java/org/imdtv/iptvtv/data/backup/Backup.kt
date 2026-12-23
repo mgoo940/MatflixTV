@@ -270,6 +270,7 @@ data class BSettings(
     val reminderSwitch: Boolean = DEFAULTS.reminderSwitch,
     val lastChannelOnStartMode: String? = null,
     val posterSource: String? = null,
+    val liveRewindSource: String? = null,
 ) {
     fun toAppSettings(lastLiveChannelId: Long?): AppSettings {
         val d = AppSettings()
@@ -328,6 +329,7 @@ data class BSettings(
             recordingOn = recordingOn, recordButtons = recordButtons,
             recordTo = org.imdtv.iptvtv.recording.RecStorage.entries.find { it.name == recordTo } ?: d.recordTo,
             shiftTo = org.imdtv.iptvtv.recording.RecStorage.entries.find { it.name == shiftTo } ?: d.shiftTo,
+            liveRewindSource = org.imdtv.iptvtv.data.settings.LiveRewindSource.entries.find { it.name == liveRewindSource } ?: d.liveRewindSource,
             startEarlyMin = startEarlyMin,
             endLateMin = endLateMin,
             keepAwake = keepAwake,
@@ -354,6 +356,7 @@ data class BSettings(
             sportsTab = s.sportsTab, vodTabs = s.vodTabs, vodAllOneList = s.vodAllOneList, vodRecentlyAdded = s.vodRecentlyAdded, vodTrending = s.vodTrending, vodAutoLibrary = s.vodAutoLibrary, vodAutoLibraryAll = s.vodAutoLibraryAll, spoilerFree = s.spoilerFree, okFullScreen = s.okFullScreen, sportsReminders = s.sportsReminders, matchFrameRate = s.matchFrameRate, skipForwardS = s.skipForwardS, skipBackS = s.skipBackS, mediaKeysSkip = s.mediaKeysSkip, homeLive = s.homeLive, homeVod = s.homeVod, nameGuideAuto = s.nameGuideAuto, sports = s.sports.toList(), sportsSport = s.sportsSport, sportsLeagues = s.sportsLeagues.toList(),
             sportsTeams = s.sportsTeams.toList(), sportsPreviewFade = s.sportsPreviewFade, sportsTeamResults = s.sportsTeamResults, sportsFocusPreview = s.sportsFocusPreview,
             lastChannelOnStartMode = s.lastChannelOnStart.name, posterSource = s.posterSource.name,
+            liveRewindSource = s.liveRewindSource.name,
         )
     }
 }

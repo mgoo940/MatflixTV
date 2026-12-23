@@ -131,7 +131,13 @@ class MainActivity : ComponentActivity() {
                 .collect { (h24, colon, md) -> org.imdtv.iptvtv.ui.use24Hour = h24; org.imdtv.iptvtv.ui.clockColon = colon; org.imdtv.iptvtv.ui.dateFormat = md }
         }
         lifecycleScope.launch {
-            (application as IptvApp).container.settings.settings.map { it.timeshiftMinutes }.distinctUntilChanged().collect { app.player.timeshiftMinutes = it }
+            var prevSource: org.imdtv.iptvtv.data.settings.LiveRewindSource? = null
+            (application as IptvApp).container.settings.settings.map { it.timeshiftMinutes to it.liveRewindSource }.distinctUntilChanged()
+                .collect { (mins, src) ->
+                    app.player.timeshiftMinutes = mins
+                    if (prevSource != null && prevSource != src) app.player.markShiftConfigChanged()
+                    prevSource = src
+                }
         }
         lifecycleScope.launch {
             val c = (application as IptvApp).container

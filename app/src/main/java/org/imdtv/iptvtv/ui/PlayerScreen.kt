@@ -152,6 +152,7 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         AndroidView(
             factory = { ctx -> VodPlayerView(ctx) { skip.value }.also {
                 it.useController = !live
+                it.setKeepContentOnPlayerReset(false)
                 if (!live) { insetControls(it); styleControls(it, ring); it.setShowSubtitleButton(true); keepFocusWhenControlsHide(it) { v -> controlsShown = v } } // shown beside the cog only when the file has subtitles
                 player.attach(it)
                 if (live) it.isFocusable = false else it.requestFocus()

@@ -90,6 +90,13 @@ class PlayerManager(private val context: Context) {
     @Volatile private var channelDelayMs: Int? = null
     private val effectiveDelayMs get() = channelDelayMs ?: audioDelayMs
 
+    /** Tracks stalled/failed hardware video decoders per stream and session so recovery cycles to alternatives. */
+    @androidx.annotation.VisibleForTesting
+    internal val videoRecovery = VideoDecoderRecovery()
+
+    /** Monotonic generation counter to ignore stale async callbacks during rapid channel switching. */
+    private var loadGen = 0L
+
     /** Rebuilt when the audio decoder changes: read it at use time, don't keep a reference. */
     var player: ExoPlayer = build(audioDecoder, bufferSeconds)
         private set
@@ -105,7 +112,7 @@ class PlayerManager(private val context: Context) {
                 context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
                 enableDecoderFallback: Boolean, eventHandler: Handler, eventListener: VideoRendererEventListener,
                 allowedVideoJoiningTimeMs: Long, out: ArrayList<Renderer>,
-            ) { out += StreamAspectVideoRenderer(context, codecAdapterFactory, mediaCodecSelector, allowedVideoJoiningTimeMs,
+            ) { out += StreamAspectVideoRenderer(context, codecAdapterFactory, videoRecovery.selector(mediaCodecSelector), allowedVideoJoiningTimeMs,
                 enableDecoderFallback, eventHandler, eventListener) }
             // One delay per stream (taken at flush, i.e. start or seek): changed mid-stream, the renderer won't let the clock go back.
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean) =
@@ -260,14 +267,77 @@ class PlayerManager(private val context: Context) {
             override fun onPlayerError(error: PlaybackException) = streamError(error)
 
             override fun onRenderedFirstFrame() {
+                firstFrameRendered = true
+                firstFrameClock.reset()
                 if (attachedAt > 0) Log.i(TAG, "first frame ${android.os.SystemClock.elapsedRealtime() - attachedAt} ms after attach")
                 attachedAt = 0
             }
         }
     private var attachedAt = 0L
+    @Volatile private var firstFrameRendered = false
+    private val firstFrameClock = StallClock(FIRST_FRAME_STALL_MS, FIRST_FRAME_STALL_MS)
+
+    private fun hasValidVideoSurface(): Boolean {
+        if (moving?.surface?.isValid == true) return true
+        return when (val sv = view?.videoSurfaceView) {
+            is android.view.SurfaceView -> sv.holder?.surface?.isValid == true
+            is android.view.TextureView -> sv.isAvailable
+            else -> false
+        }
+    }
+
+    /**
+     * Rebuilds the video renderer/player with the stalled or failed decoder excluded, and recreates
+     * [MovableSurface] so stale frame buffers from the previous channel cannot remain pinned.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun recoverVideoDecoder(reason: String): Boolean {
+        if (url == null || vod) return false
+        val failedDecoder = videoDecoderName
+        if (!videoRecovery.recordStallOrError(failedDecoder)) {
+            Log.w(TAG, "video recovery exhausted (${videoRecovery.attemptsUsed()} attempts) for ${tail(url)}: $reason")
+            return false
+        }
+        Log.w(TAG, "video recovery attempt ${videoRecovery.attemptsUsed()} ($reason), excluding decoder=$failedDecoder for ${tail(url)}")
+        stale = true
+        moving?.let { m ->
+            player.clearVideoSurface()
+            m.release()
+            moving = null
+        }
+        videoDecoderName = null
+        firstFrameRendered = false
+        lastFrame = null
+        firstFrameClock.reset()
+        frames.reset()
+        stall.reset()
+        if (catchUpActive) {
+            val activeUri = player.currentMediaItem?.localConfiguration?.uri?.toString()
+            if (activeUri != null) {
+                openCatchUpStream(activeUri, loadGen)
+                return true
+            }
+        }
+        start()
+        return true
+    }
 
     @androidx.annotation.VisibleForTesting
     internal fun streamError(error: PlaybackException) {
+        if (catchUpActive) {
+            val fb = catchUpFallbackUrl
+            if (fb != null) {
+                catchUpFallbackUrl = null
+                Log.i(TAG, "catch-up live rewind: trying alternate link form")
+                openCatchUpStream(fb, loadGen)
+                return
+            }
+            fallbackCatchUpToLocalLive("playback error ${error.errorCodeName}")
+            return
+        }
+        if (!vod && isVideoDecoderError(error) && recoverVideoDecoder("decoder error ${error.errorCodeName}")) {
+            return
+        }
         markStale()
         Log.w(TAG, "error ${error.errorCodeName} ${tail(url)} (retry ${minOf(retries + 1, MAX_RETRIES)}/$MAX_RETRIES)", error)
         fallback?.let { f -> fallback = null; Log.i(TAG, "trying the other link form"); return play(f, userAgent, login, vod, drm, guarded = false) }
@@ -424,12 +494,18 @@ class PlayerManager(private val context: Context) {
     /** [lengthMs]: catch-up's programme length; the item is cut there (a server's .ts can claim ~25 h, and the bar showed it). */
     fun play(url: String, userAgent: String?, login: Login? = null, vod: Boolean = false, drm: Drm? = null, startMs: Long = 0,
              fallbackUrl: String? = null, parallel: Boolean = false, lengthMs: Long = 0,
-             subtitles: List<org.imdtv.iptvtv.data.source.SideSubtitle> = emptyList(), channelAudioDelayMs: Int? = null) {
+             subtitles: List<org.imdtv.iptvtv.data.source.SideSubtitle> = emptyList(), channelAudioDelayMs: Int? = null,
+             catchUpRewind: CatchUpRewindConfig? = null) {
         sideSubs = subtitles
         channelDelayMs = channelAudioDelayMs
         fallback = fallbackUrl
         clipMs = lengthMs
         this.parallel = parallel
+        val nextCatchUp = if (vod) null else catchUpRewind
+        if (nextCatchUp?.channelId != this.catchUpRewind?.channelId || (nextCatchUp == null) != (this.catchUpRewind == null)) {
+            if (url == this.url && !vod) shiftChanged = true
+        }
+        this.catchUpRewind = nextCatchUp
         play(url, userAgent, login, vod, drm, guarded = true, startMs)
     }
     private var fallback: String? = null
@@ -454,14 +530,28 @@ class PlayerManager(private val context: Context) {
     var guard: ((retry: () -> Unit) -> Boolean)? = null
 
     private fun play(url: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, guarded: Boolean, startMs: Long = 0) {
-        if (url == this.url && player.playbackState != Player.STATE_IDLE && !shiftChanged) { player.playWhenReady = true; return }
+        val urlChanged = url != this.url
+        if (!urlChanged && player.playbackState != Player.STATE_IDLE && !shiftChanged && !catchUpActive) { player.playWhenReady = true; return }
         shiftChanged = false
         if (guarded && guard?.invoke { play(url, userAgent, login, vod, drm, guarded = false, startMs) } == true) return
+        loadGen++
+        resetCatchUpSession(clearConfig = vod)
         startAt = startMs
         handler.removeCallbacks(retry)
         retries = 0; waiting = false
         shiftBroken = false
         hlsForm = HlsForm.NONE; hlsTried = false; hlsPlayed = false
+        if (urlChanged) {
+            videoRecovery.resetForNewStream()
+            videoDecoderName = null
+        }
+        firstFrameRendered = false
+        firstFrameClock.reset()
+        // Release the previous live channel cleanly before switching so stale frames and old sockets don't linger.
+        if (urlChanged && !vod && this.url != null) {
+            player.stop()
+            player.clearMediaItems()
+        }
         applyDecoder() // a new stream: a pending decoder change takes effect now, before playWhenReady is set on it
         player.playWhenReady = true
         this.vod = vod
@@ -494,14 +584,19 @@ class PlayerManager(private val context: Context) {
             // Paused for as long as is kept: goes on from there, before the picture's place is dropped.
             if (shift != null && !player.playWhenReady) shiftState()?.let { (behind, most) -> if (behind >= most - 5_000 && most > 60_000) { if (shift is Timeshift) shiftTo(0); player.playWhenReady = true } }
             // IDLE = a retry is pending; not playing = paused on purpose.
-            if (player.playbackState == Player.STATE_IDLE || !player.playWhenReady) { frames.reset(); return stall.reset() }
+            if (player.playbackState == Player.STATE_IDLE || !player.playWhenReady) { frames.reset(); firstFrameClock.reset(); return stall.reset() }
             // Only up to what playing again waits for: a full buffer that doesn't play is a freeze.
             val loaded = if (player.playbackState == Player.STATE_BUFFERING) player.totalBufferedDuration.coerceAtMost(bufferMs(bufferSeconds).second.toLong()) else 0
-            if (stall.update(player.currentPosition, android.os.SystemClock.elapsedRealtime(), loaded)) {
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (stall.update(player.currentPosition, nowMs, loaded)) {
                 Log.w(TAG, "stalled in ${arrayOf("?", "IDLE", "BUFFERING", "READY", "ENDED")[player.playbackState]}, reloading ${tail(url)}: at ${player.currentPosition} ms, ${player.totalBufferedDuration} ms loaded, " +
                     "${player.currentLiveOffset} ms behind live, loading ${player.isLoading}, sound in ${player.audioDecoderCounters?.queuedInputBufferCount} out ${player.audioDecoderCounters?.renderedOutputBufferCount}, " +
                     "pictures in ${player.videoDecoderCounters?.queuedInputBufferCount} out ${player.videoDecoderCounters?.renderedOutputBufferCount}, not ready: " +
                     (0 until player.rendererCount).map(player::getRenderer).filter { it.state != Renderer.STATE_DISABLED && runCatching { !it.isReady }.getOrDefault(true) }.joinToString { it.name })
+                if (catchUpActive) {
+                    fallbackCatchUpToLocalLive("catch-up stream stalled")
+                    return
+                }
                 markStale()
                 if (startedAt > 0) quickHost = null // not so quick after all, until it starts a channel quickly again
                 stall.reset() // the reconnect gets the start limit, or a slow provider would be reloaded in a loop
@@ -509,16 +604,33 @@ class PlayerManager(private val context: Context) {
                 return
             }
             logSync()
-            // A decoder can stop giving pictures while the sound (and so the position) goes on: black or still for good (MediaTek
-            // Google TV Streamer, 18 Dec). Only while it plays video onto a live surface; the start limit covers a slow first frame.
+            // A decoder can stop giving pictures while the sound (and so the position) goes on: black or still for good.
+            // Check MovableSurface, SurfaceView, and TextureView so Amlogic and older TV boxes are monitored properly.
             val shown = player.videoDecoderCounters?.renderedOutputBufferCount
-            val surface = (view?.videoSurfaceView as? android.view.SurfaceView)?.holder?.surface?.isValid == true
-            if (shown == null || player.videoFormat == null || !surface || player.playbackState != Player.STATE_READY) return frames.reset()
+            val surface = hasValidVideoSurface()
+            if (shown == null || player.videoFormat == null || !surface || player.playbackState != Player.STATE_READY) {
+                firstFrameClock.reset()
+                return frames.reset()
+            }
+            val audioRendered = (player.audioDecoderCounters?.renderedOutputBufferCount ?: 0) > 0
+            if (!firstFrameRendered && shown == 0) {
+                frames.reset()
+                if (audioRendered && firstFrameClock.update(0L, nowMs)) {
+                    if (!recoverVideoDecoder("no first video frame for ${FIRST_FRAME_STALL_MS / 1000} s while audio plays")) {
+                        if (catchUpActive) fallbackCatchUpToLocalLive("catch-up video stalled")
+                        else { firstFrameClock.reset(); stall.reset(); start() }
+                    }
+                }
+                return
+            }
+            firstFrameClock.reset()
             // Once this load has shown a picture it has started: a still picture then gets the freeze limit, not the start one.
-            if (frames.update(shown.toLong(), android.os.SystemClock.elapsedRealtime(), started = lastFrame != null)) {
-                Log.w(TAG, "no new picture for ${STALL_MS / 1000} s with sound playing, reloading ${tail(url)}")
-                frames.reset(); stall.reset()
-                start()
+            if (frames.update(shown.toLong(), nowMs, started = firstFrameRendered || lastFrame != null)) {
+                if (!recoverVideoDecoder("no new picture for ${STALL_MS / 1000} s with sound playing")) {
+                    Log.w(TAG, "no new picture for ${STALL_MS / 1000} s with sound playing, reloading ${tail(url)}")
+                    frames.reset(); stall.reset()
+                    if (catchUpActive) fallbackCatchUpToLocalLive("catch-up frames frozen") else start()
+                }
             }
         }
     }
@@ -527,6 +639,7 @@ class PlayerManager(private val context: Context) {
     /** Loads the current [url]; a portal link is resolved first, and dropped if another stream was asked for meanwhile. */
     private fun start() {
         val url = url ?: return
+        val gen = loadGen
         startedAt = android.os.SystemClock.elapsedRealtime()
         resolving?.cancel()
         if (!isStalkerLink(url)) return load(url)
@@ -535,7 +648,7 @@ class PlayerManager(private val context: Context) {
         resolving = scope.launch {
             val real = try { resolveLink(url) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 Log.w(TAG, "link not resolved ${tail(url)}: $e")
-                if (this@PlayerManager.url != url) return@launch
+                if (this@PlayerManager.url != url || gen != loadGen) return@launch
                 val message = e.message ?: context.getString(R.string.live_err_no_stream_link)
                 val error = PlaybackException(message, StreamProblem(message, e), PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
                 if (waiting) { if (waitForConnection(error)) return@launch; waiting = false; scheduleRetry(); return@launch }
@@ -543,13 +656,14 @@ class PlayerManager(private val context: Context) {
                 if ((retries == 0 || !scheduleRetry()) && !waitForConnection(error)) fail(message, e, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
                 return@launch
             }
-            if (this@PlayerManager.url == url) load(real)
+            if (this@PlayerManager.url == url && gen == loadGen) load(real)
         }
     }
 
     /** [address]: the saved link, or what a portal link resolved to. */
     private fun load(address: String) {
-        lastFrame = null; loggedLag = null
+        val gen = loadGen
+        lastFrame = null; loggedLag = null; firstFrameRendered = false; firstFrameClock.reset()
         // Headers on the link (M3U #EXTVLCOPT or Kodi "url|User-Agent=…") win over the playlist's user agent.
         val req = org.imdtv.iptvtv.data.source.streamRequest(if (hlsForm == HlsForm.M3U8_LINK) m3u8Link(address) else address, userAgent, login)
         val asHls = hlsForm != HlsForm.NONE
@@ -572,15 +686,17 @@ class PlayerManager(private val context: Context) {
         val shiftTs = liveTs || !asHls && !vod && spec == null && android.net.Uri.parse(req.url).let { it.isHierarchical && it.getQueryParameter("extension").equals("ts", ignoreCase = true) }
         // Live pause (#79) keeps HLS channels too, through a playlist of its own.
         val liveHls = !vod && spec == null && (asHls || androidx.media3.common.util.Util.inferContentType(android.net.Uri.parse(req.url)) == C.CONTENT_TYPE_HLS)
-        val keepBytes = if ((shiftTs || liveHls) && timeshiftMinutes > 0 && !shiftBroken) shiftRoom() else 0L
-        if ((shiftTs || liveHls) && timeshiftMinutes > 0 && keepBytes == 0L && !shiftBroken) Log.i(TAG, "live pause: not enough free storage")
+        // When provider catch-up live rewind is active for this channel, avoid recording a duplicate local timeshift buffer.
+        val providerCatchUpMode = !vod && catchUpRewind != null && timeshiftMinutes > 0
+        val keepBytes = if (!providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && !shiftBroken) shiftRoom() else 0L
+        if (!providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && keepBytes == 0L && !shiftBroken) Log.i(TAG, "live pause: not enough free storage")
         val upstream = when {
             keepBytes > 0 && liveHls -> {
                 val meter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(context)
                 http.setTransferListener(meter)
                 lateinit var hls: HlsShift
                 hls = HlsShift(newShiftFiles(), afterLast(http), android.net.Uri.parse(req.url), timeshiftMinutes * 60_000L, keepBytes,
-                    { meter.bitrateEstimate }, { handler.post { if (shift === hls) { Log.i(TAG, "live pause: not on this stream"); start() } } })
+                    { meter.bitrateEstimate }, { handler.post { if (shift === hls && gen == loadGen) { Log.i(TAG, "live pause: not on this stream"); start() } } })
                 shift = hls.start()
                 androidx.media3.datasource.DataSource.Factory { hls.source() }
             }
@@ -617,25 +733,38 @@ class PlayerManager(private val context: Context) {
             return fail(context.getString(R.string.live_err_unsupported_format), e, PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
         }
         if (shift is Timeshift) shiftSource = { factory.createMediaSource(mediaItem(req.url, spec)) }
+        _shifting.value = shift != null || providerCatchUpMode
         val at = startAt; startAt = 0 // once: a later reload of this stream (retry) is not a resume
         if (at > 0) player.setMediaSource(source, at) else player.setMediaSource(source)
         player.prepare()
     }
     private var startAt = 0L
 
-    /** #79 Live pause: minutes of the live channel kept on disk, 0 = off. Applies from the next stream. */
+    /** #79 Live pause: minutes of the channel kept on disk, 0 = off. Applied from settings before live playback starts. */
     var timeshiftMinutes = 0
         // Switched on or off with a channel playing: going back to that channel starts it again, with or without live pause (user, 2 Dec).
         set(v) { if (v != field && url != null && !vod) shiftChanged = true; field = v }
+    fun markShiftConfigChanged() { if (url != null && !vod) shiftChanged = true }
     private var shiftChanged = false
     private val shiftDir = java.io.File(context.cacheDir, "timeshift")
     private var shift: LiveBuffer? = null
-        set(v) { field = v; _shifting.value = v != null }
+        set(v) { field = v; _shifting.value = v != null || (!vod && catchUpRewind != null && timeshiftMinutes > 0) }
     private val _shifting = MutableStateFlow(false)
-    /** The channel playing can be paused and rewound. */
+    /** The channel playing can be paused and rewound (either via local buffer or provider catch-up). */
     val shifting: StateFlow<Boolean> = _shifting
+    /** True when provider catch-up live rewind is configured for the active live channel (zero local buffer). */
+    internal val usingProviderCatchUpRewind: Boolean get() = !vod && catchUpRewind != null && timeshiftMinutes > 0
+    /** True when currently playing a provider catch-up stream initiated by live pause/rewind. */
+    internal val inProviderCatchUpPlayback: Boolean get() = catchUpActive
     /** Storage failed while saving this stream: it plays without a buffer until another one is asked for. */
     private var shiftBroken = false
+    private var catchUpRewind: CatchUpRewindConfig? = null
+    private var catchUpActive = false
+    private var catchUpStartMs = 0L
+    private var catchUpPausedAtMs: Long? = null
+    private var catchUpPendingTargetMs: Long? = null
+    private var catchUpFallbackUrl: String? = null
+    private var catchUpJob: kotlinx.coroutines.Job? = null
     private var shiftFrom = 0L // the byte the player's source starts at, and when that arrived
     private var shiftBase: Long? = null
     private var shiftSource: (() -> androidx.media3.exoplayer.source.MediaSource)? = null
@@ -672,11 +801,35 @@ class PlayerManager(private val context: Context) {
         shift = null; shiftSource = null; shiftBase = null; shiftFrom = 0
     }
 
+    private fun resetCatchUpSession(clearConfig: Boolean) {
+        catchUpJob?.cancel(); catchUpJob = null
+        catchUpActive = false
+        catchUpStartMs = 0L
+        catchUpPausedAtMs = null
+        catchUpPendingTargetMs = null
+        catchUpFallbackUrl = null
+        if (clearConfig) catchUpRewind = null
+    }
+
+    private fun currentCatchUpPlayhead(now: Long): Long? {
+        if (!usingProviderCatchUpRewind) return null
+        catchUpPendingTargetMs?.let { return it.coerceAtMost(now) }
+        if (catchUpActive) {
+            return (catchUpStartMs + player.currentPosition.coerceAtLeast(0L)).coerceAtMost(now)
+        }
+        return catchUpPausedAtMs ?: now
+    }
+
     /** When what is on screen arrived. */
     private fun shiftPlayhead(): Long? = (shiftBase ?: (shift as? Timeshift)?.began)?.plus(player.currentPosition)
 
     /** How far behind live the picture is, and how far back it can go (both ms behind now); null = no live pause here. */
     fun shiftState(now: Long = System.currentTimeMillis()): Pair<Long, Long>? {
+        val cu = catchUpRewind
+        if (usingProviderCatchUpRewind && cu != null) {
+            val at = currentCatchUpPlayhead(now) ?: return null
+            return (now - at).coerceAtLeast(0L) to cu.windowMs
+        }
         (shift as? HlsShift)?.let { s ->
             val w = hlsWindow() ?: return null
             // The player's normal place is three segments from the end, and the end is up to one old.
@@ -688,6 +841,34 @@ class PlayerManager(private val context: Context) {
     }
 
     fun shiftPause(on: Boolean) {
+        if (usingProviderCatchUpRewind) {
+            val pending = catchUpPendingTargetMs
+            stopScan()
+            if (on) {
+                if (!catchUpActive && catchUpPausedAtMs == null) catchUpPausedAtMs = System.currentTimeMillis()
+                player.playWhenReady = false
+                view?.keepScreenOn = true
+                return
+            }
+            if (pending != null) {
+                catchUpPendingTargetMs = null
+                seekCatchUpToTime(pending)
+                return
+            }
+            if (catchUpActive) {
+                player.playWhenReady = true
+                return
+            }
+            val pausedAt = catchUpPausedAtMs
+            catchUpPausedAtMs = null
+            val behind = if (pausedAt != null) System.currentTimeMillis() - pausedAt else 0L
+            if (pausedAt != null && behind >= CATCHUP_MIN_BEHIND_MS) {
+                seekCatchUpToTime(pausedAt)
+            } else {
+                player.playWhenReady = true
+            }
+            return
+        }
         if (shift == null) return
         stopScan()
         player.playWhenReady = !on
@@ -706,9 +887,137 @@ class PlayerManager(private val context: Context) {
         moveBy(ms)
     }
     private fun moveBy(ms: Long) {
+        val cu = catchUpRewind
+        if (usingProviderCatchUpRewind && cu != null) {
+            val now = System.currentTimeMillis()
+            val cur = currentCatchUpPlayhead(now) ?: now
+            catchUpPendingTargetMs = null
+            when (val target = computeCatchUpSeekTarget(now, cur, ms, cu.windowMs, minCatchUpBehindMs = CATCHUP_MIN_BEHIND_MS)) {
+                CatchUpSeekTarget.ToLive -> shiftToLive()
+                is CatchUpSeekTarget.AtTime -> {
+                    // If already inside an open catch-up stream and the target is within its seekable range, seek locally first.
+                    val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
+                    val localPos = target.targetMs - catchUpStartMs
+                    if (catchUpActive && player.isCurrentMediaItemSeekable && localPos >= 0L && (dur == null || localPos < dur - 2_000L)) {
+                        player.seekTo(localPos)
+                        stall.reset(); frames.reset()
+                    } else {
+                        seekCatchUpToTime(target.targetMs)
+                    }
+                }
+            }
+            return
+        }
         if (shift is HlsShift) return hlsSeek(player.currentPosition + ms)
-        shiftPlayhead()?.let { shiftTo(it + ms) } }
-    fun shiftToLive() { stopScan(); if (shift is HlsShift) hlsSeek(Long.MAX_VALUE) else shiftTo(Long.MAX_VALUE); player.playWhenReady = true }
+        shiftPlayhead()?.let { shiftTo(it + ms) }
+    }
+    fun shiftToLive() {
+        stopScan()
+        if (usingProviderCatchUpRewind) {
+            val wasCatchUp = catchUpActive || catchUpJob != null
+            resetCatchUpSession(clearConfig = false)
+            if (wasCatchUp) {
+                player.stop()
+                player.clearMediaItems()
+                closeLive()
+                player.playWhenReady = true
+                start()
+            } else {
+                player.playWhenReady = true
+            }
+            return
+        }
+        if (shift is HlsShift) hlsSeek(Long.MAX_VALUE) else shiftTo(Long.MAX_VALUE)
+        player.playWhenReady = true
+    }
+
+    private fun seekCatchUpToTime(targetMs: Long) {
+        val cu = catchUpRewind ?: return
+        val gen = loadGen
+        catchUpJob?.cancel()
+        catchUpPausedAtMs = null
+        catchUpPendingTargetMs = targetMs
+        catchUpFallbackUrl = null
+        // Stop live or previous catch-up stream BEFORE opening the new catch-up stream (single provider connection).
+        player.stop()
+        player.clearMediaItems()
+        closeLive()
+        val stopMs = (targetMs + CATCHUP_CHUNK_MS).coerceAtMost(System.currentTimeMillis())
+        val effectiveStopMs = maxOf(stopMs, targetMs + 60_000L)
+        Log.i(TAG, "catch-up live rewind: seeking to ${(System.currentTimeMillis() - targetMs) / 1000} s behind ${tail(url)}")
+        catchUpJob = scope.launch {
+            val links = try {
+                kotlinx.coroutines.withTimeoutOrNull(CATCHUP_RESOLVE_TIMEOUT_MS) {
+                    cu.resolveUrls(targetMs, effectiveStopMs)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "catch-up live rewind link build failed: $e")
+                null
+            }
+            if (gen != loadGen || catchUpRewind !== cu) return@launch
+            if (links.isNullOrEmpty()) {
+                fallbackCatchUpToLocalLive("no catch-up URLs returned")
+                return@launch
+            }
+            catchUpStartMs = targetMs
+            catchUpPendingTargetMs = null
+            catchUpActive = true
+            catchUpFallbackUrl = links.getOrNull(1)
+            openCatchUpStream(links.first(), gen)
+        }
+    }
+
+    private fun openCatchUpStream(address: String, gen: Long) {
+        if (gen != loadGen) return
+        lastFrame = null; loggedLag = null; firstFrameRendered = false; firstFrameClock.reset()
+        val req = org.imdtv.iptvtv.data.source.streamRequest(address, userAgent, login)
+        val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000).setReadTimeoutMs(READ_TIMEOUT_MS)
+        req.headers["User-Agent"]?.let { http.setUserAgent(it) }
+        (req.headers - "User-Agent").takeIf { it.isNotEmpty() }?.let { http.setDefaultRequestProperties(it) }
+        val spec = try { drm?.let(::drmSpec) } catch (_: DrmException) { null }
+        closeLive()
+        applyDecoder()
+        val last = closing
+        val upstream = if (last == null) http else androidx.media3.datasource.DataSource.Factory { AfterClose(http.createDataSource(), last) }
+        val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, upstream).setTransferListener(readCounter), GuardedExtractors(LIVE_CAPTIONS))
+        spec?.let { factory.setDrmSessionManagerProvider(drmSessions(it, http)) }
+        val source = try {
+            factory.createMediaSource(mediaItem(req.url, spec))
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "catch-up live rewind unsupported format", e)
+            fallbackCatchUpToLocalLive("unsupported catch-up format")
+            return
+        }
+        player.playWhenReady = true
+        player.setMediaSource(source)
+        player.prepare()
+        stall.reset(START_STALL_MS)
+        frames.reset()
+    }
+
+    /**
+     * Bounded, single-shot fallback when provider catch-up fails: marks the channel as failed for
+     * catch-up in this session, clears catch-up mode, and resumes live playback with local timeshift
+     * buffering enabled going forward (never loops or leaves a broken error screen).
+     */
+    private fun fallbackCatchUpToLocalLive(reason: String) {
+        val cu = catchUpRewind
+        Log.w(TAG, "catch-up live rewind failed ($reason) for ${tail(url)}; falling back to live + local buffer")
+        resetCatchUpSession(clearConfig = true)
+        cu?.onFailed?.invoke()
+        if (url == null) return
+        retries = 0
+        waiting = false
+        _errors.tryEmit(null)
+        player.stop()
+        player.clearMediaItems()
+        closeLive()
+        player.playWhenReady = true
+        start()
+    }
 
     private val _scan = MutableStateFlow(0)
     /** Rewind (-) or fast-forward (+) speed, 0 = none (user, 2 Dec: instead of 30 s jumps). */
@@ -722,6 +1031,42 @@ class PlayerManager(private val context: Context) {
     var onRewindPastStart: ((behindMs: Long) -> Unit)? = null
 
     fun setScan(speed: Int) {
+        if (usingProviderCatchUpRewind) {
+            handler.removeCallbacks(scanTick)
+            val prevSpeed = _scan.value
+            _scan.value = speed
+            if (speed == 0) {
+                player.setPlaybackSpeed(1f)
+                val pending = catchUpPendingTargetMs
+                if (pending != null && prevSpeed < 0) {
+                    catchUpPendingTargetMs = null
+                    seekCatchUpToTime(pending)
+                } else {
+                    player.playWhenReady = true
+                }
+                return
+            }
+            if (speed > 0) {
+                if (!catchUpActive) {
+                    _scan.value = 0
+                    shiftToLive()
+                    return
+                }
+                player.setPlaybackSpeed(speed.toFloat())
+                player.playWhenReady = true
+                handler.postDelayed(scanTick, SCAN_TICK_MS)
+                return
+            }
+            // speed < 0: visually scrub wall-clock timestamp smoothly while paused, then commit once when released/stopped.
+            player.setPlaybackSpeed(1f)
+            player.playWhenReady = false
+            val now = System.currentTimeMillis()
+            val cur = currentCatchUpPlayhead(now) ?: now
+            scanAt = cur
+            catchUpPendingTargetMs = cur
+            handler.postDelayed(scanTick, SCAN_TICK_MS)
+            return
+        }
         if (shift == null) { if (speed < 0 && !vod) onRewindPastStart?.invoke(0); return }
         handler.removeCallbacks(scanTick)
         _scan.value = speed
@@ -744,6 +1089,20 @@ class PlayerManager(private val context: Context) {
         override fun run() {
             val speed = _scan.value
             val (behind, most) = shiftState() ?: return setScan(0)
+            if (usingProviderCatchUpRewind) {
+                if (speed > 0 && behind <= LIVE_MS + SCAN_TICK_MS * speed) { shiftToLive(); return }
+                if (speed < 0) {
+                    val cu = catchUpRewind ?: return setScan(0)
+                    val now = System.currentTimeMillis()
+                    val stepMs = speed * SCAN_TICK_MS * 4L // smooth scrubbing through catch-up archive
+                    val next = ((scanAt ?: now) + stepMs).coerceAtLeast(now - cu.windowMs)
+                    scanAt = next
+                    catchUpPendingTargetMs = next
+                    if (now - next >= cu.windowMs) { setScan(0); return }
+                }
+                handler.postDelayed(this, SCAN_TICK_MS)
+                return
+            }
             // At live, or at the oldest kept: plays on normally from there.
             if (speed < 0 && behind >= most - 5_000) { setScan(0); onRewindPastStart?.invoke(behind); return }
             if (speed > 0 && behind <= LIVE_MS + SCAN_TICK_MS * speed) return setScan(0)
@@ -779,6 +1138,7 @@ class PlayerManager(private val context: Context) {
     /** Ends the start of the current stream with [message] shown to the user (see [StreamProblem]). */
     private fun fail(message: String, cause: Throwable?, code: Int) {
         url = null
+        resetCatchUpSession(clearConfig = true)
         closeShift()
         player.stop(); player.clearMediaItems()
         _errors.tryEmit(PlaybackException(message, StreamProblem(message, cause), code))
@@ -889,12 +1249,12 @@ class PlayerManager(private val context: Context) {
     }
 
     /** Stops the TV screensaver (which would also stop playback via onStop) only while video plays. */
-    fun onPlayingChanged(isPlaying: Boolean) { view?.keepScreenOn = isPlaying || shift != null && !player.playWhenReady }
+    fun onPlayingChanged(isPlaying: Boolean) { view?.keepScreenOn = isPlaying || (shift != null || usingProviderCatchUpRewind) && !player.playWhenReady }
 
     /** The stream playing now, or the one [toForeground] will resume. */
     val currentUrl: String? get() = url ?: resume?.url
 
-    private data class Resume(val url: String, val userAgent: String?, val login: Login?, val positionMs: Long?, val vod: Boolean, val drm: Drm?)
+    private data class Resume(val url: String, val userAgent: String?, val login: Login?, val positionMs: Long?, val vod: Boolean, val drm: Drm?, val catchUpRewind: CatchUpRewindConfig? = null)
     private var login: Login? = null
     private var drm: Drm? = null
     private var resume: Resume? = null
@@ -902,8 +1262,8 @@ class PlayerManager(private val context: Context) {
     /** Releases the provider connection (accounts allow only 1–2) when the app leaves the screen. */
     fun toBackground() {
         val u = url ?: return
-        val vod = player.isCurrentMediaItemSeekable && player.duration != C.TIME_UNSET
-        resume = Resume(u, userAgent, login, if (vod) player.currentPosition else null, this.vod, drm)
+        val vodPos = this.vod && player.isCurrentMediaItemSeekable && player.duration != C.TIME_UNSET
+        resume = Resume(u, userAgent, login, if (vodPos) player.currentPosition else null, this.vod, drm, catchUpRewind)
         stop()
     }
 
@@ -911,7 +1271,11 @@ class PlayerManager(private val context: Context) {
     fun toForeground() {
         val r = resume ?: return
         resume = null
-        reload(r.url, r.userAgent, r.login, r.vod, r.drm, r.positionMs)
+        if (r.catchUpRewind != null && !r.vod) {
+            play(r.url, r.userAgent, r.login, vod = false, drm = r.drm, catchUpRewind = r.catchUpRewind)
+        } else {
+            reload(r.url, r.userAgent, r.login, r.vod, r.drm, r.positionMs)
+        }
     }
 
     /** Called before every stop (Back, the app leaving the screen, a tab change) while the stream is still loaded. */
@@ -926,13 +1290,17 @@ class PlayerManager(private val context: Context) {
     fun forgetResume() { resume = null }
 
     fun stop() {
+        loadGen++
         fallback = null; clipMs = 0
         beforeStop()
+        resetCatchUpSession(clearConfig = true)
         closeShift()
         handler.removeCallbacks(retry)
         handler.removeCallbacks(watchdog)
         resolving?.cancel()
         retries = 0; waiting = false
+        firstFrameRendered = false
+        firstFrameClock.reset()
         url = null
         resetFormats()
         player.stop()
@@ -951,11 +1319,18 @@ class PlayerManager(private val context: Context) {
         const val WATCH_MS = 2_000L
         /** A stream that played and froze; longer than a normal live rebuffer. */
         const val STALL_MS = 5_000L
+        /** A stream whose audio plays while video never produces a first frame. */
+        const val FIRST_FRAME_STALL_MS = 4_000L
         /** A stream that never started: longer than a slow provider's connect. */
         const val START_STALL_MS = 12_000L
         const val QUICK_MS = 3_000L
         /** Longer than live pause's own retries of a refused channel. */
         const val QUICK_STALL_MS = 4_000L
+        /** Minimum pause/rewind distance behind live before requesting a provider catch-up stream. */
+        const val CATCHUP_MIN_BEHIND_MS = 15_000L
+        /** Duration requested per provider catch-up live rewind stream segment. */
+        const val CATCHUP_CHUNK_MS = 60 * 60_000L
+        const val CATCHUP_RESOLVE_TIMEOUT_MS = 8_000L
         const val TAG = "IptvPlayer"
         /** Last path segment only: Xtream URLs carry the username and password. */
         fun tail(url: String?) = url?.substringBefore('|')?.substringAfterLast('/') // headers may hold tokens too
@@ -1034,16 +1409,17 @@ private class StreamAspectVideoRenderer(
         }
         super.onOutputFormatChanged(format, mediaFormat)
     }
-    // NVIDIA Shield, channel to channel: the decoder kept from a 1080p channel refused the SD one's size ("Wrong cropped rect (0, 0, 1920, 1080)
-    // vs. frame (1024, 576)") and showed green and stale pictures (#76): a new size gets a new decoder.
+    // Hardware decoders on Nvidia, Amlogic, MediaTek, and older Fire TV / Android 9 devices frequently show frozen
+    // or corrupted frames from the previous channel when reused across live channel switches or format changes.
     override fun canReuseCodec(codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo, oldFormat: Format, newFormat: Format): androidx.media3.exoplayer.DecoderReuseEvaluation =
-        if (codecInfo.name.startsWith("OMX.Nvidia") && (oldFormat.width != newFormat.width || oldFormat.height != newFormat.height))
+        if (shouldAvoidCodecReuse(codecInfo.name, android.os.Build.VERSION.SDK_INT, oldFormat.width, oldFormat.height,
+                newFormat.width, newFormat.height, oldFormat.sampleMimeType, newFormat.sampleMimeType))
             androidx.media3.exoplayer.DecoderReuseEvaluation(codecInfo.name, oldFormat, newFormat, androidx.media3.exoplayer.DecoderReuseEvaluation.REUSE_RESULT_NO,
                 androidx.media3.exoplayer.DecoderReuseEvaluation.DISCARD_REASON_WORKAROUND)
         else super.canReuseCodec(codecInfo, oldFormat, newFormat)
-    // Amlogic (#169): each new surface (preview <-> full screen) left the decoder a few picture buffers short, until the
-    // picture stopped with the sound still playing. A new surface gets a fresh decoder there instead.
-    override fun codecNeedsSetOutputSurfaceWorkaround(name: String) = name.contains("amlogic", ignoreCase = true) || super.codecNeedsSetOutputSurfaceWorkaround(name)
+    // Amlogic (#169) and older Fire TV / Android 9 hardware decoders drop picture buffers on output surface switches.
+    override fun codecNeedsSetOutputSurfaceWorkaround(name: String) =
+        needsOutputSurfaceWorkaround(name, android.os.Build.VERSION.SDK_INT) || super.codecNeedsSetOutputSurfaceWorkaround(name)
     private fun decoderSarIsSquare(m: android.media.MediaFormat) =
         m.containsKey(SAR_W) && m.containsKey(SAR_H) && m.getInteger(SAR_W) == m.getInteger(SAR_H)
     private companion object { const val SAR_W = "sar-width"; const val SAR_H = "sar-height" }

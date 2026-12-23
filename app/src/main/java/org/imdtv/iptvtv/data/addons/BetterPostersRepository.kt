@@ -76,9 +76,11 @@ private data class CachedEntry(
     val updatedAt: Long = 0L,
 )
 
+private const val CACHE_VERSION = 2
+
 @Serializable
 private data class PersistedPosterCache(
-    val version: Int = 1,
+    val version: Int = CACHE_VERSION,
     val configFingerprint: String? = null,
     val imdb: Map<String, CachedEntry> = emptyMap(),
     val posters: Map<String, CachedEntry> = emptyMap(),
@@ -338,26 +340,16 @@ class BetterPostersRepository(
     private suspend fun resolveImdbViaCinemeta(kind: Kind, parsed: ParsedTitle, matchKey: String): String? {
         val type = stremioType(kind)
         val base = cinemetaManifestUrl.removeSuffix("/manifest.json").trimEnd('/')
-        val encoded = encodePathSegment("search=${parsed.cleanTitle}")
-        val searchUrl = "$base/catalog/$type/top/$encoded.json"
         return try {
-            val root = networkPermits.withPermit { fetchJson(searchUrl) }
-            val metas = (root as? JsonObject)?.get("metas") as? JsonArray
-            val candidates = metas.orEmpty().mapNotNull { el ->
-                val obj = el as? JsonObject ?: return@mapNotNull null
-                val id = obj.str("id") ?: return@mapNotNull null
-                val title = obj.str("name") ?: return@mapNotNull null
-                val aliases = (obj["aliases"] as? JsonArray).orEmpty()
-                    .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { a -> a.isNotBlank() } }
-                MetaCandidate(
-                    id = id,
-                    type = obj.str("type"),
-                    name = title,
-                    year = TitleMatcher.extractYear(obj.str("releaseInfo"), obj.str("year")),
-                    aliases = aliases,
-                )
+            var candidates = queryCinemeta(base, type, parsed.cleanTitle)
+            var matched = TitleMatcher.pickBestMatch(parsed, kind, candidates)
+            if (matched == null && candidates.isEmpty() &&
+                parsed.normalizedTitle.isNotBlank() &&
+                !parsed.normalizedTitle.equals(parsed.cleanTitle, ignoreCase = true)
+            ) {
+                candidates = queryCinemeta(base, type, parsed.normalizedTitle)
+                matched = TitleMatcher.pickBestMatch(parsed, kind, candidates)
             }
-            val matched = TitleMatcher.pickBestMatch(parsed, kind, candidates)
             imdbCache[matchKey] = CachedEntry(matched, now())
             scheduleSave()
             matched
@@ -370,17 +362,37 @@ class BetterPostersRepository(
         }
     }
 
+    private suspend fun queryCinemeta(base: String, type: String, query: String): List<MetaCandidate> {
+        // Stremio extra args require literal "search=" (encoding '=' as %3D breaks catalog search routing).
+        val searchUrl = "$base/catalog/$type/top/search=${encodePathSegment(query)}.json"
+        val root = networkPermits.withPermit { fetchJson(searchUrl) }
+        val metas = (root as? JsonObject)?.get("metas") as? JsonArray
+        return metas.orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id") ?: return@mapNotNull null
+            val title = obj.str("name") ?: return@mapNotNull null
+            val aliases = (obj["aliases"] as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { a -> a.isNotBlank() } }
+            MetaCandidate(
+                id = id,
+                type = obj.str("type"),
+                name = title,
+                year = TitleMatcher.extractYear(obj.str("releaseInfo"), obj.str("year")),
+                aliases = aliases,
+            )
+        }
+    }
+
     private suspend fun fetchBetterPoster(addon: StremioAddon, kind: Kind, type: String, imdbId: String): String? {
         if (addon.serves("meta", type, imdbId)) {
             val root = fetchJson("${addon.base}/meta/$type/${encodePathSegment(imdbId)}.json")
             val meta = (root as? JsonObject)?.get("meta") as? JsonObject
-            val poster = meta?.str("poster")?.trim()
+            val poster = (meta?.str("poster") ?: (root as? JsonObject)?.str("poster"))?.trim()
             if (TitleMatcher.isValidPosterUrl(poster)) return poster
             return null
         }
         val searchCat = addon.searchCatalogs.firstOrNull { it.kind == kind } ?: return null
-        val encoded = encodePathSegment("search=$imdbId")
-        val root = fetchJson("${addon.base}/catalog/${searchCat.type}/${searchCat.id}/$encoded.json")
+        val root = fetchJson("${addon.base}/catalog/${searchCat.type}/${searchCat.id}/search=${encodePathSegment(imdbId)}.json")
         val metas = (root as? JsonObject)?.get("metas") as? JsonArray ?: return null
         val hit = metas.firstOrNull { (it as? JsonObject)?.str("id").equals(imdbId, ignoreCase = true) } as? JsonObject
         val poster = hit?.str("poster")?.trim()
@@ -580,6 +592,8 @@ class BetterPostersRepository(
         if (!cacheFile.isFile) return
         runCatching {
             val persisted = json.decodeFromString(PersistedPosterCache.serializer(), cacheFile.readText())
+            // Discard stale v1 caches that may contain 7-day negative IMDb misses from the pre-fix URL encoding.
+            if (persisted.version != CACHE_VERSION) return
             val t = now()
             persisted.imdb.forEach { (k, v) ->
                 val ttl = if (v.value != null) IMDB_POSITIVE_TTL_MS else IMDB_NEGATIVE_TTL_MS

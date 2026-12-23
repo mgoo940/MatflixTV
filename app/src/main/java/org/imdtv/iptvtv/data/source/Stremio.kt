@@ -190,7 +190,7 @@ data class StremioAddon(
 
     companion object {
         fun of(transportUrl: String, m: JsonElement): StremioAddon {
-            val types = m.arr("types").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet()
+            val types = m.arr("types").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet().ifEmpty { null }
             val prefixes = m.arr("idPrefixes").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.ifEmpty { null }
             // A resource is "stream", or {name, types, idPrefixes} narrowing the manifest's own.
             val res = m.arr("resources").mapNotNull { r ->

@@ -63,6 +63,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -179,32 +180,37 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
             fallbackUrl = focused?.poster,
             markBetterPostersFailure = focusedBackdrop == null && focusedPoster != null && focusedPoster != focused?.poster,
         )
-        Box(Modifier.padding(start = 24.dp, top = 22.dp)) { nav() } // where Live TV's top menu starts
-        // On the search bar's line: the nav's clock and ping take the top right.
-        Row(Modifier.align(Alignment.TopEnd).padding(top = 66.dp, end = 50.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (updating) {
-                org.imdtv.iptvtv.ui.Spinner(size = 14.dp)
-                Text(stringResource(if (kind == Kind.MOVIE) R.string.vod_updating_movies else R.string.vod_updating_series), fontSize = 11.sp, color = Color.White,
-                    modifier = Modifier.padding(start = 6.dp, end = 16.dp))
-            }
-            Text(stringResource(R.string.vod_category), fontSize = 11.sp, color = LocalTheme.current.colors.muted)
-            Text(stringResource(R.string.vod_category_pill, gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series)), fontSize = 11.sp, color = Color.White,
-                fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 4.dp).onTouchTap { railOpen = true }.clip(RoundedCornerShape(10.dp))
-                    .background(Color(0x1AFFFFFF)).padding(horizontal = 8.dp, vertical = 3.dp))
-        }
-        // In-category search sits just above the title (search spec); it searches what the rows/grid show.
+        // In-category search sits cleanly below the measured top navigation bar; it searches what the rows/grid show.
         LaunchedEffect(kind) { vm.warmSearch(); vm.refreshResume() }
-        org.imdtv.iptvtv.ui.search.SearchBar(query, { vm.query.value = it },
-            stringResource(R.string.vod_search_in, gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series)),
-            Modifier.padding(start = 50.dp, top = 62.dp).width(410.dp),
-            // Right opens the category rail (#44): nothing to the bar's right takes focus, so Right went nowhere.
-            onSide = { if (it > 0) railOpen = true else focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Left) })
-        focused?.let { Hero(it, details[it.detailKey], Modifier.padding(start = 50.dp, top = 100.dp).width(410.dp)) }
-
         val openRail = { railOpen = true }
         val railLeft = rememberRailLeft(openRail)
         val rowToTop = with(androidx.compose.ui.platform.LocalDensity.current) { remember { rowToTop(6.dp.toPx()) } }
-        Box(Modifier.padding(start = 50.dp, top = 260.dp).fillMaxSize()) {
+        VodHomeLayout(
+            nav = nav,
+            searchBar = {
+                org.imdtv.iptvtv.ui.search.SearchBar(
+                    query, { vm.query.value = it },
+                    stringResource(R.string.vod_search_in, gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series)),
+                    Modifier.width(410.dp).testTag("vod_search_bar"),
+                    // Right opens the category rail (#44): nothing to the bar's right takes focus, so Right went nowhere.
+                    onSide = { if (it > 0) railOpen = true else focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Left) },
+                )
+            },
+            categoryStatus = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (updating) {
+                        org.imdtv.iptvtv.ui.Spinner(size = 14.dp)
+                        Text(stringResource(if (kind == Kind.MOVIE) R.string.vod_updating_movies else R.string.vod_updating_series), fontSize = 11.sp, color = Color.White,
+                            modifier = Modifier.padding(start = 6.dp, end = 16.dp))
+                    }
+                    Text(stringResource(R.string.vod_category), fontSize = 11.sp, color = LocalTheme.current.colors.muted)
+                    Text(stringResource(R.string.vod_category_pill, gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series)), fontSize = 11.sp, color = Color.White,
+                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 4.dp).onTouchTap { railOpen = true }.clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x1AFFFFFF)).padding(horizontal = 8.dp, vertical = 3.dp))
+                }
+            },
+            hero = { focused?.let { Hero(it, details[it.detailKey], Modifier.width(410.dp)) } },
+        ) {
             val found = matches
             if (found != null) {
                 if (found.isEmpty()) Text(stringResource(R.string.vod_no_matches), fontSize = 15.sp, color = LocalTheme.current.colors.muted)
@@ -304,6 +310,43 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
             }
             androidx.compose.runtime.DisposableEffect(qCats) { onDispose { qCats.content = null } }
         } else if (railOpen) rail(false)
+    }
+}
+
+/**
+ * Structured vertical layout for Movies and Series screens. Placing [nav], [searchBar]/[categoryStatus],
+ * [hero], and [content] in a [Column] guarantees the search bar always sits below the measured top
+ * navigation bar with clean spacing across all themes, resolutions, focus states, and font scales.
+ */
+@Composable
+internal fun VodHomeLayout(
+    nav: @Composable () -> Unit,
+    searchBar: @Composable () -> Unit,
+    categoryStatus: @Composable () -> Unit,
+    hero: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().padding(start = 24.dp, top = 22.dp).testTag("vod_top_nav")) {
+            nav()
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 50.dp, end = 50.dp, top = 12.dp)
+                .testTag("vod_search_row"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            searchBar()
+            categoryStatus()
+        }
+        Box(Modifier.fillMaxWidth().padding(start = 50.dp, top = 10.dp).height(140.dp).testTag("vod_hero_slot")) {
+            hero()
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().padding(start = 50.dp).testTag("vod_content_area")) {
+            content()
+        }
     }
 }
 

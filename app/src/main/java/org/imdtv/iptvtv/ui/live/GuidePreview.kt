@@ -109,6 +109,7 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
             AndroidView(
                 factory = { ctx -> PlayerView(ctx).apply {
                     useController = false
+                    setKeepContentOnPlayerReset(false)
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT // the video surface isn't clipped to the box: zoom would spill a 4:3 picture outside it
                     vm.player.attach(this)
                 } },

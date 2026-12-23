@@ -158,6 +158,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     private val multiPip = booleanPreferencesKey("multi_pip")
     private val multiFrame = booleanPreferencesKey("multi_frame")
     private val timeshiftMinutes = intPreferencesKey("timeshift_minutes")
+    private val liveRewindSource = stringPreferencesKey("live_rewind_source")
     private val markPlaying = booleanPreferencesKey("mark_playing")
     private val playlistInPlayer = booleanPreferencesKey("playlist_in_player")
     private val playlistInGuide = booleanPreferencesKey("playlist_in_guide")
@@ -316,6 +317,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             multiPip = this[multiPip] ?: d.multiPip,
             multiFrame = this[multiFrame] ?: d.multiFrame,
             timeshiftMinutes = this[timeshiftMinutes] ?: d.timeshiftMinutes,
+            liveRewindSource = LiveRewindSource.entries.find { it.name == this[liveRewindSource] } ?: d.liveRewindSource,
             markPlaying = this[markPlaying] ?: d.markPlaying,
             playlistInPlayer = this[playlistInPlayer] ?: d.playlistInPlayer, playlistInGuide = this[playlistInGuide] ?: d.playlistInGuide, railDocked = this[railDocked] ?: d.railDocked, autoHideMenu = this[autoHideMenu] ?: d.autoHideMenu, railOpenOnFocus = this[railOpenOnFocus] ?: d.railOpenOnFocus,
             autoplayNext = this[autoplayNext] ?: d.autoplayNext, externalPlayer = this[externalPlayer] ?: d.externalPlayer,
@@ -453,6 +455,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[markPlaying] = s.markPlaying
         this[playlistInPlayer] = s.playlistInPlayer; this[playlistInGuide] = s.playlistInGuide; this[railDocked] = s.railDocked; this[autoHideMenu] = s.autoHideMenu; this[railOpenOnFocus] = s.railOpenOnFocus
         this[timeshiftMinutes] = s.timeshiftMinutes
+        this[liveRewindSource] = s.liveRewindSource.name
         this[multiPip] = s.multiPip
         this[multiFrame] = s.multiFrame
         this[autoplayNext] = s.autoplayNext; this[externalPlayer] = s.externalPlayer

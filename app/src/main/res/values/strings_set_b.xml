@@ -414,8 +414,12 @@
     <string name="set_b_external_player">External Player</string>
     <string name="set_b_external_player_expl">Open movies and series in another video player app. Live channels: hold OK › External Player. Where you left off isn\'t saved</string>
     <string name="set_b_timeshift">Live Pause and Rewind</string>
-    <string name="set_b_timeshift_expl">Keeps the channel you are watching on this device\'s storage (about 4 GB an hour in HD), so you can pause and go back. Works on MPEG-TS (.ts) and HLS (.m3u8) channels, from the next channel you open. Keeps less, or nothing, when storage is nearly full.</string>
+    <string name="set_b_timeshift_expl">Allows pausing and rewinding live TV. Uses provider catch-up on supported channels when set to Automatic, or keeps a local buffer on device storage (about 4 GB an hour in HD). Keeps less, or nothing, when storage is nearly full.</string>
     <string name="set_b_timeshift_min">%1$d minutes</string>
+    <string name="set_b_live_rewind_source">Live Rewind Source</string>
+    <string name="set_b_live_rewind_source_expl">Choose whether live pause and rewind uses provider catch-up on supported channels (saving local storage) or always records a local buffer.</string>
+    <string name="set_b_live_rewind_auto">Automatic – Prefer Provider Catch-up</string>
+    <string name="set_b_live_rewind_local">Local Buffer Only</string>
     <string name="set_b_stremio_addon_add">Add Add-Ons by URL</string>
     <string name="set_b_stremio_addon_add_expl">For Nuvio and other Stremio add-on users: no account needed</string>
     <string name="set_b_stremio_addon">Add-on Address</string>

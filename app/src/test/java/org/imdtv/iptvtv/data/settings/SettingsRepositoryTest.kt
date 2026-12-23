@@ -227,4 +227,17 @@ class SettingsRepositoryTest {
         assertEquals(PosterSource.PLAYLIST_ONLY, SettingsRepository(prefs).settings.first().posterSource)
         assertEquals(PosterSource.BETTER_POSTERS_FIRST, repo.settings.first().resetAppearance().posterSource)
     }
+
+    @Test fun timeshiftDefaultsTo30MinutesAndPreservesExistingSavedChoices() = runTest {
+        assertEquals(30, repo.settings.first().timeshiftMinutes)
+        assertEquals(LiveRewindSource.AUTOMATIC, repo.settings.first().liveRewindSource)
+
+        for (saved in listOf(0, 15, 60)) {
+            repo.update { it.copy(timeshiftMinutes = saved) }
+            assertEquals(saved, SettingsRepository(prefs).settings.first().timeshiftMinutes)
+        }
+
+        repo.update { it.copy(liveRewindSource = LiveRewindSource.LOCAL_BUFFER_ONLY) }
+        assertEquals(LiveRewindSource.LOCAL_BUFFER_ONLY, SettingsRepository(prefs).settings.first().liveRewindSource)
+    }
 }

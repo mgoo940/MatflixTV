@@ -74,6 +74,14 @@ fun RecordingGroupRows(vm: SettingsViewModel, first: Modifier) {
         { if (it == 0) stringResource(R.string.set_b_off) else stringResource(R.string.set_b_timeshift_min, it) },
         default = AppSettings().timeshiftMinutes) { v -> vm.update { it.copy(timeshiftMinutes = v) } }
     val shiftOn = s.timeshiftMinutes != 0
+    if (shiftOn) ChoiceRow(
+        stringResource(R.string.set_b_live_rewind_source),
+        stringResource(R.string.set_b_live_rewind_source_expl),
+        org.imdtv.iptvtv.data.settings.LiveRewindSource.entries,
+        s.liveRewindSource,
+        { stringResource(it.labelRes) },
+        default = AppSettings().liveRewindSource,
+    ) { src -> vm.update { it.copy(liveRewindSource = src) } }
     if (shiftOn) ChoiceRow(stringResource(R.string.set_b_save_shift_to), stringResource(R.string.set_b_shift_to_expl), RecStorage.entries, s.shiftTo, storeLabel, default = AppSettings().shiftTo) { to ->
         if (to == RecStorage.USB && drives.isEmpty()) vm.notice(str(R.string.vod_rec_plug_usb)) else vm.update { it.copy(shiftTo = to) }
     }

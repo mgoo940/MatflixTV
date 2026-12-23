@@ -99,6 +99,12 @@ enum class UpdateSpeed(@StringRes val labelRes: Int) { LOW(R.string.set_a_update
 
 enum class MergeBy(@StringRes val labelRes: Int) { RESOLUTION(R.string.set_a_merge_by_resolution), LATENCY(R.string.set_a_merge_by_latency) }
 
+/** Whether live pause and rewind prefers provider catch-up on supported channels or always uses a local buffer. */
+enum class LiveRewindSource(@StringRes val labelRes: Int) {
+    AUTOMATIC(R.string.set_b_live_rewind_auto),
+    LOCAL_BUFFER_ONLY(R.string.set_b_live_rewind_local),
+}
+
 enum class HeaderSize(val label: String, @StringRes val labelRes: Int) {
     LARGE("Large", R.string.set_a_size_large), MEDIUM("Medium", R.string.set_a_size_medium), SMALL("Small", R.string.set_a_size_small)
 }
@@ -303,8 +309,10 @@ data class AppSettings(
     val railOpenOnFocus: Boolean = false,
     /** Series: the next episode starts when one ends (#71); the Next episode button counts down to it. */
     val autoplayNext: Boolean = true,
-    /** Live pause (#79): minutes of the channel watched kept on disk; 0 = off. */
-    val timeshiftMinutes: Int = 0,
+    /** Live pause (#79): minutes of the channel watched kept on disk; 0 = off. Default 30 min. */
+    val timeshiftMinutes: Int = 30,
+    /** Live rewind source: Automatic prefers provider catch-up on supported channels without duplicating a local buffer. */
+    val liveRewindSource: LiveRewindSource = LiveRewindSource.AUTOMATIC,
     /** #131: where live pause keeps the channel: this box, the Recording USB drive or the Recording network share. */
     val shiftTo: org.imdtv.iptvtv.recording.RecStorage = org.imdtv.iptvtv.recording.RecStorage.INTERNAL,
     /** Multi-Watch as picture in picture (#81); off = tiles. */
