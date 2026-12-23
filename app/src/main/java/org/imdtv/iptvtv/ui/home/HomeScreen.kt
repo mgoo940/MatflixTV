@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -99,7 +100,27 @@ private val LIVE_MARK = Regex("""(?i)^\W*live\b|\blive\s*[:|-]""")
 private val FIXTURE = Regex("""(?i)\S\s+(?:v|vs\.?|versus)\s+\S""")
 
 /** Sentinel hero object representing the dedicated TV Guide navigation tile at the start of the top Favourites row. */
-private data object GuideTileHero
+internal data object GuideTileHero
+
+/**
+ * Resolves the hero subject for Home:
+ * - While the user has not yet intentionally navigated ([userNavigated] == false), an active/resumed
+ *   channel ([playingChannel]) retains the hero even if automatic startup focus landed on [GuideTileHero].
+ * - Once the user deliberately navigates ([userNavigated] == true), focusing [GuideTileHero] displays
+ *   the TV Guide information without interrupting playback, and focusing any other card shows that item.
+ */
+internal fun resolveHomeHero(
+    focusedHero: Any?,
+    playingChannel: ChannelEntity?,
+    userNavigated: Boolean,
+): Pair<Any?, ChannelEntity?> {
+    if (!userNavigated && playingChannel != null && (focusedHero == null || focusedHero === GuideTileHero)) {
+        return null to playingChannel
+    }
+    if (focusedHero === GuideTileHero) return GuideTileHero to null
+    val ch = (focusedHero as? ChannelEntity) ?: playingChannel
+    return focusedHero to ch
+}
 
 /**
  * Sport On Now shows events, not a sport channel's news or magazine shows (user, 18 Dec): a title marked live, a fixture
@@ -166,6 +187,8 @@ fun HomeScreen(
     val favourites by live.favouriteChannels.collectAsState()
     val recents by live.recents.collectAsState()
     val progs by live.homeProgrammes.collectAsState()
+    val liveProgs by live.programmes.collectAsState()
+    val liveFocused by live.focused.collectAsState()
     val now by live.now.collectAsState()
     val strip by live.strip.collectAsState()
     val logoSource by live.logoSource.collectAsState()
@@ -206,13 +229,18 @@ fun HomeScreen(
     var touched by remember { mutableStateOf(false) }
 
     // What the top shows: the card highlighted, else the channel currently playing in the preview.
+    // On startup with Home Page Preview, retain the resumed channel's hero until the user intentionally navigates.
     var hero by remember { mutableStateOf<Any?>(null) }
-    val heroCh = (hero as? ChannelEntity)
-        ?: live.previewing.takeIf { previewingId != null && hero !== GuideTileHero }
-        ?: (recents + favourites).find { it.id == previewingId }.takeIf { hero !== GuideTileHero }
-    (hero as? VodItem)?.let { item -> LaunchedEffect(item.detailKey) { delay(500); vod.loadDetail(item) } }
+    val resumingHomePreview = !touched &&
+        settings.lastChannelOnStart == org.imdtv.iptvtv.data.settings.LastChannelOnStart.HOME_PREVIEW &&
+        settings.lastLiveChannelId != null
+    val playingCh = live.previewing
+        ?: (recents + favourites).find { it.id == previewingId }
+        ?: liveFocused.takeIf { resumingHomePreview && it?.id == settings.lastLiveChannelId }
+    val (effectiveHero, heroCh) = resolveHomeHero(hero, playingCh, touched)
+    (effectiveHero as? VodItem)?.let { item -> LaunchedEffect(item.detailKey) { delay(500); vod.loadDetail(item) } }
     // Resting on a channel after user navigation plays it in the preview, as the guide does with Autoplay on Scroll.
-    (hero as? ChannelEntity)?.let { ch ->
+    (effectiveHero as? ChannelEntity)?.let { ch ->
         if (settings.autoplayOnScroll && touched) LaunchedEffect(ch.id) { delay(1_000); if (previewingId != ch.id) live.preview(ch) }
     }
 
@@ -260,19 +288,35 @@ fun HomeScreen(
             modifier = previewMod,
         )
         if (previewingId == null) {
-            val vodHero = hero as? VodItem
+            val vodHero = effectiveHero as? VodItem
             val vodDetail = vodHero?.let { details[it.detailKey] }
             val vodBackdrop = vodDetail?.backdrop?.takeIf { it.isNotBlank() }
             val preferredPoster = org.imdtv.iptvtv.ui.vod.rememberPreferredPoster(vodHero, enabled = vodBackdrop == null)
+            val betterPosters = org.imdtv.iptvtv.ui.vod.LocalBetterPosters.current
             HomeIdlePreview(
                 primaryArt = vodBackdrop ?: preferredPoster?.takeIf { it.isNotBlank() },
                 fallbackArt = vodHero?.poster?.takeIf { it.isNotBlank() },
                 framed = backdrop != null,
+                onPrimaryError = if (vodBackdrop == null && preferredPoster != null && preferredPoster != vodHero?.poster) {
+                    { betterPosters?.markImageFailed(preferredPoster) }
+                } else null,
                 modifier = previewMod,
             )
         }
         Box(Modifier.padding(start = start, top = 22.dp).offset(x = if (friend) (-14).dp else 0.dp)) { nav() } // the clock's own inset, so it lines up with the text below
-        HomeHero(hero, heroCh, progs + sportNow.orEmpty(), now, strip, vod, Modifier.padding(start = start, top = 84.dp).width(if (friend) 456.dp else 520.dp))
+        val heroIsLive = heroCh != null && (heroCh.id == previewingId || (resumingHomePreview && heroCh.id == settings.lastLiveChannelId))
+        HomeHero(
+            hero = effectiveHero,
+            ch = heroCh,
+            progs = liveProgs + progs + sportNow.orEmpty(),
+            now = now,
+            strip = strip,
+            logoSource = logoSource,
+            isLive = heroIsLive,
+            showLiveBadge = settings.showLiveBadge,
+            details = details,
+            modifier = Modifier.padding(start = start, top = 84.dp).width(if (friend) 456.dp else 520.dp),
+        )
 
         LazyColumn(Modifier.padding(top = 260.dp).fillMaxSize(), col, contentPadding = PaddingValues(bottom = 120.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (settled && rows.isEmpty()) item("empty") {
@@ -287,7 +331,13 @@ fun HomeScreen(
                         if (r.hasGuideTile) item(key = "${r.key}:guide") {
                             GuideTileCard(
                                 modifier = if (keyOf(r, 0) == target) Modifier.focusRequester(first) else Modifier,
-                                onFocused = { hero = GuideTileHero },
+                                onFocused = {
+                                    // Preserve the resumed startup channel's hero until the user intentionally navigates.
+                                    // Deliberate navigation to TV Guide shows GuideTileHero without interrupting the stream.
+                                    if (touched || (playingCh == null && !resumingHomePreview)) {
+                                        hero = GuideTileHero
+                                    }
+                                },
                                 onClick = { live.homeKey = keyOf(r, 0); onOpenGuide() },
                             )
                         }
@@ -331,6 +381,7 @@ internal fun HomeIdlePreview(
     primaryArt: String?,
     fallbackArt: String?,
     framed: Boolean,
+    onPrimaryError: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var primaryFailed by remember(primaryArt) { mutableStateOf(false) }
@@ -387,7 +438,10 @@ internal fun HomeIdlePreview(
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().testTag("heroArtPrimary"),
-                onError = { primaryFailed = true },
+                onError = {
+                    primaryFailed = true
+                    onPrimaryError?.invoke()
+                },
             )
         }
     }
@@ -570,16 +624,41 @@ private fun Row2(focused: Boolean, content: @Composable () -> Unit) =
 private fun RowTitle(text: String, start: androidx.compose.ui.unit.Dp) =
     Text(text, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, modifier = Modifier.padding(start = start, top = 10.dp))
 
-/** The top left: channel, programme, time left and description; or a movie or series' name and plot. As many lines as fit above the rows, then it scrolls. */
+/** The top left: channel logo, live status, programme, time left and description; or a movie or series' name and plot. As many lines as fit above the rows, then it scrolls. */
 @Composable
-private fun HomeHero(hero: Any?, ch: ChannelEntity?, progs: Map<Long, List<GuideProgramme>>, now: Long, strip: List<String>, vod: VodViewModel, modifier: Modifier) {
-    val details by vod.details.collectAsState()
+internal fun HomeHero(
+    hero: Any?,
+    ch: ChannelEntity?,
+    progs: Map<Long, List<GuideProgramme>>,
+    now: Long,
+    strip: List<String>,
+    logoSource: List<org.imdtv.iptvtv.data.settings.LogoKind>,
+    isLive: Boolean,
+    showLiveBadge: Boolean,
+    details: Map<Pair<Kind, Long>, org.imdtv.iptvtv.ui.vod.VodDetail>,
+    modifier: Modifier,
+) {
     Column(modifier) {
         when {
             hero === GuideTileHero -> {
                 Text(stringResource(R.string.home_tv_guide_view_all), fontSize = 14.sp, color = LocalTheme.current.colors.muted, maxLines = 1)
-                Text(stringResource(R.string.home_tv_guide_title), fontSize = 26.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(stringResource(R.string.home_tv_guide_desc), fontSize = 13.sp, lineHeight = 18.sp, color = Color.White.copy(alpha = .85f), maxLines = 4, modifier = Modifier.padding(top = 8.dp))
+                Text(
+                    stringResource(R.string.home_tv_guide_title),
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("homeHeroGuideTitle"),
+                )
+                Text(
+                    stringResource(R.string.home_tv_guide_desc),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = Color.White.copy(alpha = .85f),
+                    maxLines = 4,
+                    modifier = Modifier.padding(top = 8.dp).testTag("homeHeroGuideDesc"),
+                )
             }
             hero is VodItem -> {
                 org.imdtv.iptvtv.ui.ScrollingLine(hero.name, fontSize = 26.sp, fontWeight = FontWeight.Medium, color = Color.White) // user, 21 Dec: a long title scrolls
@@ -592,10 +671,46 @@ private fun HomeHero(hero: Any?, ch: ChannelEntity?, progs: Map<Long, List<Guide
             }
             ch != null -> {
                 val p = onNow(progs, ch, now)
-                Text(ch.displayName(strip), fontSize = 14.sp, color = LocalTheme.current.colors.muted, maxLines = 1)
-                Text(p?.title ?: ch.displayName(strip), fontSize = 26.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.size(34.dp, 22.dp).testTag("homeHeroChannelLogo")) {
+                        ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
+                    }
+                    Text(
+                        ch.displayName(strip),
+                        fontSize = 14.sp,
+                        color = LocalTheme.current.colors.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).testTag("homeHeroChannelName"),
+                    )
+                    if (isLive && showLiveBadge) {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x59000000))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                .testTag("homeHeroLiveBadge"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(5.dp).clip(CircleShape).background(Color(0xFFFF3B3B)))
+                            Text(stringResource(R.string.live_badge_live), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1)
+                        }
+                    }
+                }
+                Text(
+                    p?.title ?: ch.displayName(strip),
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp).testTag("homeHeroTitle"),
+                )
                 p?.let { Text(stringResource(R.string.live_overlay_min_left, ((it.stop - now) / 60_000).toInt().coerceAtLeast(0)), fontSize = 13.sp, color = Color.White.copy(alpha = .8f), modifier = Modifier.padding(top = 4.dp)) }
-                p?.desc?.let { org.imdtv.iptvtv.ui.ScrollingText(it, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White.copy(alpha = .85f), maxLines = 5, modifier = Modifier.padding(top = 8.dp)) }
+                p?.desc?.let { org.imdtv.iptvtv.ui.ScrollingText(it, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White.copy(alpha = .85f), maxLines = 4, modifier = Modifier.padding(top = 6.dp).testTag("homeHeroDesc")) }
             }
         }
     }

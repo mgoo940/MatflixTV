@@ -50,7 +50,6 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -59,7 +58,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
-import coil.compose.AsyncImage
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -81,6 +79,7 @@ import org.imdtv.iptvtv.ui.live.rememberGuideState
 import org.imdtv.iptvtv.ui.onLongOk
 import org.imdtv.iptvtv.ui.settings.SettingsGroup
 import org.imdtv.iptvtv.ui.vod.VodItem
+import org.imdtv.iptvtv.ui.vod.VodPosterImage
 import org.imdtv.iptvtv.ui.vod.detailKey
 import org.imdtv.iptvtv.ui.vod.VodViewModel
 
@@ -339,7 +338,7 @@ fun XmbScreen(
                 focusedVod?.let { v ->
                     Column(Modifier.align(Alignment.TopEnd).padding(top = 70.dp, end = 30.dp).width(300.dp)) {
                         Box(Modifier.size(150.dp, 225.dp).clip(RoundedCornerShape(6.dp)).background(Color(0x26FFFFFF))) {
-                            v.poster?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                            VodPosterImage(v, v.name, Modifier.fillMaxSize())
                         }
                         org.imdtv.iptvtv.ui.ScrollingText(details[v.detailKey]?.plot.orEmpty(), maxLines = 6, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White, modifier = Modifier.padding(top = 8.dp))
                     }

@@ -172,7 +172,11 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     val focusedBackdrop = focused?.let { details[it.detailKey]?.backdrop?.takeIf { b -> b.isNotBlank() } }
     val focusedPoster = rememberPreferredPoster(focused, enabled = focusedBackdrop == null)
     Box(Modifier.fillMaxSize().themeBackground(LocalTheme.current.colors.vodBg)) {
-        Backdrop(focusedBackdrop ?: focusedPoster)
+        Backdrop(
+            url = focusedBackdrop ?: focusedPoster,
+            fallbackUrl = focused?.poster,
+            markBetterPostersFailure = focusedBackdrop == null && focusedPoster != null && focusedPoster != focused?.poster,
+        )
         Box(Modifier.padding(start = 24.dp, top = 22.dp)) { nav() } // where Live TV's top menu starts
         // On the search bar's line: the nav's clock and ping take the top right.
         Row(Modifier.align(Alignment.TopEnd).padding(top = 66.dp, end = 50.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -406,10 +410,15 @@ fun Poster(item: VodItem?, modifier: Modifier = Modifier, caption: Boolean = fal
 }
 
 @Composable
-fun Backdrop(url: String?) {
+fun Backdrop(url: String?, fallbackUrl: String? = null, markBetterPostersFailure: Boolean = false) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
         Box(Modifier.size(700.dp, 410.dp)) {
-            if (url != null) AsyncImage(url, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            VodArtImage(
+                primaryUrl = url,
+                fallbackUrl = fallbackUrl,
+                markBetterPostersFailure = markBetterPostersFailure,
+                modifier = Modifier.fillMaxSize(),
+            )
             Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to LocalTheme.current.colors.vodBg, .22f to LocalTheme.current.colors.vodBg.copy(alpha = .85f), .6f to LocalTheme.current.colors.vodBg.copy(alpha = .2f), 1f to Color.Transparent)))
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.45f to Color.Transparent, .75f to LocalTheme.current.colors.vodBg.copy(alpha = .6f), 1f to LocalTheme.current.colors.vodBg)))
         }
@@ -557,7 +566,11 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
     val detailBackdrop = d?.backdrop?.takeIf { it.isNotBlank() }
     val detailPoster = rememberPreferredPoster(item, enabled = detailBackdrop == null)
     Box(Modifier.fillMaxSize().themeBackground(LocalTheme.current.colors.vodBg)) {
-        Backdrop(detailBackdrop ?: detailPoster)
+        Backdrop(
+            url = detailBackdrop ?: detailPoster,
+            fallbackUrl = item.poster,
+            markBetterPostersFailure = detailBackdrop == null && detailPoster != null && detailPoster != item.poster,
+        )
         if (item.kind == Kind.MOVIE) {
             Column(Modifier.padding(start = 50.dp, top = 55.dp).width(430.dp)) {
                 Hero(item, d, Modifier, resolution = resolution, tmdb = tmdb)

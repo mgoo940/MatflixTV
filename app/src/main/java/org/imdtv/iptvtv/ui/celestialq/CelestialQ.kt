@@ -80,10 +80,12 @@ import org.imdtv.iptvtv.ui.live.heroBadges
 import org.imdtv.iptvtv.ui.live.rememberGuideState
 import org.imdtv.iptvtv.ui.theme.LocalTheme
 import org.imdtv.iptvtv.ui.vod.Poster
+import org.imdtv.iptvtv.ui.vod.VodArtImage
 import org.imdtv.iptvtv.ui.vod.VodViewModel
 import org.imdtv.iptvtv.ui.vod.progressFraction
 import org.imdtv.iptvtv.ui.vod.VodItem
 import org.imdtv.iptvtv.ui.vod.detailKey
+import org.imdtv.iptvtv.ui.vod.rememberPreferredPoster
 
 /*
  * Celestial Q: a Sky Q-style layout (matched to private/docs/superpowers/references/themes/celestial-q-*-sky-q.*).
@@ -344,7 +346,18 @@ private fun QHome(live: LiveViewModel, vod: VodViewModel, nav: QNav, onOpen: (Vo
                 is ChannelEntity -> h.displayName(strip) to recentProgs[h.id]?.firstOrNull { it.start <= now && now < it.stop }?.let { p -> p.title + (p.desc?.let { "\n$it" } ?: "") }
                 else -> null to null
             }
-            if (h is VodItem) Box { HomeBackdrop(details[h.detailKey]?.backdrop ?: h.poster) }
+            val vodHero = h as? VodItem
+            val vodBackdrop = vodHero?.let { details[it.detailKey]?.backdrop?.takeIf { b -> b.isNotBlank() } }
+            val preferredPoster = rememberPreferredPoster(vodHero, enabled = vodBackdrop == null)
+            if (vodHero != null) {
+                Box {
+                    HomeBackdrop(
+                        url = vodBackdrop ?: preferredPoster,
+                        fallbackUrl = vodHero.poster,
+                        markBetterPostersFailure = vodBackdrop == null && preferredPoster != null && preferredPoster != vodHero.poster,
+                    )
+                }
+            }
             Column(Modifier.padding(start = 20.dp, top = 40.dp).width(420.dp)) {
                 title?.let { Text(it, fontSize = 24.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 desc?.let { org.imdtv.iptvtv.ui.ScrollingText(it, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White, maxLines = 4, modifier = Modifier.padding(top = 14.dp)) }
@@ -412,11 +425,16 @@ private fun QRowTitle(text: String) =
 
 /** The reference's big picture top right, fading into the blue on its left and bottom. */
 @Composable
-private fun HomeBackdrop(url: String?) {
+private fun HomeBackdrop(url: String?, fallbackUrl: String? = null, markBetterPostersFailure: Boolean = false) {
     val bg = LocalTheme.current.colors.bg
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopEnd) {
         Box(Modifier.size(520.dp, 300.dp)) {
-            if (url != null) coil.compose.AsyncImage(url, null, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            VodArtImage(
+                primaryUrl = url,
+                fallbackUrl = fallbackUrl,
+                markBetterPostersFailure = markBetterPostersFailure,
+                modifier = Modifier.fillMaxSize(),
+            )
             Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to bg.first(), .45f to bg.first().copy(alpha = .5f), 1f to Color.Transparent)))
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.5f to Color.Transparent, 1f to bg.last())))
         }

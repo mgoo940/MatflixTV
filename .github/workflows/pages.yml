@@ -1,9 +1,7 @@
-# Publishes site/ to GitHub Pages on every push to main that touches it (or by hand from the Actions tab).
+# Automatic GitHub Pages deployment from upstream IMD TV is disabled for Matflix TV.
+# The promotional site is not deployed automatically; trigger manually only if GitHub Pages is configured.
 name: Site
 on:
-  push:
-    branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 permissions:
   contents: read

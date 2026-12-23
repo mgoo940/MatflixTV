@@ -55,6 +55,7 @@ import org.imdtv.iptvtv.R
 import org.imdtv.iptvtv.ui.FocusBox
 import org.imdtv.iptvtv.ui.vod.Poster
 import org.imdtv.iptvtv.ui.vod.VodItem
+import org.imdtv.iptvtv.ui.vod.VodPosterImage
 import org.imdtv.iptvtv.ui.vod.detailKey
 import org.imdtv.iptvtv.ui.vod.VodViewModel
 
@@ -104,7 +105,7 @@ fun XcubeVod(vm: VodViewModel, card: XcubeCard, onOpen: (VodItem) -> Unit, onUse
                             .background(Brush.horizontalGradient(listOf(Color(0xFFE9D58A), Color(0xFFF8F3D0)))).padding(horizontal = 12.dp, vertical = 5.dp))
                     Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(Modifier.size(64.dp, 96.dp).clip(RoundedCornerShape(4.dp)).background(Color(0xFF3A4A30))) {
-                            item?.poster?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                            item?.let { VodPosterImage(it, it.name, Modifier.fillMaxSize()) }
                         }
                         Column {
                             item?.year?.let { Text("$it", fontSize = 14.sp, color = CARD_TEXT) }
@@ -117,7 +118,7 @@ fun XcubeVod(vm: VodViewModel, card: XcubeCard, onOpen: (VodItem) -> Unit, onUse
           }
             Column(Modifier.weight(1f)) {
                 Box(Modifier.fillMaxWidth().height(118.dp).clip(RoundedCornerShape(8.dp)).background(Color(0x33000000))) {
-                    d?.backdrop?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                    d?.backdrop?.takeIf { it.isNotBlank() }?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
                 }
                 org.imdtv.iptvtv.ui.ScrollingText(d?.plot.orEmpty(), maxLines = 3, fontSize = 12.sp, lineHeight = 16.sp, color = Color.White, modifier = Modifier.padding(top = 5.dp))
             }

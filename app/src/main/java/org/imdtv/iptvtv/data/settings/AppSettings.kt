@@ -120,10 +120,17 @@ enum class LogoSize(@StringRes val labelRes: Int, val scale: Float) { MEDIUM(R.s
 
 /** Glass themes' top menu (1.3): how each tab is drawn, and how much the picture behind the bar is dimmed. */
 enum class TopMenuStyle(@StringRes val labelRes: Int) { ICON_NAME(R.string.set_a_top_style_icon_name), NAME(R.string.set_a_top_style_name), ICON(R.string.set_a_top_style_icon) }
-/** Home's rows, in their order on the page: key and title. */
-val HOME_ROWS = listOf("movies" to R.string.home_row_movies, "series" to R.string.home_row_series, "favourites" to R.string.home_row_favourites,
-    "soon" to R.string.home_row_soon, "tonight" to R.string.home_row_tonight,
-    "sport" to R.string.home_row_sport, "recent" to R.string.home_row_recent, "multiview" to R.string.home_row_multiview)
+/** Home's rows, in their default order on the page: key and title. */
+val HOME_ROWS = listOf(
+    "favourites" to R.string.home_row_favourites,
+    "movies" to R.string.home_row_movies,
+    "series" to R.string.home_row_series,
+    "recent" to R.string.home_row_recent,
+    "sport" to R.string.home_row_sport,
+    "soon" to R.string.home_row_soon,
+    "tonight" to R.string.home_row_tonight,
+    "multiview" to R.string.home_row_multiview,
+)
 
 /** Home's content rows top to bottom: the saved order ([AppSettings.homeOrder]), unknown keys dropped and any missing row added at the end. */
 fun homeRowOrder(saved: List<String>): List<String> {

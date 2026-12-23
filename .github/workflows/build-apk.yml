@@ -8,13 +8,23 @@ on:
         required: false
         default: ''
         type: string
+      build_type:
+        description: 'Build type: auto (consistently signed release when secrets exist, else temporary debug), release, tvTest (fast signed test APK), or debug'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - release
+          - tvTest
+          - debug
 
 permissions:
   contents: read
 
 jobs:
   build-test-apk:
-    name: Build Matflix TV Test APK
+    name: Build Matflix TV APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -43,36 +53,117 @@ jobs:
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
 
-      - name: Ensure debug signing keystore is available
+      - name: Resolve signing mode and build variant
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.MATFLIX_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.MATFLIX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MATFLIX_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MATFLIX_KEY_PASSWORD }}
+          REQUESTED_TYPE: ${{ inputs.build_type || 'auto' }}
         run: |
-          if [ -f "debug.keystore" ]; then
-            echo "Using existing debug.keystore."
-          elif [ -f "debug.keystore.base64" ]; then
-            echo "Decoding debug.keystore from debug.keystore.base64."
-            base64 -d debug.keystore.base64 > debug.keystore
-          else
-            echo "Generating new debug.keystore compatible with debugConfig."
-            keytool -genkeypair \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+          set -euo pipefail
+
+          present=0
+          [ -n "${KEYSTORE_B64}" ] && present=$((present + 1))
+          [ -n "${STORE_PASS}" ] && present=$((present + 1))
+          [ -n "${KEY_ALIAS}" ] && present=$((present + 1))
+          [ -n "${KEY_PASS}" ] && present=$((present + 1))
+
+          if [ "$present" -gt 0 ] && [ "$present" -lt 4 ]; then
+            echo "::error::Incomplete persistent signing configuration. Set all four GitHub Actions secrets: MATFLIX_KEYSTORE_BASE64, MATFLIX_KEYSTORE_PASSWORD, MATFLIX_KEY_ALIAS, MATFLIX_KEY_PASSWORD."
+            exit 1
           fi
 
-      - name: Build Debug APK
+          has_persistent=false
+          if [ "$present" -eq 4 ]; then
+            has_persistent=true
+          fi
+
+          if [ "$REQUESTED_TYPE" = "debug" ]; then
+            mode="debug_temporary"
+            gradle_task=":app:assembleDebug"
+            apk_source="app/build/outputs/apk/debug/app-debug.apk"
+            apk_name="Matflix-TV-Debug-Temporary.apk"
+            artifact_name="Matflix-TV-Debug-Temporary-APK"
+          elif [ "$has_persistent" = true ]; then
+            if [ "$REQUESTED_TYPE" = "tvTest" ]; then
+              mode="persistent_tvtest"
+              gradle_task=":app:assembleTvTest"
+              apk_source="app/build/outputs/apk/tvTest/app-tvTest.apk"
+              apk_name="Matflix-TV-Signed-Test.apk"
+              artifact_name="Matflix-TV-Signed-Test-APK"
+            else
+              mode="persistent_release"
+              gradle_task=":app:assembleRelease"
+              apk_source="app/build/outputs/apk/release/app-release.apk"
+              apk_name="Matflix-TV-Signed.apk"
+              artifact_name="Matflix-TV-Signed-APK"
+            fi
+          else
+            if [ "$REQUESTED_TYPE" = "release" ] || [ "$REQUESTED_TYPE" = "tvTest" ]; then
+              echo "::error::Requested '$REQUESTED_TYPE' build requires persistent signing secrets (MATFLIX_KEYSTORE_BASE64, MATFLIX_KEYSTORE_PASSWORD, MATFLIX_KEY_ALIAS, MATFLIX_KEY_PASSWORD) so builds remain upgrade-compatible."
+              exit 1
+            fi
+            mode="debug_temporary"
+            gradle_task=":app:assembleDebug"
+            apk_source="app/build/outputs/apk/debug/app-debug.apk"
+            apk_name="Matflix-TV-Debug-Temporary.apk"
+            artifact_name="Matflix-TV-Debug-Temporary-APK"
+          fi
+
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "has_persistent=${has_persistent}" >> "$GITHUB_OUTPUT"
+          echo "gradle_task=${gradle_task}" >> "$GITHUB_OUTPUT"
+          echo "apk_source=${apk_source}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${apk_name}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${artifact_name}" >> "$GITHUB_OUTPUT"
+
+          if [ "$mode" != "debug_temporary" ]; then
+            keystore_path="${RUNNER_TEMP}/matflix-signing.keystore"
+            props_path="${RUNNER_TEMP}/matflix-keystore.properties"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '\r\n ' | base64 -d > "${keystore_path}"
+            chmod 600 "${keystore_path}"
+            {
+              printf 'storeFile=%s\n' "${keystore_path}"
+              printf 'storePassword=%s\n' "${STORE_PASS}"
+              printf 'keyAlias=%s\n' "${KEY_ALIAS}"
+              printf 'keyPassword=%s\n' "${KEY_PASS}"
+            } > "${props_path}"
+            chmod 600 "${props_path}"
+            echo "IPTV_KEYSTORE_PROPERTIES=${props_path}" >> "$GITHUB_ENV"
+            echo "Configured persistent signing key for upgrade-compatible ${mode} build."
+          else
+            echo "::warning::Persistent signing secrets are not configured (or debug build was selected). Building a temporary debug-signed APK that CANNOT upgrade-install over builds signed with a different key."
+            if [ -f "debug.keystore" ]; then
+              echo "Using existing local debug.keystore."
+            elif [ -f "debug.keystore.base64" ]; then
+              echo "Decoding debug.keystore from debug.keystore.base64."
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              echo "Generating temporary ephemeral debug.keystore for debugConfig."
+              keytool -genkeypair \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Build APK
         id: build
         run: |
           set -o pipefail
-          ./gradlew --no-daemon :app:assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+          ./gradlew --no-daemon "${{ steps.signing.outputs.gradle_task }}" --stacktrace --console=plain 2>&1 | tee build.log
 
       - name: Report compilation errors on failure
         if: failure()
         run: |
-          echo "### Build Test APK Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Build APK Failed" >> "$GITHUB_STEP_SUMMARY"
           if [ -f build.log ]; then
             echo '```text' >> "$GITHUB_STEP_SUMMARY"
             if grep -E "^(e: |FAILURE:|> Task .* FAILED|.*error:|Caused by:)" build.log > build_errors.log; then
@@ -82,23 +173,58 @@ jobs:
             fi
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "::error::Debug APK compilation failed. Review the Build Debug APK step log and workflow summary for details."
+          echo "::error::APK compilation failed. Review the Build APK step log and workflow summary for details."
 
-      - name: Prepare renamed APK artifact
+      - name: Prepare APK artifact and verify signature
         run: |
-          apk_path="app/build/outputs/apk/debug/app-debug.apk"
+          set -euo pipefail
+          apk_path="${{ steps.signing.outputs.apk_source }}"
+          apk_name="${{ steps.signing.outputs.apk_name }}"
+          mode="${{ steps.signing.outputs.mode }}"
+
           if [ ! -f "$apk_path" ]; then
             echo "::error::Expected compiled APK not found at $apk_path"
             exit 1
           fi
-          mkdir -p dist
-          cp "$apk_path" dist/Matflix-TV-Test.apk
-          ls -lh dist/Matflix-TV-Test.apk
 
-      - name: Upload Matflix-TV-Test-APK artifact
+          mkdir -p dist
+          cp "$apk_path" "dist/${apk_name}"
+          ls -lh "dist/${apk_name}"
+
+          apksigner_bin="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          cert_summary=""
+          if [ -x "$apksigner_bin" ]; then
+            cert_summary=$("$apksigner_bin" verify --print-certs "dist/${apk_name}" | grep -E "Signer #1 certificate (DN|SHA-256 digest)" || true)
+          fi
+
+          {
+            echo "### Matflix TV APK Build Summary"
+            echo ""
+            echo "- **Artifact:** \`${{ steps.signing.outputs.artifact_name }}\` (\`${apk_name}\`)"
+            echo "- **Gradle task:** \`${{ steps.signing.outputs.gradle_task }}\`"
+            if [ "$mode" != "debug_temporary" ]; then
+              echo "- **Signing:** Consistently signed with the persistent GitHub Actions signing key (upgrade-compatible over previous builds signed with the same key)."
+            else
+              echo "- **Signing:** **Temporary debug build** (ephemeral debug keystore). Not upgrade-compatible with builds signed by a different key."
+              echo "- **To enable upgrade-compatible builds:** Configure \`MATFLIX_KEYSTORE_BASE64\`, \`MATFLIX_KEYSTORE_PASSWORD\`, \`MATFLIX_KEY_ALIAS\`, and \`MATFLIX_KEY_PASSWORD\` in repository Actions Secrets."
+            fi
+            if [ -n "$cert_summary" ]; then
+              echo ""
+              echo '```text'
+              echo "$cert_summary"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary signing material
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/matflix-signing.keystore" "${RUNNER_TEMP}/matflix-keystore.properties"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Matflix-TV-Test-APK
-          path: dist/Matflix-TV-Test.apk
+          name: ${{ steps.signing.outputs.artifact_name }}
+          path: dist/${{ steps.signing.outputs.apk_name }}
           retention-days: 30
           if-no-files-found: error

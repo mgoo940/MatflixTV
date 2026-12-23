@@ -595,9 +595,11 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             .mapLatest { (list, n) -> guide.programmes(list, n, n + 60_000L) }
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    /** Home: now and next for its favourite and recent channels, refreshed with the guide. */
+    /** Home: now and next for its favourite, recent, and currently previewed channels, refreshed with the guide. */
     val homeProgrammes: StateFlow<Map<Long, List<GuideProgramme>>> =
-        combine(recents, favouriteChannels, now, c.db.epgDao().observeGuideVersion()) { r, f, n, _ -> (f + r).distinctBy { it.id } to n }
+        combine(recents, favouriteChannels, previewed, now, c.db.epgDao().observeGuideVersion()) { r, f, prev, n, _ ->
+            (listOfNotNull(prev) + f + r).distinctBy { it.id } to n
+        }
             .mapLatest { (list, n) -> guide.programmes(list, n, n + 12 * 3_600_000L)
                 // For Send logs: whether the guide gives Home's cards pictures (user, 18 Dec: none showed).
                 .also { m -> m.values.mapNotNull { l -> l.firstOrNull { it.start <= n && n < it.stop } }.let { on -> android.util.Log.i("Home", "${list.size} channels, ${on.size} on now, ${on.count { it.icon != null }} with a picture") } } }

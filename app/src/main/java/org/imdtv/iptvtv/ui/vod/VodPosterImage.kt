@@ -113,3 +113,45 @@ fun rememberPreferredPoster(item: VodItem?, enabled: Boolean = true): String? {
     }
     return resolvedUrl?.takeIf { bpState.active } ?: item.poster
 }
+
+/**
+ * Renders hero/backdrop artwork preferring [primaryUrl] (landscape backdrop or resolved BetterPosters URL)
+ * layered over [fallbackUrl] (original playlist artwork) so fallback art remains visible on load error.
+ * When [markBetterPostersFailure] is true, failed primary URLs are invalidated in [LocalBetterPosters].
+ */
+@Composable
+fun VodArtImage(
+    primaryUrl: String?,
+    fallbackUrl: String? = null,
+    contentDescription: String? = null,
+    markBetterPostersFailure: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val repo = LocalBetterPosters.current
+    var primaryFailed by remember(primaryUrl) { mutableStateOf(false) }
+    val cleanFallback = fallbackUrl?.takeIf { it.isNotBlank() }
+    val cleanPrimary = primaryUrl?.takeIf { it.isNotBlank() && !primaryFailed }
+    Box(modifier) {
+        if (cleanFallback != null && (cleanPrimary == null || cleanFallback != cleanPrimary)) {
+            AsyncImage(
+                model = cleanFallback,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (cleanPrimary != null) {
+            AsyncImage(
+                model = cleanPrimary,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                onError = {
+                    primaryFailed = true
+                    if (markBetterPostersFailure) repo?.markImageFailed(cleanPrimary)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+

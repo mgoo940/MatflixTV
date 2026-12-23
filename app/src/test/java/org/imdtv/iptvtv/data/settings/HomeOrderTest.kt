@@ -4,14 +4,33 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class HomeOrderTest {
-    @Test fun defaultPutsSportThenFavouritesFirst() =
-        assertEquals(listOf("sport", "favourites", "soon", "tonight", "recent", "movies", "series"), homeRowOrder(emptyList()))
+    @Test fun defaultOrderMatchesMatflixLayout() =
+        assertEquals(
+            listOf("favourites", "movies", "series", "recent", "sport", "soon", "tonight"),
+            homeRowOrder(emptyList()),
+        )
 
-    @Test fun savedOrderKeepsUnknownOutAndNewRowsAtTheEnd() =
-        assertEquals(listOf("recent", "movies", "sport", "favourites", "soon", "tonight", "series"), homeRowOrder(listOf("recent", "gone", "movies")))
+    @Test fun savedOrderKeepsCustomOrderDropsUnknownAndAppendsMissingRows() =
+        assertEquals(
+            listOf("recent", "movies", "favourites", "series", "sport", "soon", "tonight"),
+            homeRowOrder(listOf("recent", "gone", "movies")),
+        )
 
     @Test fun moveSwapsWithTheRowAtThatPosition() {
-        assertEquals(listOf("recent", "favourites", "soon", "tonight", "sport", "movies", "series"), moveHomeRow(emptyList(), "recent", 0))
+        assertEquals(
+            listOf("recent", "movies", "series", "favourites", "sport", "soon", "tonight"),
+            moveHomeRow(emptyList(), "recent", 0),
+        )
         assertEquals(homeRowOrder(emptyList()), moveHomeRow(emptyList(), "sport", 9))
+    }
+
+    @Test fun userCustomRowOrderingAndVisibilityArePreserved() {
+        val customOrder = listOf("sport", "recent", "favourites", "movies", "series", "soon", "tonight")
+        val hidden = setOf("soon", "tonight")
+        val s = AppSettings(homeOrder = customOrder, homeHidden = hidden)
+        assertEquals(customOrder, homeRowOrder(s.homeOrder))
+        assertEquals(hidden, s.homeHidden)
+        assertEquals(homeRowOrder(emptyList()), homeRowOrder(s.resetAppearance().homeOrder))
+        assertEquals(emptySet<String>(), s.resetAppearance().homeHidden)
     }
 }
