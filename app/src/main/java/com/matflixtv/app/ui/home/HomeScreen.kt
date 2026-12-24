@@ -962,22 +962,44 @@ private fun FullscreenExpandIcon(tint: Color, modifier: Modifier) {
     }
 }
 
+/** Homepage EPG channel tile artwork preserves aspect ratio without cropping portrait posters or narrow programme art. */
+internal val HOME_CHANNEL_ART_CONTENT_SCALE = androidx.compose.ui.layout.ContentScale.Fit
+
 /** A channel on Home: its logo on a glass tile, then its name, the programme on now and how far through it is. */
 @Composable
-private fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name: String, logoSource: List<com.matflixtv.app.data.settings.LogoKind>, modifier: Modifier,
-                        onFocused: () -> Unit, onClick: () -> Unit) {
+internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name: String, logoSource: List<com.matflixtv.app.data.settings.LogoKind>, modifier: Modifier,
+                         onFocused: () -> Unit, onClick: () -> Unit) {
     FocusBox(onClick = onClick, onFocused = onFocused, modifier = modifier) { f ->
         Column(Modifier.width(196.dp)) {
             Box(Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(10.dp)).glass(RoundedCornerShape(10.dp)).background(Color(0x26FFFFFF))
                 .border(if (f) 3.dp else 1.dp, if (f) Color.White else Color(0x40FFFFFF), RoundedCornerShape(10.dp))) {
-                // The programme's own picture when the guide has one (the logo small in its corner), else the logo.
-                val pic = p?.icon
-                if (pic != null) {
-                    coil.compose.AsyncImage(pic, null, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    Box(Modifier.padding(6.dp).size(width = 44.dp, height = 26.dp).clip(RoundedCornerShape(4.dp)).background(Color(0x99000000)).padding(3.dp)) {
+                // The programme's own picture when the guide has one (fitted and centred, with the logo small in the top-left corner), else the full channel logo.
+                val pic = p?.icon?.trim()?.takeIf { it.isNotEmpty() }
+                var artFailed by remember(pic) { mutableStateOf(false) }
+                if (pic != null && !artFailed) {
+                    coil.compose.AsyncImage(
+                        model = pic,
+                        contentDescription = null,
+                        contentScale = HOME_CHANNEL_ART_CONTENT_SCALE,
+                        alignment = Alignment.Center,
+                        onError = { artFailed = true },
+                        modifier = Modifier.fillMaxSize().testTag("homeChannelCardProgrammeArt"),
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .size(width = 44.dp, height = 26.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0x99000000))
+                            .padding(3.dp)
+                            .testTag("homeChannelCardCornerLogo"),
+                    ) {
                         ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
                     }
-                } else ChannelLogo(ch, logoSource, Modifier.fillMaxSize().padding(18.dp))
+                } else {
+                    ChannelLogo(ch, logoSource, Modifier.fillMaxSize().padding(18.dp).testTag("homeChannelCardFallbackLogo"))
+                }
             }
             Text(p?.title ?: name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
             Text(name, fontSize = 11.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)

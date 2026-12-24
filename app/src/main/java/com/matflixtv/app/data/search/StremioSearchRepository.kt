@@ -1,0 +1,444 @@
+package com.matflixtv.app.data.search
+
+import android.util.Log
+import com.matflixtv.app.data.db.AppDatabase
+import com.matflixtv.app.data.db.ProviderEntity
+import com.matflixtv.app.data.db.ProviderType
+import com.matflixtv.app.data.model.Kind
+import com.matflixtv.app.data.source.CINEMETA
+import com.matflixtv.app.data.source.STREMIO_PLAY
+import com.matflixtv.app.data.source.StremioAddon
+import com.matflixtv.app.data.source.StremioAuth
+import com.matflixtv.app.data.source.StremioCatalog
+import com.matflixtv.app.ui.vod.VodItem
+import com.matflixtv.app.ui.vod.item
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class StremioSearchResults(
+    val movies: Section<VodItem> = Section(emptyList(), 0),
+    val series: Section<VodItem> = Section(emptyList(), 0),
+) {
+    companion object {
+        val EMPTY = StremioSearchResults()
+    }
+}
+
+internal data class StremioSearchHit(
+    val providerId: Long,
+    val kind: Kind,
+    val remoteId: String,
+    val imdbId: String?,
+    val name: String,
+    val poster: String?,
+    val year: Int?,
+    val rating: Double?,
+)
+
+private val IMDB_ID_REGEX = Regex("""^(tt\d+)""", RegexOption.IGNORE_CASE)
+
+/** Minimum trimmed query length required before firing remote Stremio catalogue search requests. */
+internal const val STREMIO_SEARCH_MIN_CHARS = 3
+
+/** Debounce interval before firing remote Stremio catalogue search requests. */
+internal const val STREMIO_SEARCH_DEBOUNCE_MS = 500L
+
+/** Deterministic negative transient id for unimported remote Stremio titles (never collides with Room ids or pseudo-category ids). */
+internal fun transientStremioId(providerId: Long, kind: Kind, remoteId: String): Long {
+    var hash = 1125899906842597L
+    val key = "$providerId:${kind.name}:${remoteId.trim().lowercase(Locale.ROOT)}"
+    for (ch in key) {
+        hash = 31L * hash + ch.code.toLong()
+    }
+    val positive = (hash and 0x7FFF_FFFF_FFFF_FFFFL) % 1_000_000_000L + 100_000L
+    return -positive
+}
+
+/** Encodes a search query as a single Stremio catalog path segment (`search=<encoded>.json`). */
+internal fun encodeStremioSearchSegment(query: String): String =
+    URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
+
+/** Normalizes an IMDb identifier such as `"tt0133093"` or `"TT0133093:1:1"` to `"tt0133093"`. */
+internal fun extractImdbId(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return IMDB_ID_REGEX.find(trimmed)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+}
+
+/**
+ * Computes a stable deduplication key for a Stremio search result across Cinemeta and installed add-ons.
+ * Prioritises IMDb IDs, then other stable metadata IDs, falling back to normalised title + year.
+ */
+internal fun stremioDedupKey(hit: StremioSearchHit): String {
+    val imdb = extractImdbId(hit.imdbId) ?: extractImdbId(hit.remoteId)
+    if (imdb != null) return "${hit.kind.name}:imdb:$imdb"
+    val stableId = hit.remoteId.trim().lowercase(Locale.ROOT)
+    if (stableId.isNotEmpty()) return "${hit.kind.name}:id:$stableId"
+    val normName = hit.name.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
+    return "${hit.kind.name}:name:$normName:${hit.year ?: 0}"
+}
+
+/**
+ * Deduplicates Stremio hits while preserving order of first appearance, preferring IMDb `tt...` remote IDs
+ * and filling any missing artwork/year/rating fields from duplicate entries.
+ */
+internal fun deduplicateStremioHits(hits: List<StremioSearchHit>): List<StremioSearchHit> {
+    val merged = LinkedHashMap<String, StremioSearchHit>(hits.size)
+    for (hit in hits) {
+        val key = stremioDedupKey(hit)
+        val existing = merged[key]
+        if (existing == null) {
+            merged[key] = hit
+        } else {
+            val preferIncomingId = extractImdbId(existing.remoteId) == null && extractImdbId(hit.remoteId) != null
+            val canonicalRemoteId = if (preferIncomingId) hit.remoteId else existing.remoteId
+            val canonicalImdb = existing.imdbId ?: hit.imdbId ?: extractImdbId(canonicalRemoteId)
+            merged[key] = existing.copy(
+                remoteId = canonicalRemoteId,
+                imdbId = canonicalImdb,
+                poster = existing.poster?.takeIf { it.isNotBlank() } ?: hit.poster?.takeIf { it.isNotBlank() },
+                year = existing.year ?: hit.year,
+                rating = existing.rating ?: hit.rating,
+            )
+        }
+    }
+    return merged.values.toList()
+}
+
+/** Returns linked, enabled Stremio providers eligible for live global search. */
+internal fun activeStremioProviders(providers: List<ProviderEntity>, activeProviderId: Long?): List<ProviderEntity> =
+    providers.filter { p ->
+        p.type == ProviderType.STREMIO &&
+            !p.password.isNullOrBlank() &&
+            (p.id == activeProviderId || p.enabled) &&
+            (p.loads(Kind.MOVIE) || p.loads(Kind.SERIES))
+    }
+
+/**
+ * Live remote search across Cinemeta and compatible installed Stremio add-ons that advertise movie or
+ * series catalogue search support. Results are never persisted wholesale to Room and never trigger a
+ * full catalogue refresh.
+ */
+class StremioSearchRepository(
+    private val db: AppDatabase,
+    private val auth: StremioAuth,
+    http: OkHttpClient,
+    private val json: Json,
+    private val cinemetaManifestUrl: String = CINEMETA,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val resultCacheTtlMs: Long = 2 * 60_000L,
+    private val addonCacheTtlMs: Long = 5 * 60_000L,
+    maxConcurrentRequests: Int = 4,
+) {
+    private val searchHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val semaphore = Semaphore(maxConcurrentRequests.coerceAtLeast(1))
+
+    private data class CachedAddons(val addons: List<StremioAddon>, val fetchedAt: Long)
+    private data class CachedResult(val results: StremioSearchResults, val fetchedAt: Long)
+
+    private val cacheLock = Any()
+    private val addonCache = LinkedHashMap<String, CachedAddons>(8, 0.75f, true)
+    private val resultCache = object : LinkedHashMap<String, CachedResult>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedResult>?): Boolean = size > 32
+    }
+
+    /** Clears all in-memory search and add-on manifest caches (e.g. when a Stremio account is disconnected). */
+    fun clearCache() {
+        synchronized(cacheLock) {
+            addonCache.clear()
+            resultCache.clear()
+        }
+    }
+
+    /**
+     * Queries Cinemeta and compatible installed search add-ons for every active linked Stremio provider.
+     * Returns [StremioSearchResults.EMPTY] when no Stremio provider is linked/enabled or [query] has fewer
+     * than [STREMIO_SEARCH_MIN_CHARS] trimmed characters.
+     */
+    suspend fun search(query: String, activeProviderId: Long?, cap: Int = 50): StremioSearchResults {
+        val trimmed = query.trim()
+        if (trimmed.length < STREMIO_SEARCH_MIN_CHARS) return StremioSearchResults.EMPTY
+
+        val providers = activeStremioProviders(db.providerDao().all(), activeProviderId)
+        if (providers.isEmpty()) {
+            clearCache()
+            return StremioSearchResults.EMPTY
+        }
+
+        val fingerprint = providers.joinToString("|") { "${it.id}:${it.contentOff}:${it.password.hashCode()}" }
+        val cacheKey = "$fingerprint::${trimmed.lowercase(Locale.ROOT)}::$cap"
+        val tNow = now()
+        synchronized(cacheLock) {
+            resultCache[cacheKey]?.takeIf { tNow - it.fetchedAt <= resultCacheTtlMs }?.let { return it.results }
+        }
+
+        val encoded = encodeStremioSearchSegment(trimmed)
+        val rawHits = coroutineScope {
+            providers.map { provider ->
+                async { searchProvider(provider, encoded) }
+            }.awaitAll().flatten()
+        }
+
+        val dedupedMovies = deduplicateStremioHits(rawHits.filter { it.kind == Kind.MOVIE })
+        val dedupedSeries = deduplicateStremioHits(rawHits.filter { it.kind == Kind.SERIES })
+
+        val movieItems = toVodItems(Kind.MOVIE, dedupedMovies.take(cap))
+        val seriesItems = toVodItems(Kind.SERIES, dedupedSeries.take(cap))
+        val results = StremioSearchResults(
+            movies = Section(movieItems, dedupedMovies.size),
+            series = Section(seriesItems, dedupedSeries.size),
+        )
+
+        synchronized(cacheLock) {
+            resultCache[cacheKey] = CachedResult(results, now())
+        }
+        return results
+    }
+
+    private suspend fun searchProvider(provider: ProviderEntity, encodedQuery: String): List<StremioSearchHit> {
+        val authKey = provider.password?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val wantMovie = provider.loads(Kind.MOVIE)
+        val wantSeries = provider.loads(Kind.SERIES)
+        if (!wantMovie && !wantSeries) return emptyList()
+
+        val addons = loadSearchAddons(authKey)
+        if (addons.isEmpty()) return emptyList()
+
+        val targets = buildSearchTargets(addons, wantMovie, wantSeries)
+        if (targets.isEmpty()) return emptyList()
+
+        return coroutineScope {
+            targets.map { (addon, catalog) ->
+                async {
+                    semaphore.withPermit {
+                        queryCatalog(provider.id, addon, catalog, encodedQuery)
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    private suspend fun loadSearchAddons(authKey: String): List<StremioAddon> {
+        val tNow = now()
+        synchronized(cacheLock) {
+            addonCache[authKey]?.takeIf { tNow - it.fetchedAt <= addonCacheTtlMs }?.let { return it.addons }
+        }
+        val installed = try {
+            auth.addons(authKey)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load Stremio add-ons for search: ${e.message}")
+            emptyList()
+        }
+        val withCinemeta = ensureCinemetaSearchAddon(installed)
+        if (withCinemeta.isNotEmpty()) {
+            synchronized(cacheLock) {
+                addonCache[authKey] = CachedAddons(withCinemeta, now())
+            }
+        }
+        return withCinemeta
+    }
+
+    private suspend fun ensureCinemetaSearchAddon(installed: List<StremioAddon>): List<StremioAddon> {
+        val cinemetaBase = cinemetaManifestUrl.removeSuffix("/manifest.json").trimEnd('/')
+        val hasCinemeta = installed.any {
+            it.id.contains("cinemeta", ignoreCase = true) ||
+                it.base.equals(cinemetaBase, ignoreCase = true)
+        }
+        val full = if (hasCinemeta) {
+            installed
+        } else {
+            val cm = try {
+                fetchAddonManifest(cinemetaManifestUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Cinemeta manifest fallback failed: ${e.message}")
+                null
+            }
+            if (cm != null) listOf(cm) + installed else installed
+        }
+        // Prioritise Cinemeta first so canonical IMDb metadata leads deduplication.
+        val (cinemeta, others) = full.partition {
+            it.id.contains("cinemeta", ignoreCase = true) || it.base.equals(cinemetaBase, ignoreCase = true)
+        }
+        return cinemeta + others
+    }
+
+    private suspend fun fetchAddonManifest(url: String): StremioAddon? {
+        val element = getJson(url)
+        val addon = StremioAddon.of(url, element)
+        return addon.takeIf { it.id.isNotEmpty() }
+    }
+
+    private fun buildSearchTargets(
+        addons: List<StremioAddon>,
+        wantMovie: Boolean,
+        wantSeries: Boolean,
+    ): List<Pair<StremioAddon, StremioCatalog>> {
+        val seen = HashSet<String>()
+        val targets = ArrayList<Pair<StremioAddon, StremioCatalog>>()
+        for (addon in addons) {
+            if (addon.configurationRequired) continue
+            for (cat in addon.searchCatalogs) {
+                val wanted = (cat.kind == Kind.MOVIE && wantMovie) || (cat.kind == Kind.SERIES && wantSeries)
+                if (!wanted) continue
+                val key = "${addon.base.lowercase(Locale.ROOT)}|${cat.type}|${cat.id}"
+                if (seen.add(key)) {
+                    targets += addon to cat
+                }
+            }
+        }
+        return targets
+    }
+
+    private suspend fun queryCatalog(
+        providerId: Long,
+        addon: StremioAddon,
+        catalog: StremioCatalog,
+        encodedQuery: String,
+    ): List<StremioSearchHit> {
+        val url = "${addon.base}/catalog/${catalog.type}/${catalog.id}/search=$encodedQuery.json"
+        return try {
+            val root = getJson(url)
+            parseSearchMetas(providerId, catalog.kind, root)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Stremio search failed for ${addon.name}/${catalog.id}: ${e.message}")
+            emptyList()
+        }
+    }
+
+    private fun parseSearchMetas(providerId: Long, kind: Kind, root: JsonElement): List<StremioSearchHit> {
+        val metas = ((root as? JsonObject)?.get("metas") as? JsonArray).orEmpty()
+        if (metas.isEmpty()) return emptyList()
+        return metas.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val rawId = obj.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val name = obj.str("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val imdbId = extractImdbId(obj.str("imdb_id")) ?: extractImdbId(rawId)
+            val poster = obj.str("poster")?.trim()?.takeIf { it.isNotEmpty() }
+            val year = (obj.str("releaseInfo") ?: obj.str("year"))?.take(4)?.toIntOrNull()
+            val rating = obj["imdbRating"]?.let {
+                (it as? JsonPrimitive)?.doubleOrNull ?: (it as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+            }
+            StremioSearchHit(
+                providerId = providerId,
+                kind = kind,
+                remoteId = rawId,
+                imdbId = imdbId,
+                name = name,
+                poster = poster,
+                year = year,
+                rating = rating,
+            )
+        }
+    }
+
+    private suspend fun toVodItems(kind: Kind, hits: List<StremioSearchHit>): List<VodItem> {
+        if (hits.isEmpty()) return emptyList()
+        // Reuse existing Room rows when a Stremio search hit is already imported locally (never inserts new rows).
+        val existingByProvider = HashMap<Long, Map<String, VodItem>>()
+        for ((providerId, group) in hits.groupBy { it.providerId }) {
+            val remoteIds = group.map { it.remoteId }.distinct()
+            val rows = if (kind == Kind.MOVIE) db.movieDao().idsFor(providerId, remoteIds) else db.seriesDao().idsFor(providerId, remoteIds)
+            if (rows.isNotEmpty()) {
+                val ids = rows.map { it.id }
+                val items = if (kind == Kind.MOVIE) db.movieDao().byIds(ids).map { it.item() } else db.seriesDao().byIds(ids).map { it.item() }
+                existingByProvider[providerId] = items.associateBy { it.remoteId }
+            }
+        }
+        return hits.map { hit ->
+            val existing = existingByProvider[hit.providerId]?.get(hit.remoteId)
+            if (existing != null) {
+                existing.copy(
+                    poster = existing.poster?.takeIf { it.isNotBlank() } ?: hit.poster,
+                    year = existing.year ?: hit.year,
+                    rating = existing.rating ?: hit.rating,
+                )
+            } else {
+                VodItem(
+                    id = transientStremioId(hit.providerId, kind, hit.remoteId),
+                    kind = kind,
+                    remoteId = hit.remoteId,
+                    name = hit.name,
+                    poster = hit.poster,
+                    year = hit.year,
+                    rating = hit.rating,
+                    categoryId = null,
+                    streamUrl = if (kind == Kind.MOVIE) "${STREMIO_PLAY}movie/${hit.remoteId}" else null,
+                    providerId = hit.providerId,
+                )
+            }
+        }
+    }
+
+    private suspend fun getJson(url: String): JsonElement {
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .build()
+        return suspendCancellableCoroutine { cont ->
+            val call = searchHttp.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                if (cont.isActive) cont.resumeWithException(IOException("HTTP ${resp.code}"))
+                                return
+                            }
+                            val body = resp.body?.string().orEmpty()
+                            val parsed = json.parseToJsonElement(body)
+                            if (cont.isActive) cont.resume(parsed)
+                        }
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                }
+            })
+        }
+    }
+
+    private fun JsonObject.str(key: String): String? =
+        (get(key) as? JsonPrimitive)?.contentOrNull
+
+    companion object {
+        private const val TAG = "StremioSearch"
+    }
+}

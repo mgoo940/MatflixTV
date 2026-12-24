@@ -52,8 +52,8 @@ sealed interface Screen {
     data object Vod : Screen
     data object Search : Screen
     data class Detail(val item: VodItem) : Screen
-    /** [recordingId]: a recording is playing; its position is saved on Back. */
-    data class Player(val title: String, val live: Boolean, val recordingId: Long? = null) : Screen
+    /** [recordingId]: a recording is playing; its position is saved on Back. [showBannerOnEntry]: show ZapBanner immediately when entering live full screen (e.g. from Home). */
+    data class Player(val title: String, val live: Boolean, val recordingId: Long? = null, val showBannerOnEntry: Boolean = false) : Screen
     data object Recordings : Screen
     data object Sports : Screen
     data class SportsMatch(val game: com.matflixtv.app.data.sports.Game) : Screen
@@ -263,7 +263,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Gamestation: an XMB Settings item opens Settings on that group. */
     fun openSettings(group: com.matflixtv.app.ui.settings.SettingsGroup) = push(Screen.Settings(group))
 
-    fun playFullScreen(title: String, live: Boolean) = push(Screen.Player(title, live))
+    fun playFullScreen(title: String, live: Boolean, showBannerOnEntry: Boolean = false) =
+        push(Screen.Player(title, live, showBannerOnEntry = showBannerOnEntry))
 
     /** #71: the next episode took over the full-screen player. */
     fun retitlePlayer(title: String) { (stack.value.last() as? Screen.Player)?.let { stack.value = stack.value.dropLast(1) + it.copy(title = title) } }

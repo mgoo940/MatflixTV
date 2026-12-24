@@ -175,6 +175,9 @@ class AppContainer(context: Context) {
     } }
 
     val search: com.matflixtv.app.data.search.SearchRepository by lazy { com.matflixtv.app.data.search.SearchRepository(db) }
+    val stremioSearch: com.matflixtv.app.data.search.StremioSearchRepository by lazy {
+        com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json)
+    }
 
     private val player = lazy {
         PlayerManager(appContext).also { p ->

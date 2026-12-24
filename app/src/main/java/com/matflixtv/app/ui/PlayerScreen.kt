@@ -57,13 +57,18 @@ import com.matflixtv.app.ui.live.LiveViewModel
 
 private val OK = setOf(Key.DirectionCenter, Key.Enter, Key.NumPadEnter)
 
+/** Existing duration that [com.matflixtv.app.ui.live.ZapBanner] remains visible before auto-dismissing. */
+internal const val ZAP_BANNER_TIMEOUT_MS = 4_000L
+
 /** Full-screen playback. Live ([liveVm] set) adds the info overlay (OK opens, Back closes, 5s auto-hide) and Up/Down (or Left/Right) zapping. */
 @Composable
 fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = null, onGuide: () -> Unit = {}, matchFrameRate: Boolean = false, showClock: Boolean = false,
                  aspect: VideoAspect = VideoAspect.AUTO, onCategories: () -> Unit = onGuide, onSettings: () -> Unit = {},
                  /** Where the episode's intro is, in ms: Skip intro shows while inside it (#71). */ intro: LongRange? = null,
                  /** The episode playing has one after it (#71): its button shows near the end. */ next: NextUp? = null,
-                 /** 1.3 glass themes, movies and series: "2022 · Drama · ★ 7.7" for the info shown with the controls; null = none. */ glassInfo: String? = null) {
+                 /** 1.3 glass themes, movies and series: "2022 · Drama · ★ 7.7" for the info shown with the controls; null = none. */ glassInfo: String? = null,
+                 /** Show [com.matflixtv.app.ui.live.ZapBanner] immediately when opening fullscreen live TV (e.g. from Home). */ showBannerOnEntry: Boolean = false,
+                 zapBannerTimeoutMs: Long = ZAP_BANNER_TIMEOUT_MS) {
     val live = liveVm != null
     val context = androidx.compose.ui.platform.LocalContext.current
     if (matchFrameRate) MatchFrameRate(player, context as? android.app.Activity)
@@ -263,14 +268,14 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         if (player.showStats.collectAsState().value && !overlay) StatsPanel(player, Modifier.align(Alignment.TopStart).padding(top = 64.dp, start = 48.dp))
         // The info overlay has its own clock in the same place.
         if (showClock && !overlay) PlayerClock(Modifier.align(Alignment.TopEnd).padding(top = 27.dp, end = 48.dp))
-        // #117: a zap (also Previous, or a pick in the overlay) shows the channel and what's on for 4 s; keys keep zapping.
+        // #117: a zap (also Previous, a pick in the overlay, or opening live TV from Home) shows the channel and what's on for 4 s; keys keep zapping.
         if (liveVm != null) {
             var zapBanner by remember { mutableStateOf(false) }
-            var bannerFor by remember { mutableStateOf(focused?.id) } // not for the channel full screen opened on
+            var bannerFor by remember { mutableStateOf(if (showBannerOnEntry) null else focused?.id) }
             LaunchedEffect(focused?.id) {
                 val id = focused?.id
                 if (id == null || id == bannerFor) return@LaunchedEffect
-                bannerFor = id; zapBanner = true; delay(4_000); zapBanner = false
+                bannerFor = id; zapBanner = true; delay(zapBannerTimeoutMs); zapBanner = false
             }
             if (zapBanner && !overlay) com.matflixtv.app.ui.live.ZapBanner(liveVm, Modifier.align(Alignment.BottomStart))
         }

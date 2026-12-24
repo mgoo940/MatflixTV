@@ -150,8 +150,15 @@ fun QFrame(nav: QNav, live: LiveViewModel, content: @Composable () -> Unit) {
 
 /** Live TV: Home or the guide (Catch-Up TV is the guide on its Catch-up category). */
 @Composable
-fun QLiveScreen(live: LiveViewModel, vod: VodViewModel, nav: QNav, onFullScreen: (ChannelEntity) -> Unit, onOpen: (VodItem) -> Unit) {
-    if (live.qHome) QHome(live, vod, nav, onOpen, onFullScreen) else QGuide(live, nav, onFullScreen)
+fun QLiveScreen(
+    live: LiveViewModel,
+    vod: VodViewModel,
+    nav: QNav,
+    onFullScreen: (ChannelEntity) -> Unit,
+    onOpen: (VodItem) -> Unit,
+    onHomeFullScreen: (ChannelEntity) -> Unit = onFullScreen,
+) {
+    if (live.qHome) QHome(live, vod, nav, onOpen, onHomeFullScreen) else QGuide(live, nav, onFullScreen)
 }
 
 /**

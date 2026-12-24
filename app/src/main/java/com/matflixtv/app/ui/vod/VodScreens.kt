@@ -596,12 +596,14 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
     val details by vm.details.collectAsState()
     val favs by vm.favourites.collectAsState()
     val rows by vm.progress.collectAsState()
+    val resolvedIds by vm.resolvedIds.collectAsState()
+    val effectiveId = resolvedIds[item.detailKey] ?: item.id
     val d = details[item.detailKey]
     val shownTitle = item.displayTitle()
     val context = androidx.compose.ui.platform.LocalContext.current
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
-    LaunchedEffect(item.id) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
+    LaunchedEffect(item.detailKey) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
     // #41 Stremio: Choose source lists every link the add-ons give (Play keeps taking the first); (title, episode, start, links).
     var sources by remember { mutableStateOf<SourcePick?>(null) }
@@ -612,7 +614,7 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
         else sources = SourcePick(title, episode, startMs, links)
     }
     val stremio = item.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true || item.kind == Kind.SERIES && d?.episodes?.firstOrNull()?.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true
-    val fav = favs.any { it.id == item.id }
+    val fav = favs.any { it.id == effectiveId }
     vm.learnedHeights.collectAsState().value // recompose when a height is learned
     val resolution = (d?.height ?: vm.learnedHeight(item))?.let { com.matflixtv.app.player.resolutionLabel(it) }
 
@@ -631,7 +633,7 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
                     Text(it.joinToString("  ·  "), fontSize = 10.5.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 16.dp).wrapContentWidth(Alignment.Start, unbounded = true)) { // four buttons may run past the column
-                    val row = rows.find { it.kind == item.kind && it.itemId == item.id && it.episode == "" }
+                    val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
                     val at = resumeAt(row)
                     PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
                         onFromStart = if (at > 0) ({ item.streamUrl?.let { onPlay(it, shownTitle, "", 0) } }) else null) { item.streamUrl?.let { onPlay(it, shownTitle, "", at) } }
@@ -655,7 +657,7 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
             val eps = d?.episodes.orEmpty()
             val seasons = eps.map { it.season }.distinct().sorted()
             var season by remember(item.id) { mutableStateOf<Int?>(null) }
-            val seriesRows = rows.filter { it.kind == item.kind && it.itemId == item.id }
+            val seriesRows = rows.filter { it.kind == item.kind && it.itemId == effectiveId }
             val next = nextEpisode(eps, seriesRows)
             val sel = season ?: next?.episode?.season ?: seasons.firstOrNull()
             var menuFor by remember(item.id) { mutableStateOf<Episode?>(null) }

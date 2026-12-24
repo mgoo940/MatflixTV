@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.matflixtv.app.IptvApp
 import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.FavouriteEntity
@@ -254,13 +256,25 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     val details = MutableStateFlow<Map<Pair<Kind, Long>, VodDetail>>(emptyMap())
     /** Add-ons › TMDB: scores by [detailKey], looked up when a detail page opens. */
     val tmdb = MutableStateFlow<Map<Pair<Kind, Long>, Double>>(emptyMap())
+    /** Maps transient negative detailKeys (unimported remote Stremio search hits) to their on-demand Room row id. */
+    val resolvedIds = MutableStateFlow<Map<Pair<Kind, Long>, Long>>(emptyMap())
+    private val persistMutex = Mutex()
+
+    fun resolvedId(item: VodItem): Long = resolvedIds.value[item.detailKey] ?: item.id
 
     fun loadTmdb(item: VodItem) {
         if (tmdb.value.containsKey(item.detailKey)) return
         viewModelScope.launch {
             val s = c.settings.settings.first()
             if (!s.tmdbOn) return@launch
-            c.tmdb.score(s.tmdbKey, item.kind == Kind.SERIES, item.name, item.year)?.let { tmdb.value += item.detailKey to it }
+            c.tmdb.score(s.tmdbKey, item.kind == Kind.SERIES, item.name, item.year)?.let { score ->
+                val resolved = resolvedIds.value[item.detailKey]
+                tmdb.value = buildMap {
+                    putAll(tmdb.value)
+                    put(item.detailKey, score)
+                    if (resolved != null) put(item.kind to resolved, score)
+                }
+            }
         }
     }
 
@@ -343,7 +357,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 } else source(p).seriesDetail(item.remoteId).let {
                     VodDetail(it.backdrop, it.plot, it.genre, null, null, null, it.episodes)
                 }
-            }.onSuccess { d -> details.value = details.value + (item.detailKey to d) }
+            }.onSuccess { d ->
+                val resolved = resolvedIds.value[item.detailKey]
+                details.value = buildMap {
+                    putAll(details.value)
+                    put(item.detailKey, d)
+                    if (resolved != null) put(item.kind to resolved, d)
+                }
+            }
                 .onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }
         }
     }
@@ -352,23 +373,89 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private suspend fun providerOf(item: VodItem): ProviderEntity? =
         provider.value?.takeIf { it.id == item.providerId } ?: c.db.providerDao().get(item.providerId)
 
+    /**
+     * Persists a single unimported remote search item (negative transient id) into Room with `categoryId = null`
+     * on demand when the user explicitly favourites, marks watched, or plays it. Already-persisted items are
+     * returned unchanged without extra writes.
+     */
+    internal suspend fun ensurePersisted(item: VodItem): VodItem {
+        if (item.id > 0L) return item
+        resolvedIds.value[item.detailKey]?.let { return item.copy(id = it) }
+        return persistMutex.withLock {
+            resolvedIds.value[item.detailKey]?.let { return@withLock item.copy(id = it) }
+            val existingId = if (item.kind == Kind.MOVIE) {
+                c.db.movieDao().idsFor(item.providerId, listOf(item.remoteId)).firstOrNull()?.id
+            } else {
+                c.db.seriesDao().idsFor(item.providerId, listOf(item.remoteId)).firstOrNull()?.id
+            }
+            val persistedId = existingId ?: run {
+                val now = System.currentTimeMillis()
+                if (item.kind == Kind.MOVIE) {
+                    c.db.movieDao().upsert(listOf(
+                        MovieEntity(
+                            providerId = item.providerId,
+                            categoryId = null,
+                            remoteId = item.remoteId,
+                            name = item.name,
+                            poster = item.poster,
+                            year = item.year,
+                            rating = item.rating,
+                            streamUrl = item.streamUrl,
+                            addedAt = now,
+                        )
+                    ))
+                    c.db.movieDao().idsFor(item.providerId, listOf(item.remoteId)).firstOrNull()?.id
+                } else {
+                    c.db.seriesDao().upsert(listOf(
+                        SeriesEntity(
+                            providerId = item.providerId,
+                            categoryId = null,
+                            remoteId = item.remoteId,
+                            name = item.name,
+                            poster = item.poster,
+                            year = item.year,
+                            rating = item.rating,
+                            addedAt = now,
+                        )
+                    ))
+                    c.db.seriesDao().idsFor(item.providerId, listOf(item.remoteId)).firstOrNull()?.id
+                }
+            } ?: return@withLock item
+            resolvedIds.value = resolvedIds.value + (item.detailKey to persistedId)
+            val persistedKey = item.kind to persistedId
+            details.value[item.detailKey]?.let { d ->
+                if (!details.value.containsKey(persistedKey)) details.value = details.value + (persistedKey to d)
+            }
+            tmdb.value[item.detailKey]?.let { s ->
+                if (!tmdb.value.containsKey(persistedKey)) tmdb.value = tmdb.value + (persistedKey to s)
+            }
+            item.copy(id = persistedId)
+        }
+    }
+
     fun toggleFavourite(item: VodItem) {
         viewModelScope.launch {
-            if (favourites.value.any { it.id == item.id }) c.db.favouriteDao().remove(item.providerId, item.kind, item.id)
-            else c.db.favouriteDao().add(FavouriteEntity(item.providerId, item.kind, item.id, System.currentTimeMillis()))
+            val target = ensurePersisted(item)
+            val isFav = favourites.value.any { it.id == target.id } ||
+                c.db.favouriteDao().list(target.providerId, target.kind).any { it.itemId == target.id }
+            if (isFav) c.db.favouriteDao().remove(target.providerId, target.kind, target.id)
+            else c.db.favouriteDao().add(FavouriteEntity(target.providerId, target.kind, target.id, System.currentTimeMillis()))
         }
     }
 
     /** This movie's progress row, or one of this series' episodes ([episode] = its remoteId). */
-    fun progressOf(item: VodItem, episode: String = ""): ProgressEntity? =
-        progress.value.find { it.kind == item.kind && it.itemId == item.id && it.episode == episode }
+    fun progressOf(item: VodItem, episode: String = ""): ProgressEntity? {
+        val targetId = resolvedId(item)
+        return progress.value.find { it.kind == item.kind && it.itemId == targetId && it.episode == episode }
+    }
 
     /** Mark watched (Play then starts over) or unwatched (forgets the position too). */
     fun setWatched(item: VodItem, watched: Boolean, episode: String = "") {
         viewModelScope.launch {
-            val row = ProgressEntity(item.providerId, item.kind, item.id, 0, progressOf(item, episode)?.durationMs ?: 0,
+            val target = ensurePersisted(item)
+            val row = ProgressEntity(target.providerId, target.kind, target.id, 0, progressOf(target, episode)?.durationMs ?: 0,
                 System.currentTimeMillis(), completed = watched, episode = episode)
-            if (watched) c.db.progressDao().upsert(row) else c.db.progressDao().delete(item.providerId, item.kind, item.id, episode)
+            if (watched) c.db.progressDao().upsert(row) else c.db.progressDao().delete(target.providerId, target.kind, target.id, episode)
             c.providerRepository.reportProgress(row) // unwatched: position 0, not completed = the server forgets it too
         }
     }
@@ -441,7 +528,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             // #47: Plex keeps sidecar subtitles as separate streams; a failed lookup just plays without them.
             val subs = if (p?.type == com.matflixtv.app.data.db.ProviderType.PLEX && item != null)
                 runCatching { source(p).subtitles(episode.ifEmpty { item.remoteId }) }.getOrDefault(emptyList()) else emptyList()
-            startPlay(p, real, item, episode, startMs, subs + onlineSubs(item, episode))
+            val persistedItem = item?.let { ensurePersisted(it) }
+            startPlay(p, real, persistedItem, episode, startMs, subs + onlineSubs(persistedItem, episode))
         }
     }
 

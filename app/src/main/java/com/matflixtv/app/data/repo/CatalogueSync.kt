@@ -313,13 +313,25 @@ class CatalogueSync(
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet()) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
-                db.withTransaction {
-                    dao.deleteIds(ids)
-                    db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
-                    db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
-                }
+            // Protect on-demand persisted remote search titles (categoryId == null) while they have favourites or watch progress.
+            val protectedUncategorisedIds = if (cats.isNotEmpty() || movies.isNotEmpty()) {
+                val favIds = db.favouriteDao().list(providerId, Kind.MOVIE).map { it.itemId }
+                val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.MOVIE }.map { it.itemId }
+                (favIds + progIds).toHashSet()
+            } else {
+                emptySet()
             }
+            existing.values
+                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.categoryId == null && it.id in protectedUncategorisedIds) }
+                .map { it.id }
+                .chunked(SQL_DELETE_CHUNK)
+                .forEach { ids ->
+                    db.withTransaction {
+                        dao.deleteIds(ids)
+                        db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                        db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                    }
+                }
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
@@ -358,13 +370,25 @@ class CatalogueSync(
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet()) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
-                db.withTransaction {
-                    dao.deleteIds(ids)
-                    db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
-                    db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
-                }
+            // Protect on-demand persisted remote search titles (categoryId == null) while they have favourites or watch progress.
+            val protectedUncategorisedIds = if (cats.isNotEmpty() || series.isNotEmpty()) {
+                val favIds = db.favouriteDao().list(providerId, Kind.SERIES).map { it.itemId }
+                val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.SERIES }.map { it.itemId }
+                (favIds + progIds).toHashSet()
+            } else {
+                emptySet()
             }
+            existing.values
+                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.categoryId == null && it.id in protectedUncategorisedIds) }
+                .map { it.id }
+                .chunked(SQL_DELETE_CHUNK)
+                .forEach { ids ->
+                    db.withTransaction {
+                        dao.deleteIds(ids)
+                        db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
+                        db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
+                    }
+                }
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }

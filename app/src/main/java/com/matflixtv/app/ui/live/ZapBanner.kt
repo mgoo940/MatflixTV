@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -23,22 +24,27 @@ import com.matflixtv.app.R
 import com.matflixtv.app.data.catalogue.displayName
 import com.matflixtv.app.ui.clockTime
 
-/** #117: after a zap in live full screen, the channel and what's on, without taking the keys (Up/Down keep zapping). */
+/** #117: after a zap or opening live TV from Home, shows the channel and what's on without taking keys (Up/Down keep zapping). */
 @Composable
 fun ZapBanner(vm: LiveViewModel, modifier: Modifier = Modifier) {
     val now by vm.now.collectAsState()
     val focused by vm.focused.collectAsState()
     val channels by vm.channels.collectAsState()
     val programmes by vm.programmes.collectAsState()
+    val homeProgs by vm.homeProgrammes.collectAsState()
     val recentProgs by vm.recentProgrammes.collectAsState()
+    val sportProgs by vm.homeSportNow.collectAsState()
     val strip by vm.strip.collectAsState()
     val logoSource by vm.logoSource.collectAsState()
     val ch = channels.find { it.id == focused?.id } ?: focused ?: return
-    val progs = programmes[ch.id] ?: recentProgs[ch.id].orEmpty()
+    val progs = programmes[ch.id].orEmpty()
+        .ifEmpty { homeProgs[ch.id].orEmpty() }
+        .ifEmpty { recentProgs[ch.id].orEmpty() }
+        .ifEmpty { sportProgs?.get(ch.id).orEmpty() }
     val cur = progs.firstOrNull { it.start <= now && now < it.stop }
     val next = progs.firstOrNull { it.start >= (cur?.stop ?: now) }
     val number = (ch.customNumber ?: ch.number)?.takeIf { com.matflixtv.app.ui.LocalShowNumbers.current }?.let { "$it  " }.orEmpty()
-    Row(modifier.padding(horizontal = 48.dp, vertical = 32.dp).background(Color(0xD9000000), RoundedCornerShape(12.dp)).padding(horizontal = 16.dp, vertical = 10.dp),
+    Row(modifier.testTag("liveZapBanner").padding(horizontal = 48.dp, vertical = 32.dp).background(Color(0xD9000000), RoundedCornerShape(12.dp)).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         com.matflixtv.app.ui.HeaderLogo(ch, logoSource, 64.dp, 44.dp, fontSize = 14.sp)
         Spacer(Modifier.width(14.dp))

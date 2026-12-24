@@ -475,17 +475,19 @@ class MainActivity : ComponentActivity() {
                     }
                     androidx.compose.runtime.LaunchedEffect(live) { live.multiWatch.collect(app::addToMulti) }
                     app.resumeLive = { live.focused.value?.let(live::preview) }
-                    val full: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch ->
+                    fun openFullScreen(ch: com.matflixtv.app.data.db.ChannelEntity, showBannerOnEntry: Boolean) {
                         if (!app.takeMultiPick(ch)) {
                             val alreadyPlaying = live.isActivelyPlaying(ch)
                             val key = if (alreadyPlaying) live.playingListKey(ch) else null
                             if (alreadyPlaying) live.toPlayingList(ch)
-                            live.focused.value = ch // #88/#99: from SportsHub the guide never focused it, so OK showed the old channel's info
+                            live.focused.value = ch // #88/#99: from SportsHub/Home the guide never focused it, so OK/banner showed the old channel's info
                             if (!alreadyPlaying) live.preview(ch)
                             if (alreadyPlaying) live.watched(ch, key) else live.watched(ch)
-                            app.playFullScreen(ch.displayName(live.strip.value), live = true)
+                            app.playFullScreen(ch.displayName(live.strip.value), live = true, showBannerOnEntry = showBannerOnEntry)
                         }
                     }
+                    val full: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = false) }
+                    val fullFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = true) }
                     // #65: a tile's channel full screen, as from search: Back lands on it in its own category. The paused stream isn't played again.
                     val MultiWatchHost = @androidx.compose.runtime.Composable {
                         val multi by app.multi.collectAsState()
@@ -508,7 +510,7 @@ class MainActivity : ComponentActivity() {
                             ThemeId.TV_FRIEND -> com.matflixtv.app.ui.tvfriend.TvFriendGuideScreen(live, { m ->
                                 com.matflixtv.app.ui.SideNav(tab, selectTab, m.onFocusChanged { menuFocused = it.hasFocus }.autoHide(settings.autoHideMenu, menuFocused), menuFocus, listOfNotNull(Tab.HOME.takeIf { settings.homeOn }) + com.matflixtv.app.ui.visibleTabs(settings.recordingOn, settings.sportsTab))
                             }, full, menuFocus, pingMs, menuHidden = settings.autoHideMenu && !menuFocused)
-                            ThemeId.CELESTIAL_Q -> com.matflixtv.app.ui.celestialq.QLiveScreen(live, vod, qNav, full, app::open)
+                            ThemeId.CELESTIAL_Q -> com.matflixtv.app.ui.celestialq.QLiveScreen(live, vod, qNav, full, app::open, onHomeFullScreen = fullFromHome)
                             ThemeId.CELESTIAL_RETRO -> if (live.retroGuideOpen) RetroGuideScreen(live, full) else retroMenu(Tab.LIVE)
                             else -> if (card != null) XcubeLive(live, card, full) else LiveGuideScreen(live, nav, full, menuFocus, pingMs)
                         }
@@ -541,7 +543,7 @@ class MainActivity : ComponentActivity() {
                         is Screen.Player -> Unit // drawn over the screens, below
                         // A theme without a Home page, picked while on it, goes to Live.
                         Screen.Home -> if (settings.homePage) com.matflixtv.app.ui.home.HomeScreen(
-                            live, vod, sportsVm, nav, full, app::open,
+                            live, vod, sportsVm, nav, fullFromHome, app::open,
                             onMultiWatch = app::openMultiWatch,
                             onOpenGuide = {
                                 live.previewing?.let { playing ->
@@ -603,7 +605,8 @@ class MainActivity : ComponentActivity() {
                                 val genre = item?.let { detailsNow[it.kind to it.id]?.genre }
                                 listOfNotNull(item?.year?.toString(), genre, item?.rating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
                                     item?.let { playlistNames[it.providerId] }).joinToString(" · ")
-                            }) } }
+                            },
+                            showBannerOnEntry = p.showBannerOnEntry) } }
                     // Connection questions and recording notices, over every screen.
                     com.matflixtv.app.recording.PromptHost((application as IptvApp).container.recordings) {
                         if ((app.stack.value.last() as? Screen.Player)?.live == true) app.back()

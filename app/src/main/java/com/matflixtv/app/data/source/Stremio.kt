@@ -207,7 +207,8 @@ data class StremioAddon(
                 val cid = c.str("id") ?: return@mapNotNull null
                 val catObj = StremioCatalog("$id/$typeStr/$cid", typeStr, cid, c.str("name") ?: cid, kind)
                 val supportsSearch = c.arr("extra").any { e -> (e as? JsonObject)?.str("name") == "search" } ||
-                    c.arr("extraSupported").any { (it as? JsonPrimitive)?.contentOrNull == "search" }
+                    c.arr("extraSupported").any { (it as? JsonPrimitive)?.contentOrNull == "search" } ||
+                    c.arr("extraRequired").any { (it as? JsonPrimitive)?.contentOrNull == "search" }
                 if (supportsSearch) searchCats += catObj
                 val required = c.arr("extra").any { e -> (e as? JsonObject)?.get("isRequired")?.jsonPrimitive?.contentOrNull == "true" } || c.arr("extraRequired").isNotEmpty()
                 if (required) return@mapNotNull null
@@ -234,7 +235,8 @@ data class StremioAddon(
  * link (torrent-only answers can't play: no torrent engine, a known limitation).
  */
 class StremioSource(private val authKey: String, private val skip: Set<String>, private val auth: StremioAuth,
-                    private val http: OkHttpClient, private val json: Json) : PlaylistSource {
+                    private val http: OkHttpClient, private val json: Json,
+                    private val cinemetaBase: String = CINEMETA.removeSuffix("/manifest.json")) : PlaylistSource {
     private var addonCache: List<StremioAddon>? = null
     private suspend fun addons() = addonCache ?: auth.addons(authKey).also { addonCache = it }
     private suspend fun catalogs(kind: Kind) = addons().flatMap { a -> a.catalogs.filter { it.kind == kind && it.key !in skip }.map { a to it } }
@@ -282,8 +284,19 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
         return metas.filter { it.str("id") != null }.map { make(it, cat) }.let { LibraryPage(it, it.size, changesOnly = false) }
     }
 
-    private suspend fun meta(type: String, id: String): JsonElement? =
-        addons().filter { it.serves("meta", type, id) }.firstNotNullOfOrNull { a -> runCatching { (get("${a.base}/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull() }
+    private suspend fun meta(type: String, id: String): JsonElement? {
+        val list = addons()
+        val found = list.filter { it.serves("meta", type, id) }.firstNotNullOfOrNull { a ->
+            runCatching { (get("${a.base}/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+        }
+        if (found != null) return found
+        // Remote search titles discovered via Cinemeta fallback may not have Cinemeta in an addons:-only list.
+        val hasCinemeta = list.any { it.base.equals(cinemetaBase, ignoreCase = true) || it.id.contains("cinemeta", ignoreCase = true) }
+        if (!hasCinemeta && id.startsWith("tt", ignoreCase = true)) {
+            return runCatching { (get("$cinemetaBase/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+        }
+        return null
+    }
 
     private fun List<JsonElement>.names() = mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString().ifEmpty { null }
 
