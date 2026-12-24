@@ -533,11 +533,11 @@ class MainActivity : ComponentActivity() {
                         // SportsHub (#26): one Glass layout for every theme for now; full size where the theme has no top nav.
                         Screen.Sports -> com.matflixtv.app.ui.sports.SportsScreen(sportsVm, live, nav, { ch -> sportsVm.returning = true; full(ch) }, { g -> sportsVm.returning = true; app.openMatch(g) }, colPreview = qSide)
                         is Screen.SportsMatch -> com.matflixtv.app.ui.sports.MatchScreen(sportsVm, live, top.game, full, onFind = { searchVm.query.value = ""; app.openSearch() })
-                        is Screen.Detail -> VodDetailScreen(vod, top.item, onPlay = { url, title, episode, startMs ->
+                        is Screen.Detail -> VodDetailScreen(vod, top.item, onPlay = { url, title, episode, startMs, sourceProviderId ->
                             // Network shares (smb://) need the app's own player.
-                            if (settings.externalPlayer && !url.startsWith("smb://")) vod.play(url, top.item, episode, startMs, external = title)
+                            if (settings.externalPlayer && !url.startsWith("smb://")) vod.play(url, top.item, episode, startMs, external = title, sourceProviderId = sourceProviderId)
                             // The live preview's last picture showed until the movie loaded (Celestial Q keeps the preview playing).
-                            else { live.player.stop(); vod.play(url, top.item, episode, startMs); app.playFullScreen(title, live = false) }
+                            else { live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId); app.playFullScreen(title, live = false) }
                         }, onOpen = app::open)
                         Screen.MultiWatch -> MultiWatchHost()
                         is Screen.Player -> Unit // drawn over the screens, below

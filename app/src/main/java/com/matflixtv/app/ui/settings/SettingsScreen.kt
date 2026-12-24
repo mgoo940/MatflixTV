@@ -367,6 +367,12 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
                             s.removeVodTitlePrefixes,
                             Modifier.testTag("vodRemovePrefixesSwitch"),
                         ) { on -> vm.update { it.copy(removeVodTitlePrefixes = on) } }
+                        SwitchRow(
+                            stringResource(R.string.set_b_vod_merge_stremio_search),
+                            stringResource(R.string.set_b_vod_merge_stremio_search_expl),
+                            s.mergeIptvStremioSearch,
+                            Modifier.testTag("vodMergeStremioSearchSwitch"),
+                        ) { on -> vm.update { it.copy(mergeIptvStremioSearch = on) } }
                         SettingsHeading(R.string.set_h_vod_categories)
                         SwitchRow(stringResource(R.string.set_b_vod_recent), stringResource(R.string.set_b_vod_recent_expl), s.vodRecentlyAdded) { on -> vm.update { it.copy(vodRecentlyAdded = on) } }
                         // Trending and the automatic library come from TMDB: without a key they say where to add one.

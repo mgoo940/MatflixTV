@@ -33,6 +33,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
@@ -129,7 +130,7 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     val focused by vm.focused.collectAsState()
     val details by vm.details.collectAsState()
     val query by vm.query.collectAsState()
-    val matches by vm.matches.collectAsState()
+    val searchDisplay by vm.searchDisplay.collectAsState()
     val others by vm.otherPlaylists.collectAsState()
     val updating by vm.updating.collectAsState()
     val vodSort by vm.vodSort.collectAsState()
@@ -213,18 +214,99 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
             },
             hero = { focused?.let { Hero(it, details[it.detailKey], Modifier.width(410.dp)) } },
         ) {
-            val found = matches
-            if (found != null) {
-                if (found.isEmpty()) Text(stringResource(R.string.vod_no_matches), fontSize = 15.sp, color = LocalTheme.current.colors.muted)
-                else androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowToTop) { LazyVerticalGrid(GridCells.Fixed(7), verticalArrangement = Arrangement.spacedBy(14.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 6.dp, end = 42.dp, bottom = 20.dp),
-                    modifier = Modifier.fillMaxSize().offset(x = (-8).dp)) {
-                    // Back from detail refocuses the opened match (the screen's first-item focus lands here).
-                    val home = found.indexOfFirst { it.id == focused?.id }.coerceAtLeast(0)
-                    itemsIndexed(found, key = { _, it -> it.id }) { i, item ->
-                        Poster(item, Modifier.then(if (i == home) Modifier.focusRequester(firstItem) else Modifier).onPreviewKeyEvent { i % 7 == 0 && railLeft(it) }, onFocused = { vm.focused.value = item }, onClick = { onOpen(item) })
+            val display = searchDisplay
+            if (display != null) {
+                val found = display.primary
+                val separateStremio = display.stremioSeparate
+                val showSeparateStremio = !display.merged && display.stremioActive
+                val showMergedLoading = display.merged && display.stremioActive && display.stremioLoading
+                if (found.isEmpty() && !showSeparateStremio && !showMergedLoading) {
+                    Text(stringResource(R.string.vod_no_matches), fontSize = 15.sp, color = LocalTheme.current.colors.muted)
+                } else {
+                    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowToTop) {
+                        LazyVerticalGrid(
+                            GridCells.Fixed(7),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 6.dp, end = 42.dp, bottom = 20.dp),
+                            modifier = Modifier.fillMaxSize().offset(x = (-8).dp).testTag("vod_search_results_grid"),
+                        ) {
+                            if (showMergedLoading) {
+                                item(key = "stremio_merged_loading", span = { GridItemSpan(maxLineSpan) }) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(bottom = 2.dp).testTag("vod_stremio_searching"),
+                                    ) {
+                                        com.matflixtv.app.ui.Spinner(size = 13.dp)
+                                        Text(stringResource(R.string.vod_search_stremio_searching), fontSize = 12.sp, color = LocalTheme.current.colors.muted)
+                                    }
+                                }
+                            }
+                            if (showSeparateStremio && found.isNotEmpty()) {
+                                item(key = "iptv_header", span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(
+                                        stringResource(if (kind == Kind.MOVIE) R.string.vod_search_movies else R.string.vod_search_series),
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(bottom = 2.dp),
+                                    )
+                                }
+                            }
+                            // Back from detail refocuses the opened match (the screen's first-item focus lands here).
+                            val home = found.indexOfFirst { it.id == focused?.id }.coerceAtLeast(0)
+                            itemsIndexed(found, key = { _, it -> "p_${it.id}" }) { i, item ->
+                                Poster(
+                                    item,
+                                    Modifier.then(if (i == home) Modifier.focusRequester(firstItem) else Modifier).onPreviewKeyEvent { i % 7 == 0 && railLeft(it) },
+                                    onFocused = { vm.focused.value = item },
+                                    onClick = { onOpen(item) },
+                                )
+                            }
+                            if (showSeparateStremio) {
+                                item(key = "stremio_header", span = { GridItemSpan(maxLineSpan) }) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier
+                                            .padding(top = if (found.isNotEmpty()) 10.dp else 0.dp, bottom = 2.dp)
+                                            .testTag(if (kind == Kind.MOVIE) "vod_stremio_movies_section" else "vod_stremio_series_section"),
+                                    ) {
+                                        Text(
+                                            stringResource(if (kind == Kind.MOVIE) R.string.vod_search_stremio_movies else R.string.vod_search_stremio_series),
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White,
+                                        )
+                                        if (display.stremioLoading) {
+                                            com.matflixtv.app.ui.Spinner(size = 13.dp)
+                                            Text(stringResource(R.string.vod_search_stremio_searching), fontSize = 12.sp, color = LocalTheme.current.colors.muted)
+                                        }
+                                    }
+                                }
+                                if (separateStremio.isEmpty() && !display.stremioLoading) {
+                                    item(key = "stremio_empty", span = { GridItemSpan(maxLineSpan) }) {
+                                        Text(
+                                            stringResource(if (kind == Kind.MOVIE) R.string.vod_search_no_stremio_movies else R.string.vod_search_no_stremio_series),
+                                            fontSize = 13.sp,
+                                            color = LocalTheme.current.colors.muted,
+                                        )
+                                    }
+                                } else {
+                                    val stremioHome = if (found.isEmpty()) separateStremio.indexOfFirst { it.id == focused?.id }.coerceAtLeast(0) else -1
+                                    itemsIndexed(separateStremio, key = { _, it -> "s_${it.id}" }) { i, item ->
+                                        Poster(
+                                            item,
+                                            Modifier.then(if (i == stremioHome) Modifier.focusRequester(firstItem) else Modifier).onPreviewKeyEvent { i % 7 == 0 && railLeft(it) },
+                                            onFocused = { vm.focused.value = item },
+                                            onClick = { onOpen(item) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                } }
+                }
             } else if (gridCat != null || allOneList) Column {
                 // The category's name, styled like a row title, stays above the grid while it scrolls.
                 Text(gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series), fontSize = 14.sp, lineHeight = 18.sp,
@@ -592,8 +674,14 @@ internal fun Btn(text: String, modifier: Modifier = Modifier, onClick: () -> Uni
 /** Movie detail (mockup 02 screen 3) and series detail with season tabs and episode cards (screen 2). */
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title: String, episode: String, startMs: Long) -> Unit, onOpen: (VodItem) -> Unit) {
+fun VodDetailScreen(
+    vm: VodViewModel,
+    item: VodItem,
+    onPlay: (url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?) -> Unit,
+    onOpen: (VodItem) -> Unit,
+) {
     val details by vm.details.collectAsState()
+    val episodeSourcesMap by vm.episodeSources.collectAsState()
     val favs by vm.favourites.collectAsState()
     val rows by vm.progress.collectAsState()
     val resolvedIds by vm.resolvedIds.collectAsState()
@@ -605,15 +693,48 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
     val play = remember { FocusRequester() }
     LaunchedEffect(item.detailKey) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
-    // #41 Stremio: Choose source lists every link the add-ons give (Play keeps taking the first); (title, episode, start, links).
+    // #41 Stremio + unified MatflixTV/Stremio Choose Source menu.
     var sources by remember { mutableStateOf<SourcePick?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    fun chooseSource(url: String, title: String, episode: String, startMs: Long) = scope.launch {
-        val links = vm.sourceChoices(url, item)
-        if (links.isEmpty()) android.widget.Toast.makeText(context, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show()
-        else sources = SourcePick(title, episode, startMs, links)
+    fun openStremioStreams(url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?) = scope.launch {
+        val links = vm.sourceChoices(url, item, sourceProviderId)
+        if (links.isEmpty()) {
+            android.widget.Toast.makeText(context, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show()
+        } else {
+            sources = SourcePick(
+                title = title,
+                episode = episode,
+                startMs = startMs,
+                options = links.map { (label, link) ->
+                    VodViewModel.UnifiedPlayOption(
+                        label = context.getString(R.string.vod_source_stremio_stream, label),
+                        url = link,
+                        sourceProviderId = sourceProviderId ?: item.providerId,
+                        isStremioBrowser = false,
+                    )
+                },
+            )
+        }
+    }
+    fun chooseMovieSource(title: String, startMs: Long) {
+        val unified = vm.unifiedMovieOptions(item)
+        if (unified.isNotEmpty()) {
+            sources = SourcePick(title, "", startMs, unified)
+        } else {
+            item.streamUrl?.let { openStremioStreams(it, title, "", startMs, null) }
+        }
+    }
+    fun chooseEpisodeSource(ep: Episode, title: String, startMs: Long) {
+        val unified = vm.unifiedEpisodeOptions(item, ep)
+        if (unified.isNotEmpty()) {
+            sources = SourcePick(title, ep.remoteId, startMs, unified)
+        } else if (ep.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) {
+            val stremioProvId = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number)?.stremioChoice?.sourceItem?.providerId
+            openStremioStreams(ep.streamUrl, title, ep.remoteId, startMs, stremioProvId)
+        }
     }
     val stremio = item.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true || item.kind == Kind.SERIES && d?.episodes?.firstOrNull()?.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true
+    val hasUnifiedMovieSources = item.kind == Kind.MOVIE && vm.hasUnifiedSourcesForMovie(item)
     val fav = favs.any { it.id == effectiveId }
     vm.learnedHeights.collectAsState().value // recompose when a height is learned
     val resolution = (d?.height ?: vm.learnedHeight(item))?.let { com.matflixtv.app.player.resolutionLabel(it) }
@@ -636,8 +757,10 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
                     val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
                     val at = resumeAt(row)
                     PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
-                        onFromStart = if (at > 0) ({ item.streamUrl?.let { onPlay(it, shownTitle, "", 0) } }) else null) { item.streamUrl?.let { onPlay(it, shownTitle, "", at) } }
-                    if (stremio) Btn(stringResource(R.string.vod_btn_choose_source)) { item.streamUrl?.let { chooseSource(it, shownTitle, "", at) } }
+                        onFromStart = if (at > 0) ({ item.streamUrl?.let { onPlay(it, shownTitle, "", 0, null) } }) else null) { item.streamUrl?.let { onPlay(it, shownTitle, "", at, null) } }
+                    if (hasUnifiedMovieSources || stremio) {
+                        Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
+                    }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
                     Btn(stringResource(if (row?.completed == true) R.string.vod_btn_watched else R.string.vod_btn_mark_watched)) { vm.setWatched(item, row?.completed != true) }
                 }
@@ -661,17 +784,27 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
             val next = nextEpisode(eps, seriesRows)
             val sel = season ?: next?.episode?.season ?: seasons.firstOrNull()
             var menuFor by remember(item.id) { mutableStateOf<Episode?>(null) }
+            fun defaultEpisodeProviderId(ep: Episode): Long? {
+                val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number) ?: return null
+                return epSrc.iptvChoices.firstOrNull()?.sourceItem?.providerId ?: epSrc.stremioChoice?.sourceItem?.providerId
+            }
             Column(Modifier.padding(start = 50.dp, top = 55.dp).width(430.dp)) {
                 Hero(item, d, Modifier, extra = seasons.size.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.vod_seasons, it, it) }, resolution = resolution, tmdb = tmdb)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 16.dp).wrapContentWidth(Alignment.Start, unbounded = true)) { // four buttons may run past the column
                     val ne = next?.episode
                     val ntitle = ne?.let { episodeTitle(it) }
+                    val neStart = if (ne != null && next.resume) next.startMs else 0L
                     PlayButtons(when {
                         ne == null -> stringResource(R.string.vod_btn_play)
                         next.resume -> stringResource(R.string.vod_btn_resume_episode, ne.season, ne.number)
                         else -> stringResource(R.string.vod_btn_play_episode, ne.season, ne.number)
-                    }, play, onFromStart = if (ne != null && next.resume) ({ onPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0) }) else null) {
-                        if (ne != null) onPlay(ne.streamUrl, ntitle!!, ne.remoteId, if (next.resume) next.startMs else 0)
+                    }, play, onFromStart = if (ne != null && next.resume) ({ onPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, defaultEpisodeProviderId(ne)) }) else null) {
+                        if (ne != null) onPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, defaultEpisodeProviderId(ne))
+                    }
+                    if (ne != null && (vm.hasUnifiedSourcesForEpisode(item, ne) || ne.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY))) {
+                        Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) {
+                            chooseEpisodeSource(ne, ntitle!!, neStart)
+                        }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
                     if (ne != null) Btn(stringResource(R.string.vod_btn_mark_episode_watched, ne.number)) { vm.setWatched(item, true, ne.remoteId) }
@@ -697,9 +830,9 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
                     }
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(13.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 50.dp)) {
-                    items(eps.filter { it.season == sel }, key = { it.remoteId }) { ep ->
+                    items(eps.filter { it.season == sel }, key = { "${it.season}:${it.number}:${it.remoteId}" }) { ep ->
                         val r = seriesRows.find { it.episode == ep.remoteId }
-                        FocusBox(onClick = { onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r)) },
+                        FocusBox(onClick = { onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), defaultEpisodeProviderId(ep)) },
                             modifier = Modifier.width(216.dp).onLongOk { menuFor = ep }) { f ->
                             Column {
                                 Box(
@@ -725,9 +858,10 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
             }
             menuFor?.let { ep ->
                 val r = seriesRows.find { it.episode == ep.remoteId }
+                val canChooseEpSource = vm.hasUnifiedSourcesForEpisode(item, ep) || ep.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
                 val items = listOfNotNull<Pair<String, () -> Unit>>(
-                    if (r != null && !r.completed && r.positionMs > 0) stringResource(R.string.vod_menu_play_from_start) to { menuFor = null; onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, 0) } else null,
-                    if (stremio) stringResource(R.string.vod_btn_choose_source) to { menuFor = null; chooseSource(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r)) } else null,
+                    if (r != null && !r.completed && r.positionMs > 0) stringResource(R.string.vod_menu_play_from_start) to { menuFor = null; onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, 0, defaultEpisodeProviderId(ep)) } else null,
+                    if (canChooseEpSource) stringResource(R.string.vod_btn_choose_source) to { menuFor = null; chooseEpisodeSource(ep, episodeTitle(ep), resumeAt(r)) } else null,
                     if (r?.completed == true) stringResource(R.string.vod_menu_mark_unwatched) to { menuFor = null; vm.setWatched(item, false, ep.remoteId) }
                     else stringResource(R.string.vod_btn_mark_watched) to { menuFor = null; vm.setWatched(item, true, ep.remoteId) },
                 )
@@ -735,12 +869,29 @@ fun VodDetailScreen(vm: VodViewModel, item: VodItem, onPlay: (url: String, title
             }
         }
         sources?.let { pick ->
-            ContextMenu(stringResource(R.string.vod_btn_choose_source), pick.links.map { (label, url) -> label to { sources = null; onPlay(url, pick.title, pick.episode, pick.startMs) } }) { sources = null }
+            ContextMenu(
+                stringResource(R.string.vod_btn_choose_source),
+                pick.options.map { opt ->
+                    opt.label to {
+                        sources = null
+                        if (opt.isStremioBrowser) {
+                            openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId)
+                        } else {
+                            onPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId)
+                        }
+                    }
+                },
+            ) { sources = null }
         }
     }
 }
 
-private class SourcePick(val title: String, val episode: String, val startMs: Long, val links: List<Pair<String, String>>)
+private class SourcePick(
+    val title: String,
+    val episode: String,
+    val startMs: Long,
+    val options: List<VodViewModel.UnifiedPlayOption>,
+)
 
 @Composable
 private fun Chip(text: String, modifier: Modifier) {

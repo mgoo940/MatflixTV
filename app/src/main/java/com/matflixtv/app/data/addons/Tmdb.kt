@@ -76,6 +76,9 @@ class TmdbRefused(val status: TmdbStatus) : Exception(status.name)
 
 data class TmdbMatch(val score: Double?, val id: Long?, val genres: List<Int> = emptyList(), val popularity: Double = 0.0)
 
+/** Conservative TMDB match carrying the TMDB id and optional landscape backdrop URL. */
+data class TmdbArtworkMatch(val tmdbId: Long, val backdropUrl: String?)
+
 class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "https://api.themoviedb.org/".toHttpUrl()) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -90,6 +93,77 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         val avg = first["vote_average"]?.jsonPrimitive?.doubleOrNull
         return TmdbMatch(avg?.takeIf { votes >= MIN_VOTES }?.let { Math.round(it * 10) / 10.0 }, first["id"]?.jsonPrimitive?.longOrNull,
             genreIds(first), first["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
+    }
+
+    /**
+     * Conservative TMDB search for landscape artwork ([backdrop_path] at w780) and TMDB id (for episode still lookup).
+     * Rejects ambiguous or low-confidence matches rather than returning unrelated artwork.
+     */
+    suspend fun searchBackdrop(key: String, series: Boolean, title: String, year: Int?): TmdbArtworkMatch? {
+        val clean = title.trim()
+        if (clean.isEmpty()) return null
+        val targetNorm = TitleMatcher.normalizeTitle(clean)
+        if (targetNorm.isEmpty()) return null
+        val url = base.newBuilder().addPathSegments(if (series) "3/search/tv" else "3/search/movie")
+            .addQueryParameter("query", clean)
+            .apply { if (year != null) addQueryParameter(if (series) "first_air_date_year" else "year", "$year") }
+            .build()
+        val results = json.parseToJsonElement(get(key, url)).jsonObject["results"]?.jsonArray.orEmpty()
+            .mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+        if (results.isEmpty()) return null
+
+        val nameKey = if (series) "name" else "title"
+        val origNameKey = if (series) "original_name" else "original_title"
+        val dateKey = if (series) "first_air_date" else "release_date"
+
+        data class Candidate(val id: Long, val primaryNorm: String, val origNorm: String, val year: Int?, val backdropPath: String?)
+
+        val candidates = results.mapNotNull { o ->
+            val id = o["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+            val primary = o[nameKey]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val orig = o[origNameKey]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val y = o[dateKey]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+            val backdrop = o["backdrop_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") }
+            Candidate(id, TitleMatcher.normalizeTitle(primary), TitleMatcher.normalizeTitle(orig), y, backdrop)
+        }
+        if (candidates.isEmpty()) return null
+
+        val exact = candidates.filter { it.primaryNorm == targetNorm || (it.origNorm.isNotEmpty() && it.origNorm == targetNorm) }
+        val stripArticle = { s: String -> s.replaceFirst(Regex("^(?:the|a|an)\\s+"), "").trim() }
+        val targetNoArticle = stripArticle(targetNorm)
+        val article = if (exact.isEmpty() && targetNoArticle.isNotEmpty()) {
+            candidates.filter {
+                stripArticle(it.primaryNorm) == targetNoArticle ||
+                    (it.origNorm.isNotEmpty() && stripArticle(it.origNorm) == targetNoArticle)
+            }
+        } else {
+            emptyList()
+        }
+
+        val picked: Candidate? = if (year != null) {
+            exact.filter { it.year == year }.singleOrNull()
+                ?: exact.filter { it.year != null && kotlin.math.abs(it.year - year) == 1 }.singleOrNull()
+                ?: article.filter { it.year == year }.singleOrNull()
+                ?: article.filter { it.year != null && kotlin.math.abs(it.year - year) == 1 }.singleOrNull()
+        } else {
+            exact.singleOrNull()
+                ?: exact.filter { it.primaryNorm == targetNorm }.singleOrNull()
+                ?: article.singleOrNull()
+        }
+        if (picked == null) return null
+        val backdropUrl = picked.backdropPath?.let { "$IMAGE_BASE_W780$it" }
+        return TmdbArtworkMatch(tmdbId = picked.id, backdropUrl = backdropUrl)
+    }
+
+    /** Landscape episode still URL (`w500`) for a specific TV episode on TMDB, or null if absent. */
+    suspend fun episodeStill(key: String, tvId: Long, season: Int, episode: Int): String? {
+        if (tvId <= 0L || season <= 0 || episode <= 0) return null
+        val url = base.newBuilder()
+            .addPathSegments("3/tv/$tvId/season/$season/episode/$episode")
+            .build()
+        val obj = json.parseToJsonElement(get(key, url)).jsonObject
+        val stillPath = obj["still_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") } ?: return null
+        return "$IMAGE_BASE_W500$stillPath"
     }
 
     /** Genre id → name in [language] (ISO 639-1). */
@@ -155,7 +229,11 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         }
     }
 
-    companion object { const val MIN_VOTES = 10L }
+    companion object {
+        const val MIN_VOTES = 10L
+        const val IMAGE_BASE_W780 = "https://image.tmdb.org/t/p/w780"
+        const val IMAGE_BASE_W500 = "https://image.tmdb.org/t/p/w500"
+    }
 }
 
 /** Scores with a cache: a score is kept 7 days, a miss 1 day. Never throws; [status] keeps the last answer about the key. */

@@ -123,11 +123,12 @@ fun XmbScreen(
     val vodQuery by vod.query.collectAsState()
     val vodMatches by vod.matches.collectAsState()
     val results by search.results.collectAsState()
+    val searchVod by search.vodDisplay.collectAsState()
     // Search column: item 0 is the query (OK types into it with the system keyboard), items 1–3 the result folders.
     var editing by remember { mutableStateOf(false) }
     val field = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    fun section(i: Int): List<Any> = results?.let { listOf(it.channels.items, it.movies.items, it.series.items) }?.getOrNull(i).orEmpty()
+    fun section(i: Int): List<Any> = results?.let { listOf(it.channels.items, searchVod.movies.items, searchVod.series.items) }?.getOrNull(i).orEmpty()
     val guide = rememberGuideState(live)
     val rail by live.rail.collectAsState()
     val channels by live.channels.collectAsState()
@@ -147,7 +148,7 @@ fun XmbScreen(
     val searchPlaceholder = stringResource(R.string.vod_xmb_search)
     val searchLabel = stringResource(R.string.vod_xmb_search_query, query)
     val searchSections = listOf(stringResource(R.string.vod_search_channels), stringResource(R.string.vod_search_movies), stringResource(R.string.vod_search_series))
-    val searchCounts = results?.let { listOf(it.channels, it.movies, it.series) }?.map { s ->
+    val searchCounts = results?.let { listOf(it.channels, searchVod.movies, searchVod.series) }?.map { s ->
         if (s.total > s.items.size) stringResource(R.string.vod_search_count_of, s.items.size, s.total) else "${s.total}"
     }
     val items: List<String> = when (x.column) {

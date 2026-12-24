@@ -87,6 +87,12 @@
     <string name="vod_btn_from_start">"↺  From Start"</string>
     <string name="vod_btn_play">"▶  Play"</string>
     <string name="vod_btn_choose_source">Choose Source</string>
+    <string name="vod_source_matflixtv">MatflixTV</string>
+    <string name="vod_source_matflixtv_variant">MatflixTV · %1$s</string>
+    <string name="vod_source_stremio">Stremio</string>
+    <string name="vod_source_stremio_browse">Stremio ›</string>
+    <string name="vod_source_stremio_stream">Stremio · %1$s</string>
+    <string name="vod_source_loading">Loading sources…</string>
     <string name="vod_btn_favourited">"★  Favourited"</string>
     <string name="vod_btn_favourite">"☆  Favourite"</string>
     <string name="vod_btn_watched">"✓  Watched"</string>

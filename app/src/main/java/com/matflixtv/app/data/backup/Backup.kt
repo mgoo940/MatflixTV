@@ -163,6 +163,7 @@ data class BSettings(
     val vodAllOneList: Boolean = DEFAULTS.vodAllOneList,
     val vodRecentlyAdded: Boolean = DEFAULTS.vodRecentlyAdded,
     val removeVodTitlePrefixes: Boolean = DEFAULTS.removeVodTitlePrefixes,
+    val mergeIptvStremioSearch: Boolean = DEFAULTS.mergeIptvStremioSearch,
     val vodTrending: Boolean = DEFAULTS.vodTrending,
     val vodAutoLibrary: Boolean = DEFAULTS.vodAutoLibrary,
     val vodAutoLibraryAll: Boolean = DEFAULTS.vodAutoLibraryAll,
@@ -346,7 +347,7 @@ data class BSettings(
             keepAwake = keepAwake,
             smbServer = smbServer, smbShare = smbShare, smbFolder = smbFolder, smbUser = smbUser,
             playlistUpdateHours = playlistUpdateHours, serverUpdateHours = serverUpdateHours ?: playlistUpdateHours, mediaServerUpdateOnStart = mediaServerUpdateOnStart,
-            sportsTab = sportsTab, vodTabs = vodTabs, vodAllOneList = vodAllOneList, vodRecentlyAdded = vodRecentlyAdded, removeVodTitlePrefixes = removeVodTitlePrefixes, vodTrending = vodTrending, vodAutoLibrary = vodAutoLibrary, vodAutoLibraryAll = vodAutoLibraryAll, spoilerFree = spoilerFree, okFullScreen = okFullScreen, sportsReminders = sportsReminders, matchFrameRate = matchFrameRate, skipForwardS = skipForwardS, skipBackS = skipBackS, mediaKeysSkip = mediaKeysSkip, homeLive = homeLive, homeVod = homeVod, nameGuideAuto = nameGuideAuto, sports = sports.toSet(), sportsSport = sportsSport, sportsLeagues = sportsLeagues.toSet(),
+            sportsTab = sportsTab, vodTabs = vodTabs, vodAllOneList = vodAllOneList, vodRecentlyAdded = vodRecentlyAdded, removeVodTitlePrefixes = removeVodTitlePrefixes, mergeIptvStremioSearch = mergeIptvStremioSearch, vodTrending = vodTrending, vodAutoLibrary = vodAutoLibrary, vodAutoLibraryAll = vodAutoLibraryAll, spoilerFree = spoilerFree, okFullScreen = okFullScreen, sportsReminders = sportsReminders, matchFrameRate = matchFrameRate, skipForwardS = skipForwardS, skipBackS = skipBackS, mediaKeysSkip = mediaKeysSkip, homeLive = homeLive, homeVod = homeVod, nameGuideAuto = nameGuideAuto, sports = sports.toSet(), sportsSport = sportsSport, sportsLeagues = sportsLeagues.toSet(),
             sportsTeams = sportsTeams.toSet(), sportsPreviewFade = sportsPreviewFade, sportsTeamResults = sportsTeamResults, sportsFocusPreview = sportsFocusPreview,
         ).clamped()
     }
@@ -364,7 +365,7 @@ data class BSettings(
             removeNameSymbols = s.removeNameSymbols, capitaliseNames = s.capitaliseNames, mergeChannels = s.mergeChannels, mergeAcross = s.mergeAcross, mergeBy = s.mergeBy.name,
             recordingOn = s.recordingOn, recordButtons = s.recordButtons, recordTo = s.recordTo.name, shiftTo = s.shiftTo.name, startEarlyMin = s.startEarlyMin, endLateMin = s.endLateMin,
             keepAwake = s.keepAwake, smbServer = s.smbServer, smbShare = s.smbShare, smbFolder = s.smbFolder, smbUser = s.smbUser, playlistUpdateHours = s.playlistUpdateHours, serverUpdateHours = s.serverUpdateHours, mediaServerUpdateOnStart = s.mediaServerUpdateOnStart,
-            sportsTab = s.sportsTab, vodTabs = s.vodTabs, vodAllOneList = s.vodAllOneList, vodRecentlyAdded = s.vodRecentlyAdded, removeVodTitlePrefixes = s.removeVodTitlePrefixes, vodTrending = s.vodTrending, vodAutoLibrary = s.vodAutoLibrary, vodAutoLibraryAll = s.vodAutoLibraryAll, spoilerFree = s.spoilerFree, okFullScreen = s.okFullScreen, sportsReminders = s.sportsReminders, matchFrameRate = s.matchFrameRate, skipForwardS = s.skipForwardS, skipBackS = s.skipBackS, mediaKeysSkip = s.mediaKeysSkip, homeLive = s.homeLive, homeVod = s.homeVod, nameGuideAuto = s.nameGuideAuto, sports = s.sports.toList(), sportsSport = s.sportsSport, sportsLeagues = s.sportsLeagues.toList(),
+            sportsTab = s.sportsTab, vodTabs = s.vodTabs, vodAllOneList = s.vodAllOneList, vodRecentlyAdded = s.vodRecentlyAdded, removeVodTitlePrefixes = s.removeVodTitlePrefixes, mergeIptvStremioSearch = s.mergeIptvStremioSearch, vodTrending = s.vodTrending, vodAutoLibrary = s.vodAutoLibrary, vodAutoLibraryAll = s.vodAutoLibraryAll, spoilerFree = s.spoilerFree, okFullScreen = s.okFullScreen, sportsReminders = s.sportsReminders, matchFrameRate = s.matchFrameRate, skipForwardS = s.skipForwardS, skipBackS = s.skipBackS, mediaKeysSkip = s.mediaKeysSkip, homeLive = s.homeLive, homeVod = s.homeVod, nameGuideAuto = s.nameGuideAuto, sports = s.sports.toList(), sportsSport = s.sportsSport, sportsLeagues = s.sportsLeagues.toList(),
             sportsTeams = s.sportsTeams.toList(), sportsPreviewFade = s.sportsPreviewFade, sportsTeamResults = s.sportsTeamResults, sportsFocusPreview = s.sportsFocusPreview,
             lastChannelOnStartMode = s.lastChannelOnStart.name, posterSource = s.posterSource.name,
             liveRewindSource = s.liveRewindSource.name,

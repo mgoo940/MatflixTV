@@ -109,9 +109,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     // One source per provider row: Xtream checks credentials once per instance; an edited row gets a new one.
-    private var source: Pair<ProviderEntity, PlaylistSource>? = null
-    private fun source(p: ProviderEntity) = source?.takeIf { it.first == p }?.second
-        ?: c.sourceFor(p).also { source = p to it }
+    // Keyed by provider id so unified IPTV + Stremio playback/detail fetches don't evict each other.
+    private val sources = java.util.concurrent.ConcurrentHashMap<Long, Pair<ProviderEntity, PlaylistSource>>()
+    private fun source(p: ProviderEntity): PlaylistSource = sources[p.id]?.takeIf { it.first == p }?.second
+        ?: c.sourceFor(p).also { sources[p.id] = p to it }
 
     /** The playlist in use: the rail's section header for its categories. */
     val activeProvider: StateFlow<ProviderEntity?> get() = provider
@@ -235,12 +236,127 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     /** The in-category search bar's text; [matches] null = no query, show the normal rows/grid. */
     val query = MutableStateFlow("")
     private val searchScope = combine(kind, gridCategory) { k, g -> k to g?.id }
-    val matches: StateFlow<List<VodItem>?> = vodMatches(query, searchScope, c.search.version) { k, cat, q ->
+    private val localMatches: StateFlow<List<VodItem>?> = vodMatches(query, searchScope, c.search.version) { k, cat, q ->
         val p = provider.value ?: return@vodMatches emptyList()
         // All searches every playlist in use (this one's matches first); a category, only its own playlist.
         if (cat == null) inUse(k).flatMap { c.search.inCategory(it, k, null, q) }
         else c.search.inCategory(gridCategory.value?.takeIf { it.id == cat }?.providerId ?: p.id, k, cat.takeIf { it >= 0 }, q)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val providersById: StateFlow<Map<Long, ProviderEntity>> = c.db.providerDao().observeAll()
+        .map { list -> list.associateBy { it.id } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    private val mergeSearch: StateFlow<Boolean> = c.settings.settings
+        .map { it.mergeIptvStremioSearch }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.data.settings.AppSettings().mergeIptvStremioSearch)
+
+    /**
+     * Live Stremio catalogue search for Search All Movies / Search All Series (`gridCategory == null`).
+     * Explicitly category-scoped searches (`gridCategory != null`) emit `null` key so they stay strictly local.
+     */
+    private val vodStremioProviderKey: kotlinx.coroutines.flow.Flow<String?> = combine(
+        kind,
+        gridCategory,
+        c.providerRepository.activeProviderId,
+        c.db.providerDao().observeAll(),
+    ) { k, cat, activeId, providers ->
+        if (cat != null) return@combine null
+        val linked = com.matflixtv.app.data.search.activeStremioProviders(providers, activeId)
+            .filter { it.loads(k) }
+        if (linked.isEmpty()) null
+        else "${k.name}::" + linked.joinToString("|") { "${it.id}:${it.contentOff}:${it.password.hashCode()}" }
+    }.distinctUntilChanged()
+
+    val vodStremioSearch: StateFlow<com.matflixtv.app.ui.search.StremioSearchState> =
+        com.matflixtv.app.ui.search.stremioSearchFlow(query, vodStremioProviderKey) { q ->
+            val currentKind = kind.value
+            c.stremioSearch.search(
+                query = q,
+                activeProviderId = c.providerRepository.activeProviderId.first(),
+                kinds = setOf(currentKind),
+            )
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.ui.search.StremioSearchState.INACTIVE)
+
+    /** Combined search display model for Movies / Series screens (supports merged mode and separate Stremio mode). */
+    data class VodSearchDisplay(
+        val primary: List<VodItem>,
+        val stremioSeparate: List<VodItem> = emptyList(),
+        val stremioActive: Boolean = false,
+        val stremioLoading: Boolean = false,
+        val merged: Boolean = false,
+    )
+
+    private data class VodSearchInputs(
+        val local: List<VodItem>?,
+        val stremio: com.matflixtv.app.ui.search.StremioSearchState,
+        val kind: Kind,
+        val gridCat: CategoryEntity?,
+        val merge: Boolean,
+        val providers: Map<Long, ProviderEntity>,
+    )
+
+    val searchDisplay: StateFlow<VodSearchDisplay?> = combine(
+        combine(localMatches, vodStremioSearch, kind) { l, s, k -> Triple(l, s, k) },
+        combine(gridCategory, mergeSearch, providersById) { g, m, p -> Triple(g, m, p) },
+    ) { (local, stremio, k), (cat, merge, providers) ->
+        VodSearchInputs(local, stremio, k, cat, merge, providers)
+    }.map { input ->
+        val local = input.local ?: return@map null
+        // Preserve explicitly category-scoped search as strictly local-only.
+        if (input.gridCat != null) {
+            return@map VodSearchDisplay(primary = local, merged = false)
+        }
+        val types = input.providers.mapValues { it.value.type }
+        val names = input.providers.mapValues { it.value.name }
+        val remoteForKind = if (input.stremio.active) {
+            if (input.kind == Kind.MOVIE) input.stremio.movies.items else input.stremio.series.items
+        } else {
+            emptyList()
+        }
+        if (input.merge) {
+            val mergedResult = com.matflixtv.app.data.search.mergeUnifiedVodResults(
+                localItems = local,
+                stremioItems = remoteForKind,
+                providerTypes = types,
+                providerNames = names,
+                imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
+            )
+            c.unifiedVodSources.registerAll(mergedResult.groupsByKey)
+            VodSearchDisplay(
+                primary = mergedResult.section.items,
+                stremioActive = input.stremio.active,
+                stremioLoading = input.stremio.loading,
+                merged = true,
+            )
+        } else {
+            val (localStremio, localIptv) = local.partition { types[it.providerId] == ProviderType.STREMIO }
+            val separateStremio = combineSeparateStremio(localStremio, remoteForKind)
+            VodSearchDisplay(
+                primary = localIptv,
+                stremioSeparate = separateStremio,
+                stremioActive = input.stremio.active || separateStremio.isNotEmpty(),
+                stremioLoading = input.stremio.loading,
+                merged = false,
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private fun combineSeparateStremio(local: List<VodItem>, remote: List<VodItem>): List<VodItem> {
+        if (local.isEmpty()) return remote
+        if (remote.isEmpty()) return local
+        val seen = HashSet<String>(local.size + remote.size)
+        val out = ArrayList<VodItem>(local.size + remote.size)
+        fun key(v: VodItem): String =
+            com.matflixtv.app.data.addons.TitleMatcher.extractImdbId(v.remoteId)?.let { "imdb:$it" } ?: "rid:${v.remoteId.lowercase()}"
+        for (v in local) if (seen.add(key(v))) out += v
+        for (v in remote) if (seen.add(key(v))) out += v
+        return out
+    }
+
+    val matches: StateFlow<List<VodItem>?> = searchDisplay.map { it?.primary }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private suspend fun inUse(k: Kind): List<Long> = provider.value?.id?.let { c.providerRepository.inUse(it, k) } ?: emptyList()
 
@@ -254,11 +370,107 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     data class Reopen(val kind: Kind, val gridId: Long?, val row: Any?, val index: Int, val listIndex: Int, val listOffset: Int)
     var reopen: Reopen? = null
     val details = MutableStateFlow<Map<Pair<Kind, Long>, VodDetail>>(emptyMap())
+    /** Per-episode playback sources keyed by `item.detailKey -> (season, episode) -> UnifiedEpisodeSources`. */
+    val episodeSources = MutableStateFlow<Map<Pair<Kind, Long>, Map<Pair<Int, Int>, com.matflixtv.app.data.search.UnifiedEpisodeSources>>>(emptyMap())
     /** Add-ons › TMDB: scores by [detailKey], looked up when a detail page opens. */
     val tmdb = MutableStateFlow<Map<Pair<Kind, Long>, Double>>(emptyMap())
     /** Maps transient negative detailKeys (unimported remote Stremio search hits) to their on-demand Room row id. */
     val resolvedIds = MutableStateFlow<Map<Pair<Kind, Long>, Long>>(emptyMap())
     private val persistMutex = Mutex()
+
+    /** Entry in the unified Choose Source selector on [VodDetailScreen]. */
+    data class UnifiedPlayOption(
+        val label: String,
+        val url: String,
+        val sourceProviderId: Long,
+        /** True when selecting this option opens the Stremio add-on stream chooser for [url]. */
+        val isStremioBrowser: Boolean = false,
+    )
+
+    fun unifiedGroupFor(item: VodItem): com.matflixtv.app.data.search.UnifiedVodGroup? =
+        c.unifiedVodSources.get(item)
+
+    fun hasUnifiedSourcesForMovie(item: VodItem): Boolean {
+        val g = unifiedGroupFor(item) ?: return false
+        return g.hasIptv && (g.iptvSources.size > 1 || g.stremioSources.isNotEmpty())
+    }
+
+    fun hasUnifiedSourcesForEpisode(item: VodItem, ep: Episode): Boolean {
+        val epSrc = episodeSources.value[item.detailKey]?.get(ep.season to ep.number) ?: return false
+        return epSrc.hasIptv && (epSrc.iptvChoices.size > 1 || epSrc.stremioChoice != null)
+    }
+
+    fun unifiedMovieOptions(item: VodItem): List<UnifiedPlayOption> {
+        val group = unifiedGroupFor(item) ?: return emptyList()
+        if (!group.hasIptv) return emptyList()
+        val iptv = group.iptvSources.filter { !it.item.streamUrl.isNullOrBlank() }
+        val stremio = group.stremioSources.firstOrNull { !it.item.streamUrl.isNullOrBlank() }
+        if (iptv.size + (if (stremio != null) 1 else 0) <= 1) return emptyList()
+        val options = mutableListOf<UnifiedPlayOption>()
+        for (opt in iptv) {
+            options += UnifiedPlayOption(
+                label = formatMatflixOptionLabel(opt.variantLabel, opt.providerName, opt.item.name, iptv.size, iptv.count { it.variantLabel == opt.variantLabel }, iptv.map { it.item.providerId }.distinct().size > 1),
+                url = opt.item.streamUrl!!,
+                sourceProviderId = opt.item.providerId,
+                isStremioBrowser = false,
+            )
+        }
+        if (stremio != null) {
+            options += UnifiedPlayOption(
+                label = app.getString(R.string.vod_source_stremio_browse),
+                url = stremio.item.streamUrl!!,
+                sourceProviderId = stremio.item.providerId,
+                isStremioBrowser = true,
+            )
+        }
+        return options
+    }
+
+    fun unifiedEpisodeOptions(item: VodItem, ep: Episode): List<UnifiedPlayOption> {
+        val epSrc = episodeSources.value[item.detailKey]?.get(ep.season to ep.number) ?: return emptyList()
+        val iptv = epSrc.iptvChoices
+        val stremio = epSrc.stremioChoice
+        if (iptv.isEmpty()) return emptyList()
+        if (iptv.size + (if (stremio != null) 1 else 0) <= 1) return emptyList()
+        val options = mutableListOf<UnifiedPlayOption>()
+        val multipleProviders = iptv.map { it.sourceItem.providerId }.distinct().size > 1
+        for (choice in iptv) {
+            options += UnifiedPlayOption(
+                label = formatMatflixOptionLabel(choice.variantLabel, choice.providerName, choice.sourceItem.name, iptv.size, iptv.count { it.variantLabel == choice.variantLabel }, multipleProviders),
+                url = choice.episode.streamUrl,
+                sourceProviderId = choice.sourceItem.providerId,
+                isStremioBrowser = false,
+            )
+        }
+        if (stremio != null) {
+            options += UnifiedPlayOption(
+                label = app.getString(R.string.vod_source_stremio_browse),
+                url = stremio.episode.streamUrl,
+                sourceProviderId = stremio.sourceItem.providerId,
+                isStremioBrowser = true,
+            )
+        }
+        return options
+    }
+
+    private fun formatMatflixOptionLabel(
+        variantLabel: String?,
+        providerName: String?,
+        rawName: String,
+        totalIptv: Int,
+        sameLabelCount: Int,
+        multipleProviders: Boolean,
+    ): String {
+        if (totalIptv <= 1) return app.getString(R.string.vod_source_matflixtv)
+        val suffix = when {
+            !variantLabel.isNullOrBlank() && sameLabelCount == 1 -> variantLabel
+            !variantLabel.isNullOrBlank() && multipleProviders && !providerName.isNullOrBlank() -> "$variantLabel ($providerName)"
+            multipleProviders && !providerName.isNullOrBlank() -> providerName
+            !variantLabel.isNullOrBlank() -> "$variantLabel · ${rawName.trim()}"
+            else -> rawName.trim()
+        }
+        return app.getString(R.string.vod_source_matflixtv_variant, suffix)
+    }
 
     fun resolvedId(item: VodItem): Long = resolvedIds.value[item.detailKey] ?: item.id
 
@@ -346,26 +558,97 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Loads plot/backdrop/episodes once per item; failures are logged and leave the hero without them. */
     fun loadDetail(item: VodItem) {
-        if (details.value.containsKey(item.detailKey)) return
+        val group = unifiedGroupFor(item)
+        val needsUnifiedSeriesMerge = item.kind == Kind.SERIES &&
+            group != null &&
+            (group.iptvSources.size > 1 || group.stremioSources.isNotEmpty()) &&
+            !episodeSources.value.containsKey(item.detailKey)
+        if (details.value.containsKey(item.detailKey) && !needsUnifiedSeriesMerge) return
         viewModelScope.launch {
             val p = providerOf(item) ?: return@launch
             // M3U has no movie details, and asking would download and hold the whole playlist; Stalker has no detail call.
             if (item.kind == Kind.MOVIE && p.type != ProviderType.XTREAM && !p.type.mediaServer) return@launch
-            runCatching {
+            val primaryDetail = details.value[item.detailKey] ?: runCatching {
                 if (item.kind == Kind.MOVIE) source(p).movieDetail(item.remoteId).let {
                     VodDetail(it.backdrop, it.plot, it.genre, it.director, it.cast, it.durationSecs, height = it.height)
                 } else source(p).seriesDetail(item.remoteId).let {
                     VodDetail(it.backdrop, it.plot, it.genre, null, null, null, it.episodes)
                 }
-            }.onSuccess { d ->
-                val resolved = resolvedIds.value[item.detailKey]
-                details.value = buildMap {
-                    putAll(details.value)
-                    put(item.detailKey, d)
-                    if (resolved != null) put(item.kind to resolved, d)
-                }
+            }.onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }.getOrNull()
+
+            if (primaryDetail != null) {
+                storeDetail(item, primaryDetail)
             }
-                .onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }
+
+            if (item.kind == Kind.SERIES && group != null && (group.iptvSources.size > 1 || group.stremioSources.isNotEmpty())) {
+                mergeUnifiedSeriesDetail(item, group, primaryDetail)
+            }
+        }
+    }
+
+    private fun storeDetail(item: VodItem, detail: VodDetail) {
+        val resolved = resolvedIds.value[item.detailKey]
+        details.value = buildMap {
+            putAll(details.value)
+            put(item.detailKey, detail)
+            if (resolved != null) put(item.kind to resolved, detail)
+        }
+    }
+
+    private suspend fun mergeUnifiedSeriesDetail(
+        item: VodItem,
+        group: com.matflixtv.app.data.search.UnifiedVodGroup,
+        primaryDetail: VodDetail?,
+    ) {
+        val iptvEpisodeSets = mutableListOf<Pair<com.matflixtv.app.data.search.UnifiedSourceOption, List<Episode>>>()
+        for (opt in group.iptvSources) {
+            val eps = if (opt.item.providerId == item.providerId && opt.item.remoteId == item.remoteId && primaryDetail != null) {
+                primaryDetail.episodes
+            } else {
+                val optProvider = providerOf(opt.item) ?: continue
+                runCatching { source(optProvider).seriesDetail(opt.item.remoteId).episodes }
+                    .onFailure { Log.w("MatflixVod", "Secondary IPTV series detail failed for ${opt.item.name}", it) }
+                    .getOrNull()
+                    .orEmpty()
+            }
+            if (eps.isNotEmpty()) iptvEpisodeSets += opt to eps
+        }
+
+        var stremioMeta: com.matflixtv.app.data.model.SeriesDetail? = null
+        val stremioOpt = group.stremioSources.firstOrNull()
+        val stremioPair = if (stremioOpt != null) {
+            val stProvider = providerOf(stremioOpt.item)
+            val sd = if (stProvider != null) {
+                runCatching { source(stProvider).seriesDetail(stremioOpt.item.remoteId) }
+                    .onFailure { Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", it) }
+                    .getOrNull()
+            } else null
+            stremioMeta = sd
+            sd?.episodes?.takeIf { it.isNotEmpty() }?.let { stremioOpt.item to it }
+        } else null
+
+        val merged = com.matflixtv.app.data.search.mergeSeriesEpisodes(iptvEpisodeSets, stremioPair)
+        val base = primaryDetail ?: VodDetail(
+            backdrop = stremioMeta?.backdrop,
+            plot = stremioMeta?.plot,
+            genre = stremioMeta?.genre,
+            director = null,
+            cast = null,
+            durationSecs = null,
+            episodes = emptyList(),
+        )
+        val enriched = base.copy(
+            backdrop = base.backdrop?.takeIf { it.isNotBlank() } ?: stremioMeta?.backdrop,
+            plot = base.plot?.takeIf { it.isNotBlank() } ?: stremioMeta?.plot,
+            genre = base.genre?.takeIf { it.isNotBlank() } ?: stremioMeta?.genre,
+            episodes = if (merged.episodes.isNotEmpty()) merged.episodes else base.episodes,
+        )
+        storeDetail(item, enriched)
+        val resolved = resolvedIds.value[item.detailKey]
+        episodeSources.value = buildMap {
+            putAll(episodeSources.value)
+            put(item.detailKey, merged.sourcesByEpisode)
+            if (resolved != null) put(item.kind to resolved, merged.sourcesByEpisode)
         }
     }
 
@@ -428,6 +711,9 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             tmdb.value[item.detailKey]?.let { s ->
                 if (!tmdb.value.containsKey(persistedKey)) tmdb.value = tmdb.value + (persistedKey to s)
+            }
+            episodeSources.value[item.detailKey]?.let { es ->
+                if (!episodeSources.value.containsKey(persistedKey)) episodeSources.value = episodeSources.value + (persistedKey to es)
             }
             item.copy(id = persistedId)
         }
@@ -504,17 +790,30 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
      * Plays [url] from [startMs]; for [item] (the movie, or the series [episode] belongs to: its remoteId) remembers
      * the picture height once known, and where it's left (see WatchProgress). [external]: the title, to open it in another
      * player app instead (its position isn't known afterwards, so nothing is remembered).
+     * [sourceProviderId]: optional override when playing an alternative unified source (e.g. Stremio or another IPTV variant),
+     * while keeping watch progress and Continue Watching anchored to [item].
      */
-    fun play(url: String, item: VodItem? = null, episode: String = "", startMs: Long = 0, external: String? = null) {
+    fun play(
+        url: String,
+        item: VodItem? = null,
+        episode: String = "",
+        startMs: Long = 0,
+        external: String? = null,
+        sourceProviderId: Long? = null,
+    ) {
         viewModelScope.launch {
-            val p = item?.let { providerOf(it) } ?: provider.value
+            val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
+            val p = sourceProviderId?.let { c.db.providerDao().get(it) }
+                ?: (if (isStremioUrl) resolveStremioProviderFor(item) else null)
+                ?: item?.let { providerOf(it) }
+                ?: provider.value
             // Parental controls: a locked category's titles need the PIN. shortcut: no VOD age ratings (list APIs carry none), add them if a provider field proves reliable.
             val cat = item?.categoryId
             if (cat != null) {
                 val locked = c.settings.settings.first().let { s -> s.parentalOn && s.parentalLocked(c.db.categoryDao().get(cat)?.parentalLock == true, null) }
                 if (!c.parental.allow(locked, "v${item.kind}${item.id}", Long.MAX_VALUE, ask = true)) return@launch
             }
-            val real = if (url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) && p != null) {
+            val real = if (isStremioUrl && p != null) {
                 runCatching { (source(p) as? com.matflixtv.app.data.source.StremioSource)?.stream(url) }.getOrNull()
                     ?: return@launch run { android.widget.Toast.makeText(app, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show() }
             } else url
@@ -533,6 +832,15 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun resolveStremioProviderFor(item: VodItem?): ProviderEntity? {
+        item?.let { providerOf(it) }?.takeIf { it.type == ProviderType.STREMIO }?.let { return it }
+        val linkedId = item?.let { unifiedGroupFor(it)?.stremioSources?.firstOrNull()?.item?.providerId }
+        if (linkedId != null) {
+            c.db.providerDao().get(linkedId)?.takeIf { it.type == ProviderType.STREMIO }?.let { return it }
+        }
+        return com.matflixtv.app.data.search.activeStremioProviders(c.db.providerDao().all(), provider.value?.id).firstOrNull()
+    }
+
     /** #133: a subtitle file from the user's OpenSubtitles/SubDL account; none when it's off or nothing matches. */
     private suspend fun onlineSubs(item: VodItem?, episode: String): List<com.matflixtv.app.data.source.SideSubtitle> {
         item ?: return emptyList()
@@ -545,9 +853,13 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** #41: (label, direct link) for each source the Stremio add-ons have for [url]; empty for other playlists or none. */
-    suspend fun sourceChoices(url: String, item: VodItem): List<Pair<String, String>> {
+    suspend fun sourceChoices(url: String, item: VodItem, sourceProviderId: Long? = null): List<Pair<String, String>> {
         if (!url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) return emptyList()
-        val p = providerOf(item) ?: provider.value ?: return emptyList()
+        val p = sourceProviderId?.let { c.db.providerDao().get(it) }
+            ?: resolveStremioProviderFor(item)
+            ?: providerOf(item)
+            ?: provider.value
+            ?: return emptyList()
         return runCatching { (source(p) as? com.matflixtv.app.data.source.StremioSource)?.streams(url) }.getOrNull().orEmpty()
     }
 
@@ -573,7 +885,9 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         stayedOn = null
         playing = item?.takeIf { it.kind == Kind.SERIES }?.let { Triple(url, it, episode) }
         if (item == null) return
-        p?.let { c.watchProgress.start(it.id, item.kind, item.id, episode, url) }
+        // Anchor Watch Progress and Continue Watching to the primary unified item so switching sources stays unified.
+        val progressProviderId = item.providerId.takeIf { it > 0L } ?: p?.id
+        progressProviderId?.let { c.watchProgress.start(it, item.kind, item.id, episode, url) }
         val key = heightKey(item)
         learn = viewModelScope.launch {
             // Only while this stream is still the one playing: a live channel tuned after a failed start mustn't count.

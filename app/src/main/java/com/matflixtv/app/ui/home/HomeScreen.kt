@@ -34,6 +34,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.matflixtv.app.data.epg.HomeArtSource
+import com.matflixtv.app.data.epg.HomeEpgArtworkRepository
+import com.matflixtv.app.data.epg.ResolvedHomeArtwork
+import com.matflixtv.app.data.epg.isSuitablyLandscape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -439,8 +444,17 @@ fun HomeScreen(
                         } else items(r.channels.size, key = { r.channels[it].first.id }) { i ->
                             val (ch, p) = r.channels[i]
                             val slot = r.leadingCount + i
+                            val rowArtworkRepo = LocalHomeEpgArtwork.current
+                                ?: (LocalContext.current.applicationContext as? com.matflixtv.app.IptvApp)?.container?.homeEpgArtwork
                             ChannelCard(ch, p, now, (if (r.later && p != null) clockTime(p.start) + " · " else "") + ch.displayName(strip), logoSource, if (r.keyAt(slot) == target) Modifier.focusRequester(first) else Modifier,
-                                onFocused = { hero = if (r.later && p != null) GuideHit(ch, p) else ch }) {
+                                onFocused = {
+                                    hero = if (r.later && p != null) GuideHit(ch, p) else ch
+                                    // Gentle on-demand prefetch for the next 2 visible cards in this row only (never bulk EPG).
+                                    if (rowArtworkRepo != null) {
+                                        val nearby = (i + 1..minOf(r.channels.lastIndex, i + 2)).mapNotNull { idx -> r.channels[idx].second }
+                                        if (nearby.isNotEmpty()) rowArtworkRepo.prefetch(nearby)
+                                    }
+                                }) {
                                 live.homeKey = r.keyAt(slot)
                                 if (r.later && p != null) menus.menu = com.matflixtv.app.ui.live.GuideMenu.Programme(ch, p) else onFullScreen(ch)
                             }
@@ -962,43 +976,128 @@ private fun FullscreenExpandIcon(tint: Color, modifier: Modifier) {
     }
 }
 
+/** Optional override for [HomeEpgArtworkRepository] (used by Compose tests; defaults to AppContainer's instance). */
+internal val LocalHomeEpgArtwork = staticCompositionLocalOf<HomeEpgArtworkRepository?> { null }
+
 /** Homepage EPG channel tile artwork preserves aspect ratio without cropping portrait posters or narrow programme art. */
 internal val HOME_CHANNEL_ART_CONTENT_SCALE = androidx.compose.ui.layout.ContentScale.Fit
 
-/** A channel on Home: its logo on a glass tile, then its name, the programme on now and how far through it is. */
+/** A channel on Home: its landscape programme artwork (or adaptive blurred portrait / channel logo), name, programme title and progress bar. */
 @Composable
 internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name: String, logoSource: List<com.matflixtv.app.data.settings.LogoKind>, modifier: Modifier,
                          onFocused: () -> Unit, onClick: () -> Unit) {
+    val ctx = LocalContext.current
+    val artworkRepo = LocalHomeEpgArtwork.current
+        ?: remember(ctx) { (ctx.applicationContext as? com.matflixtv.app.IptvApp)?.container?.homeEpgArtwork }
+
+    val originalPic = p?.icon?.trim()?.takeIf { it.isNotEmpty() }
+    var originalIsLandscape by remember(originalPic) { mutableStateOf(artworkRepo?.isKnownLandscape(originalPic)) }
+    var originalFailed by remember(originalPic) { mutableStateOf(false) }
+    var externalFailed by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf(false) }
+    var resolved by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf<ResolvedHomeArtwork?>(null) }
+    var adaptiveBackdrop by remember(originalPic) { mutableStateOf(originalPic?.let { HomeArtworkBlur.cached(it) }) }
+    var drawableForBlur by remember(originalPic) { mutableStateOf<android.graphics.drawable.Drawable?>(null) }
+
+    // On-demand external landscape resolution: runs only when original EPG art is missing, failed, or non-landscape.
+    LaunchedEffect(artworkRepo, p?.title, p?.episodeNum, p?.desc, originalPic, originalIsLandscape, originalFailed) {
+        if (p == null || artworkRepo == null) return@LaunchedEffect
+        val needsLookup = originalPic == null || originalFailed || originalIsLandscape == false
+        if (!needsLookup) return@LaunchedEffect
+        resolved = artworkRepo.resolveForProgramme(
+            programme = p,
+            originalIsLandscape = if (originalFailed) false else originalIsLandscape,
+        )
+    }
+
+    // Off-main-thread cached blur / colour gradient generation for portrait or square EPG artwork.
+    LaunchedEffect(originalPic, drawableForBlur, originalIsLandscape) {
+        val pic = originalPic ?: return@LaunchedEffect
+        val d = drawableForBlur ?: return@LaunchedEffect
+        if (originalIsLandscape == false && adaptiveBackdrop == null) {
+            adaptiveBackdrop = HomeArtworkBlur.generate(pic, d)
+        }
+    }
+
+    val externalLandscapeUrl = resolved
+        ?.takeIf {
+            it.isLandscape &&
+                !it.url.isNullOrBlank() &&
+                it.source != HomeArtSource.ORIGINAL_LANDSCAPE &&
+                !externalFailed
+        }
+        ?.url
+
     FocusBox(onClick = onClick, onFocused = onFocused, modifier = modifier) { f ->
         Column(Modifier.width(196.dp)) {
             Box(Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(10.dp)).glass(RoundedCornerShape(10.dp)).background(Color(0x26FFFFFF))
                 .border(if (f) 3.dp else 1.dp, if (f) Color.White else Color(0x40FFFFFF), RoundedCornerShape(10.dp))) {
-                // The programme's own picture when the guide has one (fitted and centred, with the logo small in the top-left corner), else the full channel logo.
-                val pic = p?.icon?.trim()?.takeIf { it.isNotEmpty() }
-                var artFailed by remember(pic) { mutableStateOf(false) }
-                if (pic != null && !artFailed) {
-                    coil.compose.AsyncImage(
-                        model = pic,
-                        contentDescription = null,
-                        contentScale = HOME_CHANNEL_ART_CONTENT_SCALE,
-                        alignment = Alignment.Center,
-                        onError = { artFailed = true },
-                        modifier = Modifier.fillMaxSize().testTag("homeChannelCardProgrammeArt"),
-                    )
-                    Box(
-                        Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                            .size(width = 44.dp, height = 26.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0x99000000))
-                            .padding(3.dp)
-                            .testTag("homeChannelCardCornerLogo"),
-                    ) {
-                        ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
+                when {
+                    externalLandscapeUrl != null -> {
+                        coil.compose.AsyncImage(
+                            model = externalLandscapeUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            alignment = Alignment.Center,
+                            onError = {
+                                artworkRepo?.markImageFailed(externalLandscapeUrl)
+                                externalFailed = true
+                            },
+                            modifier = Modifier.fillMaxSize().testTag("homeChannelCardProgrammeArt"),
+                        )
+                        ChannelCardCornerLogo(ch, logoSource, Modifier.align(Alignment.TopStart))
                     }
-                } else {
-                    ChannelLogo(ch, logoSource, Modifier.fillMaxSize().padding(18.dp).testTag("homeChannelCardFallbackLogo"))
+                    originalPic != null && !originalFailed -> {
+                        if (originalIsLandscape == false) {
+                            Box(Modifier.fillMaxSize().testTag("homeChannelCardBlurredBackdrop")) {
+                                val blurred = adaptiveBackdrop?.blurredImage
+                                if (blurred != null) {
+                                    Image(
+                                        bitmap = blurred,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        filterQuality = FilterQuality.Medium,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Box(
+                                        Modifier
+                                            .fillMaxSize()
+                                            .background(Brush.linearGradient(adaptiveBackdrop?.gradientColors ?: HomeArtworkBlur.DEFAULT_GRADIENT)),
+                                    )
+                                }
+                                Box(Modifier.fillMaxSize().background(Color(0x66000000)))
+                            }
+                        }
+                        coil.compose.AsyncImage(
+                            model = originalPic,
+                            contentDescription = null,
+                            contentScale = if (originalIsLandscape == true) ContentScale.Crop else HOME_CHANNEL_ART_CONTENT_SCALE,
+                            alignment = Alignment.Center,
+                            onSuccess = { state ->
+                                val d = state.result.drawable
+                                val w = d.intrinsicWidth
+                                val h = d.intrinsicHeight
+                                val landscape = if (w > 0 && h > 0) {
+                                    artworkRepo?.recordAspect(originalPic, w, h) ?: isSuitablyLandscape(w, h)
+                                } else {
+                                    false
+                                }
+                                originalIsLandscape = landscape
+                                if (!landscape) {
+                                    drawableForBlur = d
+                                }
+                            },
+                            onError = {
+                                artworkRepo?.markImageFailed(originalPic)
+                                originalFailed = true
+                            },
+                            modifier = Modifier.fillMaxSize().testTag("homeChannelCardProgrammeArt"),
+                        )
+                        ChannelCardCornerLogo(ch, logoSource, Modifier.align(Alignment.TopStart))
+                    }
+                    else -> {
+                        ChannelLogo(ch, logoSource, Modifier.fillMaxSize().padding(18.dp).testTag("homeChannelCardFallbackLogo"))
+                    }
                 }
             }
             Text(p?.title ?: name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
@@ -1009,5 +1108,24 @@ internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name:
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ChannelCardCornerLogo(
+    ch: ChannelEntity,
+    logoSource: List<com.matflixtv.app.data.settings.LogoKind>,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier
+            .padding(6.dp)
+            .size(width = 44.dp, height = 26.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0x99000000))
+            .padding(3.dp)
+            .testTag("homeChannelCardCornerLogo"),
+    ) {
+        ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
     }
 }

@@ -180,21 +180,31 @@ class StremioSearchRepository(
 
     /**
      * Queries Cinemeta and compatible installed search add-ons for every active linked Stremio provider.
+     * [kinds] restricts both queried catalogues and returned sections (e.g. `setOf(Kind.MOVIE)` for
+     * Search All Movies, `setOf(Kind.SERIES)` for Search All Series, or both for Global Search).
      * Returns [StremioSearchResults.EMPTY] when no Stremio provider is linked/enabled or [query] has fewer
      * than [STREMIO_SEARCH_MIN_CHARS] trimmed characters.
      */
-    suspend fun search(query: String, activeProviderId: Long?, cap: Int = 50): StremioSearchResults {
+    suspend fun search(
+        query: String,
+        activeProviderId: Long?,
+        cap: Int = 50,
+        kinds: Set<Kind> = ALL_VOD_KINDS,
+    ): StremioSearchResults {
         val trimmed = query.trim()
-        if (trimmed.length < STREMIO_SEARCH_MIN_CHARS) return StremioSearchResults.EMPTY
+        val effectiveKinds = kinds.filter { it == Kind.MOVIE || it == Kind.SERIES }.toSet()
+        if (trimmed.length < STREMIO_SEARCH_MIN_CHARS || effectiveKinds.isEmpty()) return StremioSearchResults.EMPTY
 
         val providers = activeStremioProviders(db.providerDao().all(), activeProviderId)
+            .filter { p -> effectiveKinds.any { k -> p.loads(k) } }
         if (providers.isEmpty()) {
-            clearCache()
+            if (effectiveKinds == ALL_VOD_KINDS) clearCache()
             return StremioSearchResults.EMPTY
         }
 
         val fingerprint = providers.joinToString("|") { "${it.id}:${it.contentOff}:${it.password.hashCode()}" }
-        val cacheKey = "$fingerprint::${trimmed.lowercase(Locale.ROOT)}::$cap"
+        val kindsKey = effectiveKinds.map { it.name }.sorted().joinToString(",")
+        val cacheKey = "$fingerprint::$kindsKey::${trimmed.lowercase(Locale.ROOT)}::$cap"
         val tNow = now()
         synchronized(cacheLock) {
             resultCache[cacheKey]?.takeIf { tNow - it.fetchedAt <= resultCacheTtlMs }?.let { return it.results }
@@ -203,15 +213,23 @@ class StremioSearchRepository(
         val encoded = encodeStremioSearchSegment(trimmed)
         val rawHits = coroutineScope {
             providers.map { provider ->
-                async { searchProvider(provider, encoded) }
+                async { searchProvider(provider, encoded, effectiveKinds) }
             }.awaitAll().flatten()
         }
 
-        val dedupedMovies = deduplicateStremioHits(rawHits.filter { it.kind == Kind.MOVIE })
-        val dedupedSeries = deduplicateStremioHits(rawHits.filter { it.kind == Kind.SERIES })
+        val dedupedMovies = if (Kind.MOVIE in effectiveKinds) {
+            deduplicateStremioHits(rawHits.filter { it.kind == Kind.MOVIE })
+        } else {
+            emptyList()
+        }
+        val dedupedSeries = if (Kind.SERIES in effectiveKinds) {
+            deduplicateStremioHits(rawHits.filter { it.kind == Kind.SERIES })
+        } else {
+            emptyList()
+        }
 
-        val movieItems = toVodItems(Kind.MOVIE, dedupedMovies.take(cap))
-        val seriesItems = toVodItems(Kind.SERIES, dedupedSeries.take(cap))
+        val movieItems = if (dedupedMovies.isNotEmpty()) toVodItems(Kind.MOVIE, dedupedMovies.take(cap)) else emptyList()
+        val seriesItems = if (dedupedSeries.isNotEmpty()) toVodItems(Kind.SERIES, dedupedSeries.take(cap)) else emptyList()
         val results = StremioSearchResults(
             movies = Section(movieItems, dedupedMovies.size),
             series = Section(seriesItems, dedupedSeries.size),
@@ -223,10 +241,14 @@ class StremioSearchRepository(
         return results
     }
 
-    private suspend fun searchProvider(provider: ProviderEntity, encodedQuery: String): List<StremioSearchHit> {
+    private suspend fun searchProvider(
+        provider: ProviderEntity,
+        encodedQuery: String,
+        kinds: Set<Kind>,
+    ): List<StremioSearchHit> {
         val authKey = provider.password?.takeIf { it.isNotBlank() } ?: return emptyList()
-        val wantMovie = provider.loads(Kind.MOVIE)
-        val wantSeries = provider.loads(Kind.SERIES)
+        val wantMovie = Kind.MOVIE in kinds && provider.loads(Kind.MOVIE)
+        val wantSeries = Kind.SERIES in kinds && provider.loads(Kind.SERIES)
         if (!wantMovie && !wantSeries) return emptyList()
 
         val addons = loadSearchAddons(authKey)
@@ -440,5 +462,6 @@ class StremioSearchRepository(
 
     companion object {
         private const val TAG = "StremioSearch"
+        val ALL_VOD_KINDS: Set<Kind> = setOf(Kind.MOVIE, Kind.SERIES)
     }
 }

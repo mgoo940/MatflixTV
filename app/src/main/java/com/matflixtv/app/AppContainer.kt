@@ -136,6 +136,24 @@ class AppContainer(context: Context) {
             scope = background,
         )
     }
+    val homeEpgArtwork: com.matflixtv.app.data.epg.HomeEpgArtworkRepository by lazy {
+        com.matflixtv.app.data.epg.HomeEpgArtworkRepository(
+            http = http,
+            json = json,
+            scope = background,
+            betterPostersBackground = betterPosters::resolveBackground,
+            tmdbClient = tmdbClient,
+            tmdbConfig = { settings.settings.first().let { it.tmdbOn to it.tmdbKey } },
+            extraMetaAddons = {
+                db.providerDao().all()
+                    .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
+                    .flatMap { prov ->
+                        runCatching { stremioAuth.addons(prov.password.orEmpty()) }.getOrDefault(emptyList())
+                    }
+                    .distinctBy { it.base.lowercase() }
+            },
+        )
+    }
     // After [settings]: started any earlier, it could run before that field is set (a crash at app start).
     init { background.launch { settings.settings.collect { com.matflixtv.app.data.epg.guideWorkHigh = it.updateSpeed == com.matflixtv.app.data.settings.UpdateSpeed.HIGH } } }
     val parental by lazy { com.matflixtv.app.data.parental.ParentalGate(settings) }
@@ -177,6 +195,9 @@ class AppContainer(context: Context) {
     val search: com.matflixtv.app.data.search.SearchRepository by lazy { com.matflixtv.app.data.search.SearchRepository(db) }
     val stremioSearch: com.matflixtv.app.data.search.StremioSearchRepository by lazy {
         com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json)
+    }
+    val unifiedVodSources: com.matflixtv.app.data.search.UnifiedVodSourceRegistry by lazy {
+        com.matflixtv.app.data.search.UnifiedVodSourceRegistry()
     }
 
     private val player = lazy {

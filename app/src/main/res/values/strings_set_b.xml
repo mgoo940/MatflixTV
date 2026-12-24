@@ -608,6 +608,8 @@
     <!-- v1.3.1 Selective Upstream Features -->
     <string name="set_b_vod_remove_prefixes">Remove Title Prefixes</string>
     <string name="set_b_vod_remove_prefixes_expl">Hide common provider, country and language prefixes (such as EN -, UK | or TOP -) from movie and series titles on screen. Keeps 4K, HDR and edition labels intact.</string>
+    <string name="set_b_vod_merge_stremio_search">Merge IPTV &amp; Stremio Search Results</string>
+    <string name="set_b_vod_merge_stremio_search_expl">Combine matching IPTV and Stremio titles into a single search result, prioritising MatflixTV and allowing alternative playback sources to be selected.</string>
     <string name="set_b_backup_include_creds">Include Playlist Login Details</string>
     <string name="set_b_backup_include_creds_expl">Include playlist usernames and passwords in this manual backup file. Warning: login details are stored in plain text inside the backup file — only enable if you keep the file private. Never included in automatic backups.</string>
     <string name="set_b_media_server_update_start">Update Media Servers on App Start</string>

@@ -452,6 +452,8 @@ data class AppSettings(
     val vodRecentlyAdded: Boolean = false,
     /** Movies & Series › Remove title prefixes: strips recognised provider/country/language prefixes for display only. */
     val removeVodTitlePrefixes: Boolean = false,
+    /** Movies & Series › Merge IPTV & Stremio Search Results: combines matching IPTV and Stremio search titles into one card, prioritising MatflixTV. */
+    val mergeIptvStremioSearch: Boolean = true,
     /** Movies & Series: this week's trending titles on TMDB that the playlists have (needs a TMDB key). */
     val vodTrending: Boolean = true,
     /** Movies & Series: genre categories filled from TMDB (needs a TMDB key). */

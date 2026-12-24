@@ -149,6 +149,88 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         c.stremioSearch.search(q, c.providerRepository.activeProviderId.first())
     }.stateIn(viewModelScope, SharingStarted.Eagerly, StremioSearchState.INACTIVE)
 
+    /** Settings › Movies & Series › Merge IPTV & Stremio Search Results (default true). */
+    val mergeSearch: StateFlow<Boolean> = c.settings.settings
+        .map { it.mergeIptvStremioSearch }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings().mergeIptvStremioSearch)
+
+    private val providersById: StateFlow<Map<Long, com.matflixtv.app.data.db.ProviderEntity>> = c.db.providerDao().observeAll()
+        .map { list -> list.associateBy { it.id } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /**
+     * Effective Movies/Series sections for Global Search.
+     * - When [mergeSearch] is enabled: merges IPTV and Stremio results into [movies] and [series]
+     *   (prioritising IPTV, preserving playlist titles, deduplicating IPTV variants, and registering
+     *   unified playback sources), leaving [stremioMovies] and [stremioSeries] empty.
+     * - When [mergeSearch] is disabled: keeps IPTV/local results in [movies]/[series] and Stremio
+     *   results in separate [stremioMovies]/[stremioSeries] sections.
+     */
+    data class VodDisplaySections(
+        val movies: Section<VodItem> = Section(emptyList(), 0),
+        val series: Section<VodItem> = Section(emptyList(), 0),
+        val stremioMovies: Section<VodItem> = Section(emptyList(), 0),
+        val stremioSeries: Section<VodItem> = Section(emptyList(), 0),
+        val merged: Boolean = true,
+        val showSeparateStremio: Boolean = false,
+    )
+
+    val vodDisplay: StateFlow<VodDisplaySections> = combine(results, stremio, mergeSearch, providersById) { r, st, merge, providers ->
+        if (r == null) return@combine VodDisplaySections(merged = merge)
+        val types = providers.mapValues { it.value.type }
+        val names = providers.mapValues { it.value.name }
+        if (merge) {
+            val mergedMovies = com.matflixtv.app.data.search.mergeUnifiedVodResults(
+                localItems = r.movies.items,
+                stremioItems = if (st.active) st.movies.items else emptyList(),
+                providerTypes = types,
+                providerNames = names,
+                imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
+            )
+            val mergedSeries = com.matflixtv.app.data.search.mergeUnifiedVodResults(
+                localItems = r.series.items,
+                stremioItems = if (st.active) st.series.items else emptyList(),
+                providerTypes = types,
+                providerNames = names,
+                imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
+            )
+            c.unifiedVodSources.registerAll(mergedMovies.groupsByKey)
+            c.unifiedVodSources.registerAll(mergedSeries.groupsByKey)
+            VodDisplaySections(
+                movies = mergedMovies.section,
+                series = mergedSeries.section,
+                merged = true,
+                showSeparateStremio = false,
+            )
+        } else {
+            val (localStremioMovies, iptvMovies) = r.movies.items.partition { types[it.providerId] == com.matflixtv.app.data.db.ProviderType.STREMIO }
+            val (localStremioSeries, iptvSeries) = r.series.items.partition { types[it.providerId] == com.matflixtv.app.data.db.ProviderType.STREMIO }
+            val combinedStremioMovies = combineSeparateStremio(localStremioMovies, if (st.active) st.movies.items else emptyList())
+            val combinedStremioSeries = combineSeparateStremio(localStremioSeries, if (st.active) st.series.items else emptyList())
+            VodDisplaySections(
+                movies = Section(iptvMovies, maxOf(iptvMovies.size, r.movies.total - localStremioMovies.size)),
+                series = Section(iptvSeries, maxOf(iptvSeries.size, r.series.total - localStremioSeries.size)),
+                stremioMovies = Section(combinedStremioMovies, maxOf(combinedStremioMovies.size, st.movies.total)),
+                stremioSeries = Section(combinedStremioSeries, maxOf(combinedStremioSeries.size, st.series.total)),
+                merged = false,
+                showSeparateStremio = st.active || combinedStremioMovies.isNotEmpty() || combinedStremioSeries.isNotEmpty(),
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, VodDisplaySections())
+
+    private fun combineSeparateStremio(local: List<VodItem>, remote: List<VodItem>): List<VodItem> {
+        if (local.isEmpty()) return remote
+        if (remote.isEmpty()) return local
+        val seen = HashSet<String>(local.size + remote.size)
+        val out = ArrayList<VodItem>(local.size + remote.size)
+        fun key(v: VodItem): String =
+            com.matflixtv.app.data.addons.TitleMatcher.extractImdbId(v.remoteId)?.let { "imdb:$it" } ?: "rid:${v.remoteId.lowercase()}"
+        for (v in local) if (seen.add(key(v))) out += v
+        for (v in remote) if (seen.add(key(v))) out += v
+        return out
+    }
+
     /** Guide (EPG) matches, split at midnight: airing or starting today, and later. Its own flow, so the slower guide never holds up the rest. */
     val guide: StateFlow<GuideResults?> = searchFlow(query, c.search.version) { q ->
         val p = c.providerRepository.activeProviderId.first() ?: return@searchFlow GuideResults.EMPTY

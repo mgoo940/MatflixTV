@@ -102,6 +102,7 @@ fun SearchScreen(
     val query by vm.query.collectAsState()
     val results by vm.results.collectAsState()
     val stremio by vm.stremio.collectAsState()
+    val vodDisplay by vm.vodDisplay.collectAsState()
     val guide by vm.guide.collectAsState()
     val pastHits by vm.past.collectAsState()
     val playlistNames by vm.playlistNames.collectAsState()
@@ -188,12 +189,16 @@ fun SearchScreen(
         val from: (VodItem) -> String? = if (manyVod) { v -> playlistNames[v.providerId] } else { _ -> null }
         val chFrom: (ChannelEntity) -> String? = if (manyVod) { ch -> playlistNames[ch.providerId] } else { _ -> null }
         val chName = { ch: ChannelEntity -> ch.displayName(strip).let { n -> chFrom(ch)?.let { "$n  ·  $it" } ?: n } }
+        val moviesSection = vodDisplay.movies
+        val seriesSection = vodDisplay.series
+        val separateStremio = vodDisplay.showSeparateStremio
+        val mergedStremioLoading = vodDisplay.merged && stremio.active && stremio.loading
         val firstSection = listOf(
             0 to r.channels.items,
-            1 to r.movies.items,
-            2 to r.series.items,
-            6 to (if (stremio.active) stremio.movies.items else emptyList()),
-            7 to (if (stremio.active) stremio.series.items else emptyList()),
+            1 to moviesSection.items,
+            2 to seriesSection.items,
+            6 to (if (separateStremio) vodDisplay.stremioMovies.items else emptyList()),
+            7 to (if (separateStremio) vodDisplay.stremioSeries.items else emptyList()),
             3 to g.today.items,
             4 to g.later.items,
             5 to past.items,
@@ -205,31 +210,31 @@ fun SearchScreen(
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val showStremioMovies = stremio.active && (stremio.loading || stremio.movies.items.isNotEmpty())
+                val showStremioMovies = separateStremio && (stremio.loading || vodDisplay.stremioMovies.items.isNotEmpty())
                 Column(if (showStremioMovies) Modifier.weight(1f) else Modifier) {
-                    ResultList(R.string.vod_search_movies, r.movies, 1, returnTo, back, firstResult.takeIf { firstSection == 1 }, textColor) { i, v, m ->
+                    ResultList(R.string.vod_search_movies, moviesSection, 1, returnTo, back, firstResult.takeIf { firstSection == 1 }, textColor, loading = mergedStremioLoading, itemKey = { _, v -> v.id }) { i, v, m ->
                         val t = com.matflixtv.app.ui.displayTitleOf(v)
                         val name = from(v)?.let { "$t  ·  $it" } ?: t
                         ListBar(name, m, vod = true) { vm.returnTo = 1 to i; onOpen(v) }
                     }
                 }
                 if (showStremioMovies) Column(Modifier.weight(1f).testTag("search_stremio_movies_row")) {
-                    ResultList(R.string.vod_search_stremio_movies, stremio.movies, 6, returnTo, back, firstResult.takeIf { firstSection == 6 }, textColor, loading = stremio.loading) { i, v, m ->
+                    ResultList(R.string.vod_search_stremio_movies, vodDisplay.stremioMovies, 6, returnTo, back, firstResult.takeIf { firstSection == 6 }, textColor, loading = stremio.loading, itemKey = { _, v -> v.id }) { i, v, m ->
                         ListBar(com.matflixtv.app.ui.displayTitleOf(v), m, vod = true) { vm.returnTo = 6 to i; onOpen(v) }
                     }
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val showStremioSeries = stremio.active && (stremio.loading || stremio.series.items.isNotEmpty())
+                val showStremioSeries = separateStremio && (stremio.loading || vodDisplay.stremioSeries.items.isNotEmpty())
                 Column(if (showStremioSeries) Modifier.weight(1f) else Modifier) {
-                    ResultList(R.string.vod_search_series, r.series, 2, returnTo, back, firstResult.takeIf { firstSection == 2 }, textColor) { i, v, m ->
+                    ResultList(R.string.vod_search_series, seriesSection, 2, returnTo, back, firstResult.takeIf { firstSection == 2 }, textColor, loading = mergedStremioLoading, itemKey = { _, v -> v.id }) { i, v, m ->
                         val t = com.matflixtv.app.ui.displayTitleOf(v)
                         val name = from(v)?.let { "$t  ·  $it" } ?: t
                         ListBar(name, m, vod = true) { vm.returnTo = 2 to i; onOpen(v) }
                     }
                 }
                 if (showStremioSeries) Column(Modifier.weight(1f).testTag("search_stremio_series_row")) {
-                    ResultList(R.string.vod_search_stremio_series, stremio.series, 7, returnTo, back, firstResult.takeIf { firstSection == 7 }, textColor, loading = stremio.loading) { i, v, m ->
+                    ResultList(R.string.vod_search_stremio_series, vodDisplay.stremioSeries, 7, returnTo, back, firstResult.takeIf { firstSection == 7 }, textColor, loading = stremio.loading, itemKey = { _, v -> v.id }) { i, v, m ->
                         ListBar(com.matflixtv.app.ui.displayTitleOf(v), m, vod = true) { vm.returnTo = 7 to i; onOpen(v) }
                     }
                 }
@@ -245,30 +250,54 @@ fun SearchScreen(
             ResultRow(R.string.vod_search_channels, R.string.vod_search_no_channels, r.channels, 0, returnTo, back, firstResult.takeIf { firstSection == 0 }) { i, ch, m ->
                 ChannelTile(ch, ch.displayName(strip), logos, m.channelMenu(ch), source = chFrom(ch)) { vm.returnTo = 0 to i; onChannel(ch) }
             }
-            ResultRow(R.string.vod_search_movies, R.string.vod_search_no_movies, r.movies, 1, returnTo, back, firstResult.takeIf { firstSection == 1 }) { i, item, m -> Poster(item, m, caption = true, source = from(item), onFocused = {}) { vm.returnTo = 1 to i; onOpen(item) } }
-            ResultRow(R.string.vod_search_series, R.string.vod_search_no_series, r.series, 2, returnTo, back, firstResult.takeIf { firstSection == 2 }) { i, item, m -> Poster(item, m, caption = true, source = from(item), onFocused = {}) { vm.returnTo = 2 to i; onOpen(item) } }
-            if (stremio.active) {
+            ResultRow(
+                title = R.string.vod_search_movies,
+                none = R.string.vod_search_no_movies,
+                s = moviesSection,
+                section = 1,
+                returnTo = returnTo,
+                back = back,
+                first = firstResult.takeIf { firstSection == 1 },
+                loading = mergedStremioLoading,
+                rowTag = "search_movies_row",
+                itemKey = { _, v -> v.id },
+            ) { i, item, m -> Poster(item, m, caption = true, source = from(item), onFocused = {}) { vm.returnTo = 1 to i; onOpen(item) } }
+            ResultRow(
+                title = R.string.vod_search_series,
+                none = R.string.vod_search_no_series,
+                s = seriesSection,
+                section = 2,
+                returnTo = returnTo,
+                back = back,
+                first = firstResult.takeIf { firstSection == 2 },
+                loading = mergedStremioLoading,
+                rowTag = "search_series_row",
+                itemKey = { _, v -> v.id },
+            ) { i, item, m -> Poster(item, m, caption = true, source = from(item), onFocused = {}) { vm.returnTo = 2 to i; onOpen(item) } }
+            if (separateStremio) {
                 ResultRow(
                     title = R.string.vod_search_stremio_movies,
                     none = R.string.vod_search_no_stremio_movies,
-                    s = stremio.movies,
+                    s = vodDisplay.stremioMovies,
                     section = 6,
                     returnTo = returnTo,
                     back = back,
                     first = firstResult.takeIf { firstSection == 6 },
                     loading = stremio.loading,
                     rowTag = "search_stremio_movies_row",
+                    itemKey = { _, v -> v.id },
                 ) { i, item, m -> Poster(item, m, caption = true, source = null, onFocused = {}) { vm.returnTo = 6 to i; onOpen(item) } }
                 ResultRow(
                     title = R.string.vod_search_stremio_series,
                     none = R.string.vod_search_no_stremio_series,
-                    s = stremio.series,
+                    s = vodDisplay.stremioSeries,
                     section = 7,
                     returnTo = returnTo,
                     back = back,
                     first = firstResult.takeIf { firstSection == 7 },
                     loading = stremio.loading,
                     rowTag = "search_stremio_series_row",
+                    itemKey = { _, v -> v.id },
                 ) { i, item, m -> Poster(item, m, caption = true, source = null, onFocused = {}) { vm.returnTo = 7 to i; onOpen(item) } }
             }
             // TV guide: what airs today on one row, later days on the next.
@@ -290,7 +319,7 @@ fun SearchScreen(
 @Composable
 private fun <T> ResultRow(
     @StringRes title: Int, @StringRes none: Int, s: Section<T>, section: Int, returnTo: Pair<Int, Int>?, back: FocusRequester, first: FocusRequester?,
-    loading: Boolean = false, rowTag: String? = null,
+    loading: Boolean = false, rowTag: String? = null, itemKey: ((Int, T) -> Any)? = null,
     tile: @Composable (Int, T, Modifier) -> Unit,
 ) {
     val heading = if (loading && s.items.isEmpty()) {
@@ -303,7 +332,13 @@ private fun <T> ResultRow(
         modifier = if (rowTag != null) Modifier.testTag(rowTag) else Modifier,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(heading, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(heading, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+            if (loading && s.items.isNotEmpty()) {
+                com.matflixtv.app.ui.Spinner(size = 12.dp)
+                Text(stringResource(R.string.vod_search_stremio_searching), fontSize = 11.sp, color = LocalTheme.current.colors.muted)
+            }
+        }
         if (s.items.isEmpty()) {
             if (loading) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -317,7 +352,7 @@ private fun <T> ResultRow(
             val start = returnTo?.takeIf { it.first == section }?.second?.coerceIn(0, s.items.size - 1)
             val state = rememberLazyListState(initialFirstVisibleItemIndex = start ?: 0)
             LazyRow(state = state, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                itemsIndexed(s.items) { i, item ->
+                itemsIndexed(s.items, key = itemKey) { i, item ->
                     val m = if (i == start) Modifier.focusRequester(back) else Modifier
                     tile(i, item, if (i == 0 && first != null) m.focusRequester(first) else m)
                 }
@@ -375,7 +410,7 @@ private fun ProgrammeTile(h: com.matflixtv.app.data.search.GuideHit, channel: St
 @Composable
 private fun <T> ResultList(
     @StringRes title: Int, s: Section<T>, section: Int, returnTo: Pair<Int, Int>?, back: FocusRequester, first: FocusRequester?,
-    textColor: Color, loading: Boolean = false, bar: @Composable (Int, T, Modifier) -> Unit,
+    textColor: Color, loading: Boolean = false, itemKey: ((Int, T) -> Any)? = null, bar: @Composable (Int, T, Modifier) -> Unit,
 ) {
     val heading = if (loading && s.items.isEmpty()) {
         stringResource(title).uppercase()
@@ -395,7 +430,7 @@ private fun <T> ResultList(
     val start = returnTo?.takeIf { it.first == section }?.second?.coerceIn(0, s.items.size - 1)
     val state = rememberLazyListState(initialFirstVisibleItemIndex = start ?: 0)
     LazyColumn(state = state, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        itemsIndexed(s.items) { i, item ->
+        itemsIndexed(s.items, key = itemKey) { i, item ->
             val m = if (i == start) Modifier.focusRequester(back) else Modifier
             bar(i, item, if (i == 0 && first != null) m.focusRequester(first) else m)
         }

@@ -263,6 +263,46 @@ class BetterPostersRepository(
         pruneFailedImages()
     }
 
+    /**
+     * Returns an already-resolved IMDb ID from the local cache (or directly from [remoteId]/[name])
+     * without triggering any network request. Used by unified IPTV/Stremio search matching.
+     */
+    fun cachedImdbId(kind: Kind, remoteId: String, name: String, year: Int?): String? {
+        val parsed = TitleMatcher.parse(name, year, remoteId)
+        if (parsed.directImdbId != null) return parsed.directImdbId
+        val matchKey = TitleMatcher.matchKey(kind, parsed)
+        return when (val cached = readImdbCache(matchKey)) {
+            is CacheLookup.Hit -> cached.value
+            else -> null
+        }
+    }
+
+    /**
+     * Checks whether the currently active BetterPosters add-on exposes a landscape `background`
+     * image for [imdbId]. Gracefully returns `null` when BetterPosters is inactive or does not
+     * provide landscape/background artwork (never forces a portrait poster into landscape slots).
+     */
+    suspend fun resolveBackground(kind: Kind, imdbId: String): String? {
+        val current = _state.value
+        val addon = activeAddon ?: return null
+        if (!current.active) return null
+        if (!canServe(addon, kind, imdbId)) return null
+        val type = stremioType(kind)
+        if (!addon.serves("meta", type, imdbId)) return null
+        return try {
+            networkPermits.withPermit {
+                val root = fetchJson("${addon.base}/meta/$type/${encodePathSegment(imdbId)}.json")
+                val meta = (root as? JsonObject)?.get("meta") as? JsonObject
+                val bg = (meta?.str("background") ?: (root as? JsonObject)?.str("background"))?.trim()
+                bg?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     internal fun inFlightCount(): Int = synchronized(inFlightLock) { inFlight.size }
 
     private suspend fun awaitAndRelease(key: String, entry: InFlight): String? {
