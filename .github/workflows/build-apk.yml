@@ -97,8 +97,8 @@ jobs:
               mode="persistent_release"
               gradle_task=":app:assembleRelease"
               apk_source="app/build/outputs/apk/release/app-release.apk"
-              apk_name="Matflix-TV-Signed.apk"
-              artifact_name="Matflix-TV-Signed-APK"
+              apk_name="Matflix-TV.apk"
+              artifact_name="Matflix-TV-APK"
             fi
           else
             if [ "$REQUESTED_TYPE" = "release" ] || [ "$REQUESTED_TYPE" = "tvTest" ]; then
