@@ -10,18 +10,18 @@ plugins {
 }
 
 android {
-    namespace = "org.imdtv.iptvtv"
+    namespace = "com.matflixtv.app"
     compileSdk = 35
     // Two newer libraries each carry this OSGi manifest: unused at runtime.
     packaging { resources.excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF" }
 
     defaultConfig {
-        applicationId = "org.imdtv.iptvtv"
+        applicationId = "com.matflixtv.app"
         // 25: Fire Stick 4K 1st gen (Fire OS 6 = Android 7.1) said "problem parsing the package" at 26 (#30).
         minSdk = 25
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.3.0"
+        versionCode = 28
+        versionName = "1.3.1"
     }
 
     // Release key, kept outside the repo: ~/.config/iptv-tv/keystore.properties (storeFile, storePassword, keyAlias,

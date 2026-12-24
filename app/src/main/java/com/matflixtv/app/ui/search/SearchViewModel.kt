@@ -1,0 +1,115 @@
+package com.matflixtv.app.ui.search
+
+import com.matflixtv.app.data.model.Kind
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import com.matflixtv.app.IptvApp
+import com.matflixtv.app.data.catalogue.parseStripList
+import com.matflixtv.app.data.search.SearchResults
+import com.matflixtv.app.data.search.GuideHit
+import com.matflixtv.app.data.search.Section
+import com.matflixtv.app.data.search.queryWords
+import com.matflixtv.app.data.settings.AppSettings
+import com.matflixtv.app.data.settings.LogoKind
+
+/**
+ * Results after a 300 ms typing pause; a newer query cancels the running one. Blank = null at once, no search.
+ * A [version] change (catalogue write: hide, rename, sync) re-runs the same query so shown results never go stale.
+ */
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+fun <T> searchFlow(query: Flow<String>, version: Flow<Long> = kotlinx.coroutines.flow.flowOf(0L), search: suspend (String) -> T): Flow<T?> =
+    query.debounce { if (queryWords(it).isEmpty()) 0L else 300L }
+        .distinctUntilChanged()
+        .combine(version) { q, v -> q to v }
+        .distinctUntilChanged()
+        .mapLatest { (q, _) -> if (queryWords(q).isEmpty()) null else search(q) }
+
+data class GuideResults(val today: Section<GuideHit>, val later: Section<GuideHit>) {
+    companion object { val EMPTY = GuideResults(Section(emptyList(), 0), Section(emptyList(), 0)) }
+}
+
+/** [hits] (soonest first) split at the end of [now]'s day, at most [cap] shown in each. */
+fun guideResults(hits: List<GuideHit>, now: Long, cap: Int = 50): GuideResults {
+    val midnight = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault()).toLocalDate().plusDays(1)
+        .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    val (today, later) = hits.partition { it.p.start < midnight }
+    return GuideResults(Section(today.take(cap), today.size), Section(later.take(cap), later.size))
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SearchViewModel(app: Application) : AndroidViewModel(app) {
+    private val c = (app as IptvApp).container
+    /** #222: playlist names, for the line under a movie or series when the results come from more than one playlist. */
+    val playlistNames: StateFlow<Map<Long, String>> = c.db.providerDao().observeAll().map { l -> l.associate { it.id to it.name } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    /** #222: more than one playlist in use, so each result says which it's from (user, 18 Dec: always, not only when results mix). */
+    val manyVod: StateFlow<Boolean> = c.providerRepository.activeProviderId.combine(c.db.providerDao().observeAll()) { p, _ -> p }
+        .mapLatest { p -> p != null && Kind.entries.flatMap { k -> c.providerRepository.inUse(p, k) }.distinct().size > 1 }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val query = MutableStateFlow("")
+
+    /** null = nothing searched. */
+    val results: StateFlow<SearchResults?> = searchFlow(query, c.search.version) { q ->
+        val p = c.providerRepository.activeProviderId.first() ?: return@searchFlow SearchResults.EMPTY
+        val strip = com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(p)?.nameStrip, c.settings.settings.first().removeNameSymbols, c.settings.settings.first().capitaliseNames)
+        // Every playlist in use (user, 18 Dec), each result with its playlist's name. shortcut: the active playlist's name
+        // clean-up applies to all of them; use each one's own if another playlist's names look wrong.
+        c.search.universal(p, strip, q, vod = { k -> c.providerRepository.inUse(p, k) }, live = true)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Guide (EPG) matches, split at midnight: airing or starting today, and later. Its own flow, so the slower guide never holds up the rest. */
+    val guide: StateFlow<GuideResults?> = searchFlow(query, c.search.version) { q ->
+        val p = c.providerRepository.activeProviderId.first() ?: return@searchFlow GuideResults.EMPTY
+        val strip = com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(p)?.nameStrip, c.settings.settings.first().removeNameSymbols, c.settings.settings.first().capitaliseNames)
+        val now = System.currentTimeMillis()
+        guideResults(c.providerRepository.inUse(p, Kind.LIVE).flatMap { c.search.guide(it, strip, q, now) }.sortedBy { it.p.start }, now)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Catch-up matches (#75), newest first; empty with catch-up off. */
+    val past: StateFlow<Section<GuideHit>?> = searchFlow(query, c.search.version) { q ->
+        val p = c.providerRepository.activeProviderId.first()
+        val s = c.settings.settings.first()
+        if (p == null || !s.catchUpOn) return@searchFlow Section(emptyList(), 0)
+        val strip = com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(p)?.nameStrip, s.removeNameSymbols, s.capitaliseNames)
+        c.search.past(p, strip, q, System.currentTimeMillis()).let { Section(it.take(50), it.size) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val logoSource: StateFlow<List<LogoKind>> = c.settings.settings.map { it.logoOrder }.distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings().logoOrder)
+
+    // Observed, so tiles follow an edit of Channel name clean-up while this (activity-long) VM lives.
+    val strip: StateFlow<List<String>> = c.providerRepository.activeProviderId
+        .flatMapLatest { p -> p?.let { c.db.providerDao().observe(it) } ?: kotlinx.coroutines.flow.flowOf(null) }
+        .combine(c.settings.settings.map { it.removeNameSymbols to it.capitaliseNames }.distinctUntilChanged()) { p, (sym, caps) -> com.matflixtv.app.data.catalogue.channelStrip(p?.nameStrip, sym, caps) }.distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Builds the name indexes while the user starts typing (the first build takes seconds on a Chromecast). */
+    fun warm() {
+        viewModelScope.launch {
+            val p = c.providerRepository.activeProviderId.first() ?: return@launch
+            val strip = com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(p)?.nameStrip, c.settings.settings.first().removeNameSymbols, c.settings.settings.first().capitaliseNames)
+            c.search.warm(p, strip)
+            listOf(Kind.MOVIE, Kind.SERIES).forEach { k -> c.providerRepository.inUse(p, k).drop(1).forEach { c.search.warm(it, strip, listOf(k)) } }
+        }
+    }
+
+    /** The result opened last (section 0–5, index), focused again on return from full screen or detail; null = a fresh visit. */
+    var returnTo: Pair<Int, Int>? = null
+}

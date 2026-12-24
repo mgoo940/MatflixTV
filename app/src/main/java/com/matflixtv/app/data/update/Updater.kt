@@ -1,0 +1,382 @@
+package com.matflixtv.app.data.update
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.os.Build
+import android.util.Log
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import com.matflixtv.app.BuildConfig
+import com.matflixtv.app.IptvApp
+import com.matflixtv.app.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.IOException
+
+const val MATFLIX_GITHUB_OWNER = "mgoo940"
+const val MATFLIX_GITHUB_REPO = "MatflixTV"
+const val MATFLIX_RELEASES_URL = "https://api.github.com/repos/$MATFLIX_GITHUB_OWNER/$MATFLIX_GITHUB_REPO/releases"
+const val MATFLIX_APK_NAME = "Matflix-TV.apk"
+private const val CHECK_EVERY_MS = 60 * 60 * 1000L
+private const val LATER_MS = 24 * 60 * 60 * 1000L
+
+private val PRODUCTION_TAG_REGEX = Regex("""^v?\d+(?:\.\d+){1,3}$""", RegexOption.IGNORE_CASE)
+private val NON_PRODUCTION_NAME_REGEX = Regex(
+    """(?i)(^|[^a-z0-9])(debug|tvtest|unsigned|prerelease|pre-release|alpha|beta|rc\d*|draft|test)($|[^a-z0-9])""",
+)
+
+@Serializable
+internal data class GhAsset(
+    val name: String,
+    @SerialName("browser_download_url") val url: String,
+)
+
+@Serializable
+internal data class GhRelease(
+    @SerialName("tag_name") val tag: String,
+    val name: String? = null,
+    val draft: Boolean = false,
+    val prerelease: Boolean = false,
+    val body: String? = null,
+    val assets: List<GhAsset> = emptyList(),
+)
+
+data class Update(val version: String, val apkUrl: String)
+
+enum class UpdateCheckResult {
+    UPDATE_AVAILABLE,
+    UP_TO_DATE,
+    RATE_LIMITED,
+    FAILED,
+}
+
+/** True when release tag [tag] ("v1.3.2") is a newer version than [current] ("1.3.1"). */
+fun isNewer(tag: String, current: String): Boolean {
+    fun parts(v: String) = v.trim().trimStart('v', 'V').substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+    val a = parts(tag); val b = parts(current)
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val x = a.getOrElse(i) { 0 }; val y = b.getOrElse(i) { 0 }
+        if (x != y) return x > y
+    }
+    return '-' in current && '-' !in tag // a beta ("1.3.1-beta1") is offered the finished 1.3.1
+}
+
+/**
+ * Strict URL validation for Matflix TV release APKs hosted exclusively under
+ * `https://github.com/mgoo940/MatflixTV/releases/download/<tag>/Matflix-TV.apk`.
+ */
+fun isTrustedReleaseApkUrl(url: String): Boolean {
+    val parsed = url.toHttpUrlOrNull() ?: return false
+    if (!parsed.isHttps) return false
+    if (!parsed.host.equals("github.com", ignoreCase = true)) return false
+    if (parsed.port != 443) return false
+    if (parsed.query != null || parsed.fragment != null) return false
+    val segments = parsed.pathSegments
+    if (segments.size != 6) return false
+    return segments[0] == MATFLIX_GITHUB_OWNER &&
+        segments[1] == MATFLIX_GITHUB_REPO &&
+        segments[2] == "releases" &&
+        segments[3] == "download" &&
+        segments[4].isNotBlank() &&
+        segments[4] != "." &&
+        segments[4] != ".." &&
+        segments[5] == MATFLIX_APK_NAME
+}
+
+/** True only for signed production releases (never drafts, pre-releases, debug, tvTest or unsigned builds). */
+internal fun isProductionRelease(release: GhRelease): Boolean {
+    if (release.draft || release.prerelease) return false
+    val tag = release.tag.trim()
+    if (!PRODUCTION_TAG_REGEX.matches(tag)) return false
+    val title = release.name?.trim().orEmpty()
+    if (title.isNotEmpty() && NON_PRODUCTION_NAME_REGEX.containsMatchIn(title)) return false
+    return true
+}
+
+/** Selects the highest valid production Matflix TV release newer than [currentVersion]. */
+internal fun selectLatestProductionUpdate(
+    releases: List<GhRelease>,
+    currentVersion: String,
+    urlValidator: (String) -> Boolean = ::isTrustedReleaseApkUrl,
+): Update? {
+    var bestRelease: GhRelease? = null
+    var bestAsset: GhAsset? = null
+    for (release in releases) {
+        if (!isProductionRelease(release)) continue
+        if (!isNewer(release.tag, currentVersion)) continue
+        val apk = release.assets.firstOrNull { it.name == MATFLIX_APK_NAME && urlValidator(it.url) } ?: continue
+        if (bestRelease == null || isNewer(release.tag, bestRelease.tag)) {
+            bestRelease = release
+            bestAsset = apk
+        }
+    }
+    val chosen = bestRelease ?: return null
+    val asset = bestAsset ?: return null
+    return Update(chosen.tag.trim().trimStart('v', 'V'), asset.url)
+}
+
+private class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
+/**
+ * Verified one-click updates from Matflix TV GitHub Releases (`mgoo940/MatflixTV`):
+ * downloads `Matflix-TV.apk`, verifies package ID, signing certificate SHA-256 digests, and
+ * versionCode before passing the APK to Android's PackageInstaller. Never auto-uninstalls.
+ */
+class Updater(
+    private val context: Context,
+    private val http: OkHttpClient,
+    private val json: Json,
+    private val prefs: DataStore<Preferences>,
+    private val releasesUrl: String = MATFLIX_RELEASES_URL,
+    private val currentVersion: String = BuildConfig.VERSION_NAME,
+    private val apkVerifier: ApkVerifier = AndroidApkVerifier(context),
+    private val urlValidator: (String) -> Boolean = ::isTrustedReleaseApkUrl,
+    /** Writes an automatic credential-free backup and returns its status message, before download (#195). */
+    private val backup: suspend () -> String? = { null },
+) {
+    companion object {
+        /** Enabled for verified Matflix TV releases from mgoo940/MatflixTV. */
+        const val AUTO_UPDATES_ENABLED = true
+    }
+
+    val available = MutableStateFlow<Update?>(null)
+    /** The update prompt is open. Opens by itself once per version; About › Version opens it any time. */
+    val prompt = MutableStateFlow(false)
+    /** "Downloading… 40%", "Verifying update…", "Installing…", or null when idle. */
+    val progress = MutableStateFlow<String?>(null)
+    val error = MutableStateFlow<String?>(null)
+    private val laterUntil = longPreferencesKey("update_later_until")
+    private val notesSeen = stringPreferencesKey("notes_seen")
+    @Volatile private var lastCheck = 0L
+    /** This version's release notes, shown once after an update; null when closed. */
+    val whatsNew = MutableStateFlow<String?>(null)
+
+    private fun fetchReleases(): List<GhRelease> =
+        http.newCall(
+            Request.Builder()
+                .url("$releasesUrl?per_page=20")
+                .header("Accept", "application/vnd.github+json")
+                .build(),
+        ).execute().use { r ->
+            if (r.code == 404) return emptyList()
+            if (!r.isSuccessful) throw HttpStatusException(r.code)
+            val body = r.body?.string().orEmpty()
+            if (body.isBlank()) return emptyList()
+            json.decodeFromString<List<GhRelease>>(body)
+        }
+
+    private fun fetchReleaseByTag(tag: String): GhRelease? =
+        http.newCall(
+            Request.Builder()
+                .url("$releasesUrl/tags/$tag")
+                .header("Accept", "application/vnd.github+json")
+                .build(),
+        ).execute().use { r ->
+            if (r.code == 404) return null
+            if (!r.isSuccessful) throw HttpStatusException(r.code)
+            val body = r.body?.string() ?: return null
+            json.decodeFromString<GhRelease>(body)
+        }
+
+    /** After an update (not a fresh install), fetches this version's release notes once. Offline: tries next launch. */
+    suspend fun checkWhatsNew() = withContext(Dispatchers.IO) {
+        if (!AUTO_UPDATES_ENABLED) return@withContext
+        val v = currentVersion
+        if (prefs.data.first()[notesSeen] == v) return@withContext
+        val pkg = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
+        val body = if (pkg == null || pkg.firstInstallTime == pkg.lastUpdateTime) "" else try {
+            val rel = fetchReleaseByTag("v$v")
+            if (rel != null && isProductionRelease(rel)) rel.body.orEmpty() else ""
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.i("Updater", "Release notes check failed: $e")
+            return@withContext
+        }
+        if (body.isBlank()) prefs.edit { it[notesSeen] = v } else whatsNew.value = plainNotes(body, max = Int.MAX_VALUE)
+    }
+
+    suspend fun closeWhatsNew() {
+        whatsNew.value = null
+        prefs.edit { it[notesSeen] = currentVersion }
+    }
+
+    /** Asks GitHub for the latest production Matflix TV release; returns detailed [UpdateCheckResult]. */
+    suspend fun checkResult(manual: Boolean = false): UpdateCheckResult = withContext(Dispatchers.IO) {
+        if (!AUTO_UPDATES_ENABLED) return@withContext UpdateCheckResult.UP_TO_DATE
+        if (!manual && System.currentTimeMillis() - lastCheck < CHECK_EVERY_MS) {
+            return@withContext if (available.value != null) UpdateCheckResult.UPDATE_AVAILABLE else UpdateCheckResult.UP_TO_DATE
+        }
+        val releases = try {
+            fetchReleases()
+        } catch (e: HttpStatusException) {
+            Log.i("Updater", "Update check HTTP error: ${e.code}")
+            return@withContext if (e.code == 403 || e.code == 429) UpdateCheckResult.RATE_LIMITED else UpdateCheckResult.FAILED
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.i("Updater", "Update check failed: $e")
+            return@withContext UpdateCheckResult.FAILED
+        }
+        lastCheck = System.currentTimeMillis()
+        val u = selectLatestProductionUpdate(releases, currentVersion, urlValidator)
+        available.value = u
+        if (u != null && (manual || System.currentTimeMillis() >= (prefs.data.first()[laterUntil] ?: 0L))) {
+            prompt.value = true
+        }
+        if (u != null) UpdateCheckResult.UPDATE_AVAILABLE else UpdateCheckResult.UP_TO_DATE
+    }
+
+    /** Asks GitHub for the latest release; [manual] ignores the 1-hour spacing and "Later". Returns false on failure. */
+    suspend fun check(manual: Boolean = false): Boolean = when (checkResult(manual)) {
+        UpdateCheckResult.UPDATE_AVAILABLE, UpdateCheckResult.UP_TO_DATE -> true
+        UpdateCheckResult.RATE_LIMITED, UpdateCheckResult.FAILED -> false
+    }
+
+    /** "Later" (or Back): the prompt stays closed for a day, then opens again on the next check. */
+    suspend fun later() {
+        prompt.value = false
+        prefs.edit { it[laterUntil] = System.currentTimeMillis() + LATER_MS }
+    }
+
+    suspend fun install(u: Update) = withContext(Dispatchers.IO) {
+        if (progress.value != null) return@withContext
+        error.value = null
+        if (!urlValidator(u.apkUrl)) {
+            failed(context.getString(R.string.set_b_update_bad_url))
+            return@withContext
+        }
+        val file = File(context.cacheDir, MATFLIX_APK_NAME)
+        try {
+            // #195: automatic credential-free backup before each in-app update.
+            progress.value = context.getString(R.string.set_b_backing_up)
+            val saved = try { backup() } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w("Updater", "Backup before update failed", e)
+                context.getString(R.string.set_b_backup_failed_updating)
+            }
+            if (saved != null) { progress.value = saved; kotlinx.coroutines.delay(2_500) }
+            progress.value = context.getString(R.string.set_b_downloading)
+            http.newCall(Request.Builder().url(u.apkUrl).build()).execute().use { r ->
+                if (!r.isSuccessful) throw HttpStatusException(r.code)
+                if (!r.request.url.isHttps && urlValidator === ::isTrustedReleaseApkUrl) {
+                    throw IOException(context.getString(R.string.set_b_update_bad_url))
+                }
+                val body = r.body ?: throw IOException("empty response body")
+                val total = body.contentLength()
+                body.byteStream().use { input ->
+                    file.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024); var done = 0L; var n: Int
+                        while (input.read(buf).also { n = it } >= 0) {
+                            out.write(buf, 0, n); done += n
+                            if (total > 0) progress.value = context.getString(R.string.set_b_downloading_pct, (done * 100 / total).toInt())
+                        }
+                    }
+                }
+            }
+            progress.value = context.getString(R.string.set_b_verifying)
+            when (val verification = apkVerifier.verify(file)) {
+                is ApkVerificationResult.Verified -> Unit
+                ApkVerificationResult.CorruptArchive -> {
+                    failed(context.getString(R.string.set_b_update_corrupt_apk))
+                    return@withContext
+                }
+                is ApkVerificationResult.PackageMismatch -> {
+                    Log.w("Updater", "Rejected APK with unexpected package ${verification.actualPackage} (expected ${verification.expectedPackage})")
+                    failed(context.getString(R.string.set_b_update_wrong_package))
+                    return@withContext
+                }
+                is ApkVerificationResult.VersionNotNewer -> {
+                    Log.w("Updater", "Rejected APK versionCode ${verification.archiveVersionCode} <= installed ${verification.installedVersionCode}")
+                    failed(context.getString(R.string.set_b_update_not_newer))
+                    return@withContext
+                }
+                ApkVerificationResult.SignatureMismatch -> {
+                    Log.w("Updater", "Rejected APK due to signing certificate mismatch")
+                    failed(context.getString(R.string.set_b_update_wrong_signature))
+                    return@withContext
+                }
+            }
+            progress.value = context.getString(R.string.set_b_installing)
+            val installer = context.packageManager.packageInstaller
+            val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+            installer.openSession(id).use { s ->
+                s.openWrite(MATFLIX_APK_NAME, 0, file.length()).use { out -> file.inputStream().use { it.copyTo(out) }; s.fsync(out) }
+                // Mutable: the installer adds the status extras UpdateReceiver reads.
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                reopenMarker(context).createNewFile()
+                s.commit(PendingIntent.getBroadcast(context, id, Intent(context, UpdateReceiver::class.java), flags).intentSender)
+            }
+        } catch (e: HttpStatusException) {
+            Log.w("Updater", "Update download HTTP error: ${e.code}", e)
+            val msg = if (e.code == 403 || e.code == 429) {
+                context.getString(R.string.set_b_check_rate_limited)
+            } else {
+                context.getString(R.string.set_b_update_failed_retry, "HTTP ${e.code}")
+            }
+            failed(msg)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w("Updater", "Update failed", e)
+            failed(context.getString(R.string.set_b_update_failed_retry, e.message ?: e.javaClass.simpleName))
+        } finally {
+            file.delete()
+        }
+    }
+
+    internal fun failed(message: String) { progress.value = null; error.value = message; prompt.value = true }
+
+    /** The installer is up (or was cancelled). The prompt stays open behind it: Android TV closes the installer when the
+     *  user goes to Settings to allow installs, and they come back to Update now. */
+    internal fun waitingForUser() { progress.value = null }
+}
+
+/** Exists while a one-click update is installing: BootReceiver reopens the app once it's replaced. */
+fun reopenMarker(context: Context) = File(context.noBackupFilesDir, "reopen-after-update")
+
+/** Release notes as plain text: no Markdown headings, bold or links' brackets, at most ~[max] characters. */
+internal fun plainNotes(md: String, max: Int = 600): String = md.lines()
+    .map { it.trimStart('#', ' ').replace("**", "").replace(Regex("""\[([^\]]+)\]\([^)]*\)"""), "$1") }
+    .joinToString("\n").trim().let { if (it.length > max) it.take(max).substringBeforeLast('\n') + "\n…" else it }
+
+/** Android's installer reports here: show its confirm screen, or say why the install didn't happen. Never auto-uninstalls. */
+class UpdateReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val updater = (context.applicationContext as? IptvApp)?.container?.updater ?: return
+        when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                updater.waitingForUser()
+                context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            PackageInstaller.STATUS_SUCCESS -> updater.waitingForUser() // the app restarts as the new version
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                reopenMarker(context).delete()
+                updater.waitingForUser() // the user pressed Cancel
+            }
+            else -> {
+                reopenMarker(context).delete()
+                updater.failed(
+                    context.getString(
+                        R.string.set_b_install_failed,
+                        intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: context.getString(R.string.set_b_install_error, status),
+                    ),
+                )
+            }
+        }
+    }
+}

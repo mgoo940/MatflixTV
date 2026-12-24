@@ -218,6 +218,7 @@
     <string name="set_b_about_version_build">%1$s (Build %2$d)</string>
     <string name="set_b_about_version_badge">Version %1$s · Build %2$d</string>
     <string name="set_b_about_version_expl">Installed application version and build number</string>
+    <string name="set_b_about_version_check_expl">Press OK to check for Matflix TV updates</string>
     <string name="set_b_about_support_title">Matflix TV Support</string>
     <string name="set_b_about_support_expl">Help with accounts, subscriptions and troubleshooting</string>
     <string name="set_b_about_support_dialog_body">For account enquiries, subscription renewals or technical help, please contact Matflix TV Support.\n\nWhen requesting troubleshooting assistance, quote version %1$s (Build %2$d) and use Send Logs below to share diagnostic details.</string>
@@ -234,6 +235,20 @@
     <string name="set_b_qr_for">QR Code for %1$s</string>
     <string name="set_b_scan_visit">Scan with your phone, or visit\n%1$s</string>
     <string name="set_b_close">Close</string>
+    <string name="set_h_remote_buttons">Remote Buttons</string>
+    <string name="set_b_number_keys_channels">Number Buttons Enter Channel Numbers</string>
+    <string name="set_b_number_keys_channels_expl">Press 0–9 to jump to a channel. Turn off to assign number buttons as shortcuts below</string>
+    <string name="set_b_remote_add_button">Add a Button</string>
+    <string name="set_b_remote_add_button_expl">Assign a spare remote button to open a section, toggle last channel or start recording</string>
+    <string name="set_b_remote_press_prompt">Press the button on your remote that you want to assign, or press Back to cancel.</string>
+    <string name="set_b_remote_key_reserved">That button is reserved for navigation or system controls. Press another button.</string>
+    <string name="set_b_remote_key_numbers_on">Turn off Number Buttons Enter Channel Numbers above to assign number keys.</string>
+    <string name="set_b_remote_choose_action">Button: %1$s</string>
+    <string name="set_b_remote_btn_edit_expl">Press OK to change action or remove this shortcut</string>
+    <string name="set_b_remote_btn_number_paused_expl">Paused while Number Buttons Enter Channel Numbers is on</string>
+    <string name="set_b_remote_remove_button">Remove Button</string>
+    <string name="set_b_remote_act_last_channel">Last Channel</string>
+    <string name="set_b_remote_act_record">Record</string>
     <string name="set_b_send_logs">Send Logs</string>
     <string name="set_b_send_logs_expl">Share diagnostic logs with Matflix TV Support from your phone</string>
     <string name="set_b_qr_log">QR Code for the Log File</string>
@@ -321,7 +336,14 @@
     <string name="set_b_backing_up">Saving a backup of your playlists and settings…</string>
     <string name="set_b_backup_failed_updating">Backup couldn\'t be saved, updating anyway</string>
     <string name="set_b_downloading_pct">Downloading… %1$d%%</string>
+    <string name="set_b_verifying">Verifying update…</string>
     <string name="set_b_installing">Installing…</string>
+    <string name="set_b_check_rate_limited">Update server is busy. Please try again later</string>
+    <string name="set_b_update_bad_url">Update download address could not be verified.</string>
+    <string name="set_b_update_corrupt_apk">Downloaded update package is invalid or incomplete.</string>
+    <string name="set_b_update_wrong_package">Update package does not match Matflix TV.</string>
+    <string name="set_b_update_wrong_signature">Update signature does not match this Matflix TV installation.</string>
+    <string name="set_b_update_not_newer">Downloaded update is not newer than the installed version.</string>
     <string name="set_b_update_failed_retry">Update failed: %1$s. Check your connection and try again.</string>
     <string name="set_b_install_failed">The update didn\'t install (%1$s).</string>
     <string name="set_b_install_error">error %1$d</string>
@@ -597,4 +619,12 @@
     <string name="sub_prev_expiry_line">Previous expiry date: %1$s</string>
     <string name="sub_new_expiry_line">New expiry date: %1$s</string>
     <string name="sub_renewed_thanks">Thank you for continuing to use Matflix TV. Happy streaming!</string>
+
+    <!-- v1.3.1 Selective Upstream Features -->
+    <string name="set_b_vod_remove_prefixes">Remove Title Prefixes</string>
+    <string name="set_b_vod_remove_prefixes_expl">Hide common provider, country and language prefixes (such as EN -, UK | or TOP -) from movie and series titles on screen. Keeps 4K, HDR and edition labels intact.</string>
+    <string name="set_b_backup_include_creds">Include Playlist Login Details</string>
+    <string name="set_b_backup_include_creds_expl">Include playlist usernames and passwords in this manual backup file. Warning: login details are stored in plain text inside the backup file — only enable if you keep the file private. Never included in automatic backups.</string>
+    <string name="set_b_media_server_update_start">Update Media Servers on App Start</string>
+    <string name="set_b_media_server_update_start_expl">Refresh Plex, Jellyfin, Emby, Stremio and SMB libraries automatically when the app opens</string>
 </resources>

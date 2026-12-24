@@ -1,0 +1,17 @@
+Matflix TV — Legal and Open Source Notices
+
+This application is distributed under the GNU General Public License, version 3 (GPL-3.0).
+See LICENSE and NOTICE in the source repository for the full licence terms.
+
+Upstream Attribution:
+IMD TV
+Copyright (C) 2026 Jonathan Whittall
+Licensed under the GNU General Public License, version 3 (see LICENSE).
+
+Third-Party Open Source Libraries:
+- AndroidX & Jetpack Compose (Apache License 2.0)
+- AndroidX Media3 / ExoPlayer (Apache License 2.0)
+- Kotlin Standard Library, Coroutines & Serialization (Apache License 2.0)
+- OkHttp & Okio (Apache License 2.0)
+- Coil Image Loader (Apache License 2.0)
+- ZXing QR Code Library (Apache License 2.0)
