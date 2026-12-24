@@ -308,4 +308,114 @@ class HomeEpgArtworkRepositoryTest {
         assertNull(colorBackdrop.blurredImage)
         assertEquals(2, colorBackdrop.gradientColors.size)
     }
+
+    @Test
+    fun dimensionValidatorRejectsPortraitSquareInvalidAndFailedExternalArtAndStepsToNextSource(): Unit = runBlocking {
+        val bpPortrait = "https://bp.example/portrait-400x600.jpg"
+        val cinemetaEpBroken = "https://cinemeta.example/broken-ep.jpg"
+        val cinemetaBgSquare = "https://cinemeta.example/square-500x500.jpg"
+        val tmdbEpInvalid = "https://image.tmdb.org/t/p/w500/invalid-ep.jpg"
+        val tmdbBgLandscape = "https://image.tmdb.org/t/p/w780/valid-bg.jpg"
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/cinemeta/catalog/series/top/search=") -> MockResponse().setBody(
+                        """{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}""",
+                    )
+                    path == "/cinemeta/meta/series/tt0903747.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0903747","background":"$cinemetaBgSquare","videos":[{"season":2,"episode":4,"thumbnail":"$cinemetaEpBroken"}]}}""",
+                    )
+                    path.startsWith("/tmdb/3/search/tv") -> MockResponse().setBody(
+                        """{"results":[{"id":1396,"name":"Breaking Bad","first_air_date":"2008-01-20","backdrop_path":"/valid-bg.jpg"}]}""",
+                    )
+                    path.startsWith("/tmdb/3/tv/1396/season/2/episode/4") -> MockResponse().setBody(
+                        """{"still_path":"/invalid-ep.jpg"}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val dimsByUrl = mapOf<String, Pair<Int, Int>?>(
+            bpPortrait to (400 to 600),
+            cinemetaEpBroken to null,
+            cinemetaBgSquare to (500 to 500),
+            tmdbEpInvalid to (0 to 720),
+            tmdbBgLandscape to (1280 to 720),
+        )
+        val repo = HomeEpgArtworkRepository(
+            http = http,
+            json = json,
+            scope = scope,
+            betterPostersBackground = { _, _ -> bpPortrait },
+            tmdbClient = TmdbClient(http, server.url("/tmdb/")),
+            tmdbConfig = { true to "TMDB_KEY" },
+            cinemetaManifestUrl = server.url("/cinemeta/manifest.json").toString(),
+            dimensionValidator = { url -> dimsByUrl[url] },
+        )
+
+        val prog = programme("Breaking Bad", "1.3.0/1", icon = "https://epg.example/portrait.jpg")
+        val resolved = repo.resolveForProgramme(prog, originalIsLandscape = false)
+
+        assertEquals(HomeArtSource.TMDB_BACKDROP, resolved.source)
+        assertEquals(tmdbBgLandscape, resolved.url)
+        assertTrue(resolved.isLandscape)
+        assertTrue(repo.isLandscapeRejected(bpPortrait))
+        assertTrue(repo.isImageFailed(cinemetaEpBroken))
+        assertTrue(repo.isLandscapeRejected(cinemetaBgSquare))
+        assertTrue(repo.isLandscapeRejected(tmdbEpInvalid))
+        assertEquals(true, repo.isKnownLandscape(tmdbBgLandscape))
+    }
+
+    @Test
+    fun markNotLandscapeEvictsCachedPositiveEntryAndResolvesNextPrioritySource(): Unit = runBlocking {
+        val bpPortrait = "https://bp.example/portrait-400x600.jpg"
+        val cinemetaBg = "https://cinemeta.example/bb-landscape.jpg"
+        val searchHits = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/cinemeta/catalog/series/top/search=") -> {
+                        searchHits.incrementAndGet()
+                        MockResponse().setBody(
+                            """{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}""",
+                        )
+                    }
+                    path == "/cinemeta/meta/series/tt0903747.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0903747","background":"$cinemetaBg"}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val repo = HomeEpgArtworkRepository(
+            http = http,
+            json = json,
+            scope = scope,
+            betterPostersBackground = { _, _ -> bpPortrait },
+            tmdbClient = TmdbClient(http, server.url("/tmdb/")),
+            tmdbConfig = { false to "" },
+            cinemetaManifestUrl = server.url("/cinemeta/manifest.json").toString(),
+        )
+        val prog = programme("Breaking Bad", "1.3.0/1", icon = "https://epg.example/portrait.jpg")
+
+        val first = repo.resolveForProgramme(prog, originalIsLandscape = false)
+        assertEquals(HomeArtSource.BETTER_POSTERS, first.source)
+        assertEquals(bpPortrait, first.url)
+
+        // UI dimension validation discovers BetterPosters returned portrait artwork -> reject & re-resolve.
+        repo.markNotLandscape(bpPortrait)
+        val second = repo.resolveForProgramme(prog, originalIsLandscape = false)
+        assertEquals(HomeArtSource.CINEMETA_BACKDROP, second.source)
+        assertEquals(cinemetaBg, second.url)
+        // Cinemeta search JSON was memoised so stepping down the chain made no duplicate search request.
+        assertEquals(1, searchHits.get())
+    }
 }

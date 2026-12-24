@@ -228,7 +228,11 @@ class HomeChannelCardLandscapeTest {
         }
 
         rule.waitUntil(5_000) {
-            requestedUrls.contains(landscapeStillUrl)
+            requestedUrls.contains(landscapeStillUrl) &&
+                runCatching {
+                    rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
+                    true
+                }.getOrDefault(false)
         }
         rule.waitForIdle()
         assertTrue(requestedUrls.contains(landscapeStillUrl))
@@ -236,6 +240,153 @@ class HomeChannelCardLandscapeTest {
         rule.onNodeWithTag("homeChannelCardCornerLogo", useUnmergedTree = true).assertIsDisplayed()
         rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithText("Breaking Bad").assertIsDisplayed()
+    }
+
+    @Test
+    fun portraitExternalBetterPostersIsRejectedAndFallsThroughToLandscapeCinemetaBackdrop() {
+        val portraitEpgUrl = "https://epg.example/bb-portrait.jpg"
+        val bpPortraitUrl = "https://bp.example/bb-portrait-400x600.jpg"
+        val brokenEpisodeUrl = "https://cinemeta.example/bb-broken-ep.jpg"
+        val landscapeBackdropUrl = "https://cinemeta.example/bb-landscape-1280x720.jpg"
+        installFakeCoilWithDimensions(
+            mapOf(
+                portraitEpgUrl to (400 to 600),
+                bpPortraitUrl to (400 to 600),
+                brokenEpisodeUrl to null,
+                landscapeBackdropUrl to (1280 to 720),
+            ),
+        )
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/cinemeta/catalog/series/top/search=") -> MockResponse().setBody(
+                        """{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}""",
+                    )
+                    path == "/cinemeta/meta/series/tt0903747.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0903747","background":"$landscapeBackdropUrl","videos":[{"season":2,"episode":4,"thumbnail":"$brokenEpisodeUrl"}]}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val repo = HomeEpgArtworkRepository(
+            http = http,
+            json = json,
+            scope = scope,
+            betterPostersBackground = { _, _ -> bpPortraitUrl },
+            tmdbClient = TmdbClient(http, server.url("/tmdb/")),
+            tmdbConfig = { false to "" },
+            cinemetaManifestUrl = server.url("/cinemeta/manifest.json").toString(),
+        )
+        val now = 1_700_000_000_000L
+        val ch = sampleChannel()
+        val prog = GuideProgramme("Breaking Bad", "Drama", "1.3.0/1", now - 600_000L, now + 1_800_000L, icon = portraitEpgUrl)
+
+        rule.setContent {
+            CompositionLocalProvider(
+                LocalTheme provides themeOf(ThemeId.CELESTIAL_GLASS),
+                LocalHomeEpgArtwork provides repo,
+            ) {
+                ChannelCard(
+                    ch = ch,
+                    p = prog,
+                    now = now,
+                    name = ch.name,
+                    logoSource = DEFAULT_LOGO_ORDER,
+                    modifier = Modifier,
+                    onFocused = {},
+                    onClick = {},
+                )
+            }
+        }
+
+        rule.waitUntil(5_000) {
+            repo.isKnownLandscape(landscapeBackdropUrl) == true &&
+                runCatching {
+                    rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
+                    true
+                }.getOrDefault(false)
+        }
+        rule.waitForIdle()
+        assertTrue(repo.isLandscapeRejected(bpPortraitUrl))
+        assertTrue(repo.isImageFailed(brokenEpisodeUrl))
+        assertTrue(requestedUrls.contains(landscapeBackdropUrl))
+        rule.onNodeWithTag("homeChannelCardProgrammeArt", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("homeChannelCardCornerLogo", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun portraitExternalArtworkWithoutLandscapeAlternativeKeepsAdaptiveBlurredFallback() {
+        val portraitEpgUrl = "https://epg.example/show-portrait.jpg"
+        val bpSquareUrl = "https://bp.example/show-square-500x500.jpg"
+        val cinemetaPortraitUrl = "https://cinemeta.example/show-portrait-300x450.jpg"
+        installFakeCoilWithDimensions(
+            mapOf(
+                portraitEpgUrl to (400 to 600),
+                bpSquareUrl to (500 to 500),
+                cinemetaPortraitUrl to (300 to 450),
+            ),
+        )
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/cinemeta/catalog/series/top/search=") -> MockResponse().setBody(
+                        """{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}""",
+                    )
+                    path == "/cinemeta/meta/series/tt0903747.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"tt0903747","background":"$cinemetaPortraitUrl"}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        val repo = HomeEpgArtworkRepository(
+            http = http,
+            json = json,
+            scope = scope,
+            betterPostersBackground = { _, _ -> bpSquareUrl },
+            tmdbClient = TmdbClient(http, server.url("/tmdb/")),
+            tmdbConfig = { false to "" },
+            cinemetaManifestUrl = server.url("/cinemeta/manifest.json").toString(),
+        )
+        val now = 1_700_000_000_000L
+        val ch = sampleChannel()
+        val prog = GuideProgramme("Breaking Bad", "Drama", "1.3.0/1", now - 600_000L, now + 1_800_000L, icon = portraitEpgUrl)
+
+        rule.setContent {
+            CompositionLocalProvider(
+                LocalTheme provides themeOf(ThemeId.CELESTIAL_GLASS),
+                LocalHomeEpgArtwork provides repo,
+            ) {
+                ChannelCard(
+                    ch = ch,
+                    p = prog,
+                    now = now,
+                    name = ch.name,
+                    logoSource = DEFAULT_LOGO_ORDER,
+                    modifier = Modifier,
+                    onFocused = {},
+                    onClick = {},
+                )
+            }
+        }
+
+        rule.waitUntil(5_000) {
+            repo.isLandscapeRejected(bpSquareUrl) && repo.isLandscapeRejected(cinemetaPortraitUrl)
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("homeChannelCardProgrammeArt", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("homeChannelCardCornerLogo", useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test

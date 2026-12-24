@@ -2,37 +2,104 @@ package com.matflixtv.app.data.search
 
 import com.matflixtv.app.data.addons.ParsedTitle
 import com.matflixtv.app.data.addons.TitleMatcher
+import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.model.Episode
 import com.matflixtv.app.data.model.Kind
+import com.matflixtv.app.data.source.MatflixConfig
 import com.matflixtv.app.ui.vod.VodItem
 import com.matflixtv.app.ui.vod.detailKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
 /** Origin category shown in the unified Choose Source selector. */
 enum class PlaybackOrigin {
     MATFLIX_TV,
+    IPTV,
+    PLEX,
+    JELLYFIN,
+    EMBY,
+    SMB,
     STREMIO,
+}
+
+/**
+ * Returns true strictly for the Matflix TV IPTV playlist (Xtream pointing at the Matflix TV server
+ * or saved with the Matflix TV playlist identity). Never returns true for Plex, Jellyfin, Emby, SMB,
+ * Stremio, or unrelated third-party playlists.
+ */
+fun isMatflixIptvProvider(provider: ProviderEntity): Boolean {
+    if (provider.type != ProviderType.XTREAM) return false
+    if (MatflixConfig.isMatflixServer(provider.url)) return true
+    val trimmed = provider.name.trim()
+    return trimmed.equals(MatflixConfig.XTREAM_PLAYLIST_NAME, ignoreCase = true) ||
+        trimmed.equals("MatflixTV", ignoreCase = true)
+}
+
+/** Maps a [ProviderEntity] to its accurate [PlaybackOrigin] without mislabelling media servers or other playlists. */
+fun classifyPlaybackOrigin(provider: ProviderEntity?): PlaybackOrigin = when (provider?.type) {
+    null -> PlaybackOrigin.IPTV
+    ProviderType.STREMIO -> PlaybackOrigin.STREMIO
+    ProviderType.PLEX -> PlaybackOrigin.PLEX
+    ProviderType.JELLYFIN -> PlaybackOrigin.JELLYFIN
+    ProviderType.EMBY -> PlaybackOrigin.EMBY
+    ProviderType.SMB -> PlaybackOrigin.SMB
+    ProviderType.XTREAM -> if (isMatflixIptvProvider(provider)) PlaybackOrigin.MATFLIX_TV else PlaybackOrigin.IPTV
+    ProviderType.M3U, ProviderType.DISPATCHARR, ProviderType.STALKER -> PlaybackOrigin.IPTV
+}
+
+/**
+ * Human-readable source label for Choose Source menus.
+ * Only uses [matflixLabel] ("MatflixTV") for [PlaybackOrigin.MATFLIX_TV]; preserves Plex, Jellyfin,
+ * Emby, SMB, and custom IPTV playlist names accurately.
+ */
+fun sourceDisplayName(
+    origin: PlaybackOrigin,
+    providerName: String?,
+    matflixLabel: String = "MatflixTV",
+): String {
+    val cleanName = providerName?.trim()?.takeIf { it.isNotEmpty() }
+    return when (origin) {
+        PlaybackOrigin.MATFLIX_TV -> matflixLabel
+        PlaybackOrigin.STREMIO -> "Stremio"
+        PlaybackOrigin.PLEX -> if (cleanName == null || cleanName.equals("Plex", ignoreCase = true)) "Plex" else "Plex ($cleanName)"
+        PlaybackOrigin.JELLYFIN -> if (cleanName == null || cleanName.equals("Jellyfin", ignoreCase = true)) "Jellyfin" else "Jellyfin ($cleanName)"
+        PlaybackOrigin.EMBY -> if (cleanName == null || cleanName.equals("Emby", ignoreCase = true)) "Emby" else "Emby ($cleanName)"
+        PlaybackOrigin.SMB -> if (cleanName == null || cleanName.equals("SMB", ignoreCase = true)) "SMB" else "SMB ($cleanName)"
+        PlaybackOrigin.IPTV -> cleanName ?: "IPTV"
+    }
+}
+
+/** Priority rank of non-Stremio origins inside a merged group (higher = preferred primary). */
+private fun originPriority(origin: PlaybackOrigin): Int = when (origin) {
+    PlaybackOrigin.MATFLIX_TV -> 400
+    PlaybackOrigin.IPTV -> 300
+    PlaybackOrigin.PLEX, PlaybackOrigin.JELLYFIN, PlaybackOrigin.EMBY, PlaybackOrigin.SMB -> 200
+    PlaybackOrigin.STREMIO -> 100
 }
 
 /** One playable source attached to a unified movie or series search result. */
 data class UnifiedSourceOption(
     val origin: PlaybackOrigin,
     val item: VodItem,
-    /** Original quality/format variant label (e.g. "4K", "FHD", "HD") for distinguishing multiple IPTV sources. */
+    /** Original quality/format variant label (e.g. "4K", "FHD", "HD") for distinguishing multiple variants. */
     val variantLabel: String? = null,
-    /** Higher rank = preferred IPTV stream when multiple quality variants exist. */
+    /** Higher rank = preferred stream within the same origin when multiple quality variants exist. */
     val qualityRank: Int = 0,
-    /** Optional provider display name for disambiguating identical variants across multiple playlists. */
+    /** Provider display name for accurate Plex/Jellyfin/Emby/SMB/custom IPTV labelling. */
     val providerName: String? = null,
 )
 
 /**
- * Unified representation of a movie or series that may be backed by one or more IPTV playlist
- * variants (MatflixTV) and/or a Stremio catalogue entry.
+ * Unified representation of a movie or series that may be backed by one or more direct/local
+ * sources (MatflixTV IPTV, other IPTV playlists, Plex, Jellyfin, Emby, SMB) and/or a Stremio
+ * catalogue entry.
  *
- * [primary] is always the preferred IPTV item when IPTV sources exist (preserving its exact original
- * playlist title, Room id, categoryId and poster), or the Stremio item for Stremio-only titles.
+ * [primary] is always the preferred non-Stremio item when available (prioritising MatflixTV IPTV,
+ * preserving its exact original playlist title, Room id, categoryId and poster), or the Stremio
+ * item for Stremio-only titles.
  */
 data class UnifiedVodGroup(
     val primary: VodItem,
@@ -43,6 +110,22 @@ data class UnifiedVodGroup(
     val hasStremio: Boolean get() = stremioSources.isNotEmpty()
     val hasMultipleSources: Boolean get() = iptvSources.size + stremioSources.size > 1 || stremioSources.isNotEmpty()
     val allSources: List<UnifiedSourceOption> get() = iptvSources + stremioSources
+
+    /** Returns a copy restricted to currently active/enabled [validProviderIds], or null if no valid sources remain. */
+    fun filterActive(
+        validProviderIds: Set<Long>,
+        validStremioProviderIds: Set<Long>,
+    ): UnifiedVodGroup? {
+        val activeDirect = iptvSources.filter { it.item.providerId in validProviderIds }
+        val activeStremio = stremioSources.filter { it.item.providerId in validStremioProviderIds }
+        if (activeDirect.isEmpty() && activeStremio.isEmpty()) return null
+        val newPrimary = activeDirect.firstOrNull()?.item ?: activeStremio.first().item
+        return UnifiedVodGroup(
+            primary = newPrimary,
+            iptvSources = activeDirect,
+            stremioSources = activeStremio,
+        )
+    }
 }
 
 /** Output of merging local and remote Stremio search results for a single VOD kind. */
@@ -77,32 +160,85 @@ data class MergedSeriesEpisodes(
 )
 
 /**
+ * Computes a deterministic signature of the merge search toggle and currently available providers
+ * so cached unified groups and merged episode maps are invalidated immediately whenever the merge
+ * setting is disabled, Stremio is disconnected/disabled, or any provider is removed/edited.
+ */
+fun unifiedSearchConfigSignature(
+    mergeEnabled: Boolean,
+    providers: Collection<ProviderEntity>,
+): String = buildString {
+    append("merge=").append(mergeEnabled)
+    providers.sortedBy { it.id }.forEach { p ->
+        append('|')
+            .append(p.id).append(':')
+            .append(p.type.name).append(':')
+            .append(p.enabled).append(':')
+            .append(p.contentOff).append(':')
+            .append(!p.password.isNullOrBlank()).append(':')
+            .append(p.name).append(':')
+            .append(p.url)
+    }
+}
+
+/**
  * Lightweight in-memory registry mapping active unified search results to their [UnifiedVodGroup]
  * so [com.matflixtv.app.ui.vod.VodDetailScreen] and [com.matflixtv.app.ui.vod.VodViewModel] can
  * offer unified source selection without creating duplicate Room entries or changing navigation routes.
+ *
+ * Exposes [generation] and [invalidateForConfig] so stale merged groups are never reused after
+ * disabling unified search, disconnecting Stremio, or removing providers.
  */
 class UnifiedVodSourceRegistry {
+    private val lock = Any()
     private val byDetailKey = ConcurrentHashMap<Pair<Kind, Long>, UnifiedVodGroup>()
     private val byRemoteKey = ConcurrentHashMap<String, UnifiedVodGroup>()
+    private val _generation = MutableStateFlow(0L)
+    val generation: StateFlow<Long> = _generation.asStateFlow()
 
-    fun registerAll(groups: Map<Pair<Kind, Long>, UnifiedVodGroup>) {
+    @Volatile private var lastConfigSignature: String? = null
+
+    fun registerAll(groups: Map<Pair<Kind, Long>, UnifiedVodGroup>, configSignature: String? = null) {
         if (groups.isEmpty()) return
-        if (byDetailKey.size > MAX_ENTRIES) {
-            byDetailKey.clear()
-            byRemoteKey.clear()
-        }
-        groups.forEach { (key, group) ->
-            byDetailKey[key] = group
-            byRemoteKey[remoteKey(group.primary)] = group
+        synchronized(lock) {
+            if (configSignature != null && lastConfigSignature != null && lastConfigSignature != configSignature) {
+                return
+            }
+            if (byDetailKey.size > MAX_ENTRIES) {
+                byDetailKey.clear()
+                byRemoteKey.clear()
+            }
+            groups.forEach { (key, group) ->
+                byDetailKey[key] = group
+                byRemoteKey[remoteKey(group.primary)] = group
+            }
         }
     }
 
     fun get(item: VodItem): UnifiedVodGroup? =
         byDetailKey[item.detailKey] ?: byRemoteKey[remoteKey(item)]
 
+    /**
+     * Invalidates all cached unified groups whenever [signature] changes (e.g. merge toggle switched,
+     * Stremio disconnected/disabled, or any provider removed). Returns true if cache was invalidated.
+     */
+    fun invalidateForConfig(signature: String): Boolean {
+        synchronized(lock) {
+            if (lastConfigSignature == signature) return false
+            lastConfigSignature = signature
+            byDetailKey.clear()
+            byRemoteKey.clear()
+            _generation.value = _generation.value + 1L
+            return true
+        }
+    }
+
     fun clear() {
-        byDetailKey.clear()
-        byRemoteKey.clear()
+        synchronized(lock) {
+            byDetailKey.clear()
+            byRemoteKey.clear()
+            _generation.value = _generation.value + 1L
+        }
     }
 
     private fun remoteKey(item: VodItem): String = "${item.providerId}:${item.kind}:${item.remoteId}"
@@ -122,7 +258,7 @@ private val TAG_HDR_DV = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(DV|DOLBY
 private val TAG_SPECIAL = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(IMAX|3D|HEVC|REMUX)(?=$|[\s\]\)\|\-–—/_.:•·])""")
 private val LEADING_ARTICLE_RX = Regex("""^(?:the|a|an)\s+""")
 
-/** Extracts a concise human-readable quality/format variant label from an IPTV playlist title without mutating it. */
+/** Extracts a concise human-readable quality/format variant label from a title without mutating it. */
 fun extractVodVariantLabel(rawName: String): String? {
     val parts = mutableListOf<String>()
     when {
@@ -143,7 +279,7 @@ fun extractVodVariantLabel(rawName: String): String? {
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
 }
 
-/** Numeric quality preference rank used to order IPTV variants (highest first) while keeping stable tie-breaking. */
+/** Numeric quality preference rank used to order variants (highest first) while keeping stable tie-breaking. */
 fun vodQualityRank(rawName: String): Int {
     val base = when {
         QUALITY_8K.containsMatchIn(rawName) -> 60
@@ -225,33 +361,86 @@ internal fun isConfidentVodMatch(
 }
 
 /**
- * Merges local IPTV search results and Stremio search results (both locally imported Stremio catalogue rows
- * and live remote Stremio hits) into a single deduplicated section.
+ * Merges local search results (MatflixTV IPTV, other IPTV playlists, Plex, Jellyfin, Emby, SMB,
+ * and locally imported Stremio catalogue rows) with live remote Stremio hits into a single
+ * deduplicated section using O(1)-amortised hash indices (by IMDb ID, normalised title + year,
+ * article-stripped title + year, and exact title) to avoid quadratic matching on large result sets.
  *
- * - IPTV items always come first in stable order, preserving the original playlist title, Room id, and poster.
- * - Multiple IPTV quality variants of the same title collapse into one card while retaining every variant
- *   as a selectable `MatflixTV` source.
- * - Matching Stremio items attach to the corresponding IPTV group without shifting the IPTV card's position or id.
- * - Stremio-only titles are appended afterwards (deduplicating imported vs remote Stremio rows).
+ * Intended to be invoked off the main UI thread (e.g. `Dispatchers.Default`).
  */
+fun mergeUnifiedVodResults(
+    localItems: List<VodItem>,
+    stremioItems: List<VodItem>,
+    providers: Map<Long, ProviderEntity>,
+    imdbLookup: (VodItem) -> String? = { null },
+    cap: Int = Int.MAX_VALUE,
+): UnifiedVodMergeResult = mergeUnifiedVodResultsInternal(
+    localItems = localItems,
+    stremioItems = stremioItems,
+    originOf = { item -> classifyPlaybackOrigin(providers[item.providerId]) },
+    providerNameOf = { item -> providers[item.providerId]?.name },
+    imdbLookup = imdbLookup,
+    cap = cap,
+)
+
+/** Convenience overload for unit tests that only supply provider types and optional names/Matflix IDs. */
 fun mergeUnifiedVodResults(
     localItems: List<VodItem>,
     stremioItems: List<VodItem>,
     providerTypes: Map<Long, ProviderType>,
     providerNames: Map<Long, String> = emptyMap(),
+    matflixProviderIds: Set<Long>? = null,
     imdbLookup: (VodItem) -> String? = { null },
     cap: Int = Int.MAX_VALUE,
+): UnifiedVodMergeResult = mergeUnifiedVodResultsInternal(
+    localItems = localItems,
+    stremioItems = stremioItems,
+    originOf = { item ->
+        val type = providerTypes[item.providerId]
+        val name = providerNames[item.providerId]
+        when (type) {
+            null -> PlaybackOrigin.IPTV
+            ProviderType.STREMIO -> PlaybackOrigin.STREMIO
+            ProviderType.PLEX -> PlaybackOrigin.PLEX
+            ProviderType.JELLYFIN -> PlaybackOrigin.JELLYFIN
+            ProviderType.EMBY -> PlaybackOrigin.EMBY
+            ProviderType.SMB -> PlaybackOrigin.SMB
+            ProviderType.XTREAM -> {
+                val isMatflix = if (matflixProviderIds != null) {
+                    item.providerId in matflixProviderIds
+                } else {
+                    name == null ||
+                        name.trim().equals(MatflixConfig.XTREAM_PLAYLIST_NAME, ignoreCase = true) ||
+                        name.trim().equals("MatflixTV", ignoreCase = true)
+                }
+                if (isMatflix) PlaybackOrigin.MATFLIX_TV else PlaybackOrigin.IPTV
+            }
+            ProviderType.M3U, ProviderType.DISPATCHARR, ProviderType.STALKER -> PlaybackOrigin.IPTV
+        }
+    },
+    providerNameOf = { item -> providerNames[item.providerId] },
+    imdbLookup = imdbLookup,
+    cap = cap,
+)
+
+private fun mergeUnifiedVodResultsInternal(
+    localItems: List<VodItem>,
+    stremioItems: List<VodItem>,
+    originOf: (VodItem) -> PlaybackOrigin,
+    providerNameOf: (VodItem) -> String?,
+    imdbLookup: (VodItem) -> String?,
+    cap: Int,
 ): UnifiedVodMergeResult {
-    val localIptv = mutableListOf<VodItem>()
-    val localStremio = mutableListOf<VodItem>()
+    val localDirect = ArrayList<VodItem>(localItems.size)
+    val localStremio = ArrayList<VodItem>()
     for (item in localItems) {
-        if (providerTypes[item.providerId] == ProviderType.STREMIO) localStremio += item
-        else localIptv += item
+        if (originOf(item) == PlaybackOrigin.STREMIO) localStremio += item
+        else localDirect += item
     }
 
     // Combine locally-imported Stremio items (Room-backed positive ids preferred) with remote Stremio search hits.
-    val combinedStremio = mutableListOf<VodItem>()
-    val seenStremioKeys = HashSet<String>()
+    val combinedStremio = ArrayList<VodItem>(localStremio.size + stremioItems.size)
+    val seenStremioKeys = HashSet<String>(localStremio.size + stremioItems.size)
     fun stremioDedupKey(item: VodItem): String {
         val imdb = TitleMatcher.extractImdbId(item.remoteId)
         return if (imdb != null) "${item.kind}:imdb:$imdb" else "${item.kind}:rid:${item.remoteId.lowercase()}"
@@ -263,16 +452,22 @@ fun mergeUnifiedVodResults(
         if (seenStremioKeys.add(stremioDedupKey(item))) combinedStremio += item
     }
 
-    val iptvKeys = localIptv.map { it to buildVodMatchKey(it, imdbLookup) }
+    val directKeys = localDirect.map { it to buildVodMatchKey(it, imdbLookup) }
     val stremioKeys = combinedStremio.map { it to buildVodMatchKey(it, imdbLookup) }
 
     // Detect titles that appear with multiple distinct release years (e.g. remakes like Dune 1984 & 2021)
     // so a yearless item is never ambiguously merged with the wrong remake.
     val yearsByTitle = HashMap<Pair<Kind, String>, MutableSet<Int>>()
-    for ((_, key) in iptvKeys + stremioKeys) {
+    for ((_, key) in directKeys) {
         val y = key.year ?: continue
         if (key.normalizedTitle.isNotEmpty()) {
-            yearsByTitle.getOrPut(key.kind to key.normalizedTitle) { HashSet() }.add(y)
+            yearsByTitle.getOrPut(key.kind to key.normalizedTitle) { HashSet(2) }.add(y)
+        }
+    }
+    for ((_, key) in stremioKeys) {
+        val y = key.year ?: continue
+        if (key.normalizedTitle.isNotEmpty()) {
+            yearsByTitle.getOrPut(key.kind to key.normalizedTitle) { HashSet(2) }.add(y)
         }
     }
     val ambiguousByKind: Map<Kind, Set<String>> = yearsByTitle.entries
@@ -281,6 +476,7 @@ fun mergeUnifiedVodResults(
         .mapValues { it.value.toSet() }
 
     class MutableGroup(
+        val index: Int,
         val kind: Kind,
         val keys: MutableList<VodMatchKey>,
         val iptv: MutableList<UnifiedSourceOption>,
@@ -299,65 +495,132 @@ fun mergeUnifiedVodResults(
         }
 
         fun toUnifiedGroup(): UnifiedVodGroup {
-            // Preserve IPTV priority. When multiple IPTV variants exist, prefer higher quality rank while keeping
-            // stable first-seen order on ties so local rendering stays consistent before and after Stremio arrives.
-            val orderedIptv = iptv.sortedByDescending { it.qualityRank }
-            val primary = orderedIptv.firstOrNull()?.item ?: stremio.first().item
+            // Preserve MatflixTV IPTV priority first, then other IPTV, then media servers (Plex/Jellyfin/Emby/SMB),
+            // sorting within the same origin by quality rank while keeping stable discovery order on ties.
+            val orderedDirect = iptv.sortedWith(
+                compareByDescending<UnifiedSourceOption> { originPriority(it.origin) }
+                    .thenByDescending { it.qualityRank },
+            )
+            val primary = orderedDirect.firstOrNull()?.item ?: stremio.first().item
             return UnifiedVodGroup(
                 primary = primary,
-                iptvSources = orderedIptv,
+                iptvSources = orderedDirect,
                 stremioSources = stremio.toList(),
             )
         }
     }
 
-    val groups = mutableListOf<MutableGroup>()
+    // O(1) lookup indices to prevent quadratic scans on large Movies/Series result lists.
+    val groups = ArrayList<MutableGroup>(directKeys.size + stremioKeys.size)
+    val byImdb = HashMap<Pair<Kind, String>, MutableGroup>()
+    val byTitleYear = HashMap<Triple<Kind, String, Int>, MutableList<MutableGroup>>()
+    val byArticleYear = HashMap<Triple<Kind, String, Int>, MutableList<MutableGroup>>()
+    val byExactTitle = HashMap<Pair<Kind, String>, MutableList<MutableGroup>>()
 
-    // 1. Group IPTV items first (preserving IPTV discovery order & combining multiple IPTV quality variants).
-    for ((item, key) in iptvKeys) {
+    fun indexKey(group: MutableGroup, key: VodMatchKey) {
+        key.imdbId?.let { imdb -> byImdb.putIfAbsent(key.kind to imdb, group) }
+        if (key.normalizedTitle.length >= 2) {
+            key.year?.let { y ->
+                val tyBucket = byTitleYear.getOrPut(Triple(key.kind, key.normalizedTitle, y)) { ArrayList(2) }
+                if (group !in tyBucket) tyBucket += group
+                val noArt = key.withoutArticle
+                if (noArt.length >= 3) {
+                    val ayBucket = byArticleYear.getOrPut(Triple(key.kind, noArt, y)) { ArrayList(2) }
+                    if (group !in ayBucket) ayBucket += group
+                }
+            }
+            if (key.normalizedTitle.length >= 3) {
+                val etBucket = byExactTitle.getOrPut(key.kind to key.normalizedTitle) { ArrayList(2) }
+                if (group !in etBucket) etBucket += group
+            }
+        }
+    }
+
+    fun findMatchingGroup(key: VodMatchKey): MutableGroup? {
+        // 1. Direct O(1) IMDb ID hit.
+        key.imdbId?.let { imdb ->
+            val hit = byImdb[key.kind to imdb]
+            if (hit != null && hit.matches(key)) return hit
+        }
+
+        val ambiguous = ambiguousByKind[key.kind].orEmpty()
+        var best: MutableGroup? = null
+        fun consider(bucket: List<MutableGroup>?) {
+            if (bucket == null) return
+            for (g in bucket) {
+                if (best != null && g.index >= best!!.index) continue
+                if (g.matches(key)) best = g
+            }
+        }
+
+        if (key.year != null) {
+            consider(byTitleYear[Triple(key.kind, key.normalizedTitle, key.year)])
+            if (key.withoutArticle.length >= 3) {
+                consider(byArticleYear[Triple(key.kind, key.withoutArticle, key.year)])
+            }
+            // A year-bearing item may match a yearless group only when the title is unambiguous in this pool.
+            if (key.normalizedTitle.length >= 3 && key.normalizedTitle !in ambiguous) {
+                consider(byExactTitle[key.kind to key.normalizedTitle])
+            }
+        } else if (key.normalizedTitle.length >= 3 && key.normalizedTitle !in ambiguous) {
+            consider(byExactTitle[key.kind to key.normalizedTitle])
+        }
+        return best
+    }
+
+    // 1. Group non-Stremio local items first (preserving stable discovery order & combining quality/provider variants).
+    for ((item, key) in directKeys) {
         val option = UnifiedSourceOption(
-            origin = PlaybackOrigin.MATFLIX_TV,
+            origin = originOf(item),
             item = item,
             variantLabel = extractVodVariantLabel(item.name),
             qualityRank = vodQualityRank(item.name),
-            providerName = providerNames[item.providerId],
+            providerName = providerNameOf(item),
         )
-        val existing = groups.firstOrNull { it.kind == item.kind && it.matches(key) }
+        val existing = findMatchingGroup(key)
         if (existing != null) {
             if (existing.iptv.none { it.item.providerId == item.providerId && it.item.remoteId == item.remoteId }) {
                 existing.iptv += option
                 existing.keys += key
+                indexKey(existing, key)
             }
         } else {
-            groups += MutableGroup(
+            val created = MutableGroup(
+                index = groups.size,
                 kind = item.kind,
                 keys = mutableListOf(key),
                 iptv = mutableListOf(option),
                 stremio = mutableListOf(),
             )
+            groups += created
+            indexKey(created, key)
         }
     }
 
-    // 2. Attach matching Stremio items to existing IPTV groups; append unmatched Stremio-only titles after IPTV.
+    // 2. Attach matching Stremio items to existing groups; append unmatched Stremio-only titles after local results.
     for ((item, key) in stremioKeys) {
         val option = UnifiedSourceOption(
             origin = PlaybackOrigin.STREMIO,
             item = item,
-            providerName = providerNames[item.providerId],
+            providerName = providerNameOf(item),
         )
-        val existing = groups.firstOrNull { it.kind == item.kind && it.matches(key) }
+        val existing = findMatchingGroup(key)
         if (existing != null) {
             if (existing.stremio.none { it.item.providerId == item.providerId && it.item.remoteId == item.remoteId }) {
                 existing.stremio += option
                 existing.keys += key
+                indexKey(existing, key)
             }
         } else {
-            groups += MutableGroup(
+            val created = MutableGroup(
+                index = groups.size,
                 kind = item.kind,
                 keys = mutableListOf(key),
                 iptv = mutableListOf(),
                 stremio = mutableListOf(option),
             )
+            groups += created
+            indexKey(created, key)
         }
     }
 
@@ -372,13 +635,14 @@ fun mergeUnifiedVodResults(
 }
 
 /**
- * Merges episode lists across one or more IPTV variants and an optional Stremio series source.
+ * Merges episode lists across one or more non-Stremio variants (MatflixTV IPTV, other IPTV, Plex,
+ * Jellyfin, Emby, SMB) and an optional Stremio series source.
  *
  * Matching is performed strictly by `(season, number)` — never by `remoteId`.
- * - IPTV episodes are preferred as the primary episode entry (preserving IPTV remoteId and streamUrl).
- * - Missing episode thumbnail/plot/duration metadata on IPTV may be enriched from Stremio.
- * - Episodes available only from Stremio (or only from a secondary IPTV variant) are included so the user
- *   can still play episodes missing from their primary playlist.
+ * - Non-Stremio episodes are preferred as the primary episode entry (preserving primary remoteId and streamUrl).
+ * - Missing episode thumbnail/plot/duration metadata may be enriched from Stremio.
+ * - Episodes available only from Stremio (or only from a secondary variant) are included so the user
+ *   can still play episodes missing from their primary source.
  * - [UnifiedEpisodeSources] only includes sources that actually contain that specific `(season, number)`.
  */
 fun mergeSeriesEpisodes(
@@ -396,7 +660,7 @@ fun mergeSeriesEpisodes(
             val list = iptvByKey.getOrPut(key) { mutableListOf() }
             if (list.none { it.sourceItem.providerId == option.item.providerId && it.sourceItem.remoteId == option.item.remoteId }) {
                 list += UnifiedEpisodeChoice(
-                    origin = PlaybackOrigin.MATFLIX_TV,
+                    origin = option.origin,
                     sourceItem = option.item,
                     episode = ep,
                     variantLabel = option.variantLabel,

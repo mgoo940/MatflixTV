@@ -37,7 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.matflixtv.app.data.epg.HomeArtSource
 import com.matflixtv.app.data.epg.HomeEpgArtworkRepository
-import com.matflixtv.app.data.epg.ResolvedHomeArtwork
 import com.matflixtv.app.data.epg.isSuitablyLandscape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -982,6 +981,9 @@ internal val LocalHomeEpgArtwork = staticCompositionLocalOf<HomeEpgArtworkReposi
 /** Homepage EPG channel tile artwork preserves aspect ratio without cropping portrait posters or narrow programme art. */
 internal val HOME_CHANNEL_ART_CONTENT_SCALE = androidx.compose.ui.layout.ContentScale.Fit
 
+/** Maximum priority-chain candidates probed per Home channel card when validating external landscape artwork dimensions. */
+private const val MAX_EXTERNAL_ARTWORK_ATTEMPTS = 6
+
 /** A channel on Home: its landscape programme artwork (or adaptive blurred portrait / channel logo), name, programme title and progress bar. */
 @Composable
 internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name: String, logoSource: List<com.matflixtv.app.data.settings.LogoKind>, modifier: Modifier,
@@ -993,20 +995,60 @@ internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name:
     val originalPic = p?.icon?.trim()?.takeIf { it.isNotEmpty() }
     var originalIsLandscape by remember(originalPic) { mutableStateOf(artworkRepo?.isKnownLandscape(originalPic)) }
     var originalFailed by remember(originalPic) { mutableStateOf(false) }
-    var externalFailed by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf(false) }
-    var resolved by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf<ResolvedHomeArtwork?>(null) }
+    var validatedExternalUrl by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf<String?>(null) }
+    var externalRetryTick by remember(p?.title, p?.episodeNum, originalPic) { mutableStateOf(0) }
     var adaptiveBackdrop by remember(originalPic) { mutableStateOf(originalPic?.let { HomeArtworkBlur.cached(it) }) }
     var drawableForBlur by remember(originalPic) { mutableStateOf<android.graphics.drawable.Drawable?>(null) }
 
-    // On-demand external landscape resolution: runs only when original EPG art is missing, failed, or non-landscape.
-    LaunchedEffect(artworkRepo, p?.title, p?.episodeNum, p?.desc, originalPic, originalIsLandscape, originalFailed) {
+    // On-demand external landscape resolution with actual decoded dimension validation before display:
+    // runs only when original EPG art is missing, failed, or non-landscape, and steps through the
+    // priority chain automatically if any external candidate is portrait, square, invalid, or broken.
+    LaunchedEffect(artworkRepo, p?.title, p?.episodeNum, p?.desc, originalPic, originalIsLandscape, originalFailed, externalRetryTick) {
         if (p == null || artworkRepo == null) return@LaunchedEffect
         val needsLookup = originalPic == null || originalFailed || originalIsLandscape == false
-        if (!needsLookup) return@LaunchedEffect
-        resolved = artworkRepo.resolveForProgramme(
-            programme = p,
-            originalIsLandscape = if (originalFailed) false else originalIsLandscape,
-        )
+        if (!needsLookup) {
+            validatedExternalUrl = null
+            return@LaunchedEffect
+        }
+        val loader = coil.Coil.imageLoader(ctx)
+        var acceptedUrl: String? = null
+        for (attempt in 0 until MAX_EXTERNAL_ARTWORK_ATTEMPTS) {
+            val candidate = artworkRepo.resolveForProgramme(
+                programme = p,
+                originalIsLandscape = if (originalFailed) false else originalIsLandscape,
+            )
+            if (!candidate.isLandscape || candidate.url.isNullOrBlank() || candidate.source == HomeArtSource.ORIGINAL_LANDSCAPE) {
+                break
+            }
+            val candidateUrl = candidate.url
+            if (artworkRepo.isKnownLandscape(candidateUrl) == true) {
+                acceptedUrl = candidateUrl
+                break
+            }
+            val result = loader.execute(
+                ImageRequest.Builder(ctx)
+                    .data(candidateUrl)
+                    .build(),
+            )
+            if (result is coil.request.SuccessResult) {
+                val d = result.drawable
+                val (w, h) = if (d is android.graphics.drawable.BitmapDrawable && d.bitmap != null) {
+                    d.bitmap.width to d.bitmap.height
+                } else {
+                    d.intrinsicWidth to d.intrinsicHeight
+                }
+                if (isSuitablyLandscape(w, h)) {
+                    artworkRepo.recordAspect(candidateUrl, w, h)
+                    acceptedUrl = candidateUrl
+                    break
+                } else {
+                    artworkRepo.markNotLandscape(candidateUrl)
+                }
+            } else {
+                artworkRepo.markImageFailed(candidateUrl)
+            }
+        }
+        validatedExternalUrl = acceptedUrl
     }
 
     // Off-main-thread cached blur / colour gradient generation for portrait or square EPG artwork.
@@ -1018,29 +1060,22 @@ internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name:
         }
     }
 
-    val externalLandscapeUrl = resolved
-        ?.takeIf {
-            it.isLandscape &&
-                !it.url.isNullOrBlank() &&
-                it.source != HomeArtSource.ORIGINAL_LANDSCAPE &&
-                !externalFailed
-        }
-        ?.url
-
     FocusBox(onClick = onClick, onFocused = onFocused, modifier = modifier) { f ->
         Column(Modifier.width(196.dp)) {
             Box(Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(10.dp)).glass(RoundedCornerShape(10.dp)).background(Color(0x26FFFFFF))
                 .border(if (f) 3.dp else 1.dp, if (f) Color.White else Color(0x40FFFFFF), RoundedCornerShape(10.dp))) {
                 when {
-                    externalLandscapeUrl != null -> {
+                    validatedExternalUrl != null -> {
+                        val extUrl = validatedExternalUrl!!
                         coil.compose.AsyncImage(
-                            model = externalLandscapeUrl,
+                            model = extUrl,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             alignment = Alignment.Center,
                             onError = {
-                                artworkRepo?.markImageFailed(externalLandscapeUrl)
-                                externalFailed = true
+                                artworkRepo?.markImageFailed(extUrl)
+                                validatedExternalUrl = null
+                                externalRetryTick++
                             },
                             modifier = Modifier.fillMaxSize().testTag("homeChannelCardProgrammeArt"),
                         )
@@ -1075,8 +1110,11 @@ internal fun ChannelCard(ch: ChannelEntity, p: GuideProgramme?, now: Long, name:
                             alignment = Alignment.Center,
                             onSuccess = { state ->
                                 val d = state.result.drawable
-                                val w = d.intrinsicWidth
-                                val h = d.intrinsicHeight
+                                val (w, h) = if (d is android.graphics.drawable.BitmapDrawable && d.bitmap != null) {
+                                    d.bitmap.width to d.bitmap.height
+                                } else {
+                                    d.intrinsicWidth to d.intrinsicHeight
+                                }
                                 val landscape = if (w > 0 && h > 0) {
                                     artworkRepo?.recordAspect(originalPic, w, h) ?: isSuitablyLandscape(w, h)
                                 } else {

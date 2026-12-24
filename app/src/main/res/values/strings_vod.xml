@@ -89,6 +89,7 @@
     <string name="vod_btn_choose_source">Choose Source</string>
     <string name="vod_source_matflixtv">MatflixTV</string>
     <string name="vod_source_matflixtv_variant">MatflixTV · %1$s</string>
+    <string name="vod_source_variant">%1$s · %2$s</string>
     <string name="vod_source_stremio">Stremio</string>
     <string name="vod_source_stremio_browse">Stremio ›</string>
     <string name="vod_source_stremio_stream">Stremio · %1$s</string>

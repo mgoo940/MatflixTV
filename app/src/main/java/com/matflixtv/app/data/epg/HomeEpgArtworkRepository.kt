@@ -215,6 +215,13 @@ class HomeEpgArtworkRepository(
     private val extraMetaAddons: suspend () -> List<StremioAddon> = { emptyList() },
     private val cinemetaManifestUrl: String = CINEMETA,
     private val now: () -> Long = System::currentTimeMillis,
+    /**
+     * Optional dimension probe `(url) -> (width, height)?` (`null` = failed to load).
+     * When supplied (e.g. in tests or custom loaders), candidates whose decoded dimensions are
+     * non-landscape, invalid (`<= 0`), or unloadable are rejected automatically so resolution
+     * steps immediately to the next source in the priority chain.
+     */
+    private val dimensionValidator: (suspend (String) -> Pair<Int, Int>?)? = null,
 ) {
     private val client: OkHttpClient = http.newBuilder()
         .connectTimeout(4, TimeUnit.SECONDS)
@@ -225,18 +232,28 @@ class HomeEpgArtworkRepository(
     private val cinemetaBase: String = cinemetaManifestUrl.removeSuffix("/manifest.json").trimEnd('/')
     private val networkPermits = Semaphore(MAX_CONCURRENT_LOOKUPS)
 
-    /** Cached intrinsic orientation of EPG artwork URLs (`true` = suitably landscape, `false` = portrait/square). */
+    /** Cached intrinsic orientation of artwork URLs (`true` = suitably landscape, `false` = portrait/square/invalid). */
     private val aspectCache = ConcurrentHashMap<String, Boolean>()
 
-    /** Artwork URLs that failed to load in Coil so we don't keep retrying broken images. */
+    /** Artwork URLs that failed to load so we don't keep retrying broken images. */
     private val failedImageUrls = ConcurrentHashMap<String, Long>()
 
+    /** External artwork URLs rejected for non-landscape or invalid dimensions so fallback tries the next source. */
+    private val rejectedLandscapeUrls = ConcurrentHashMap<String, Long>()
+
     private data class CacheEntry(val result: ResolvedHomeArtwork, val updatedAt: Long, val positive: Boolean)
+    private data class JsonCacheEntry(val obj: JsonObject?, val updatedAt: Long)
 
     private val cacheLock = Any()
     private val resolutionCache = object : LinkedHashMap<String, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
             size > MAX_CACHE_ENTRIES
+    }
+
+    private val jsonCacheLock = Any()
+    private val jsonCache = object : LinkedHashMap<String, JsonCacheEntry>(MAX_JSON_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JsonCacheEntry>?): Boolean =
+            size > MAX_JSON_CACHE_ENTRIES
     }
 
     private val inFlightLock = Any()
@@ -267,12 +284,19 @@ class HomeEpgArtworkRepository(
         return fresh
     }
 
-    /** Records measured intrinsic dimensions of a loaded EPG artwork URL. */
+    /** Records measured intrinsic dimensions of a loaded artwork URL. */
     fun recordAspect(url: String?, width: Int, height: Int): Boolean {
         val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         val landscape = isSuitablyLandscape(width, height)
         if (aspectCache.size >= MAX_ASPECT_ENTRIES) aspectCache.clear()
         aspectCache[clean] = landscape
+        if (landscape) {
+            rejectedLandscapeUrls.remove(clean)
+        } else {
+            if (rejectedLandscapeUrls.size >= MAX_ASPECT_ENTRIES) rejectedLandscapeUrls.clear()
+            rejectedLandscapeUrls[clean] = now()
+            evictCachedUrl(clean)
+        }
         return landscape
     }
 
@@ -280,16 +304,47 @@ class HomeEpgArtworkRepository(
     fun isKnownLandscape(url: String?): Boolean? =
         url?.trim()?.takeIf { it.isNotEmpty() }?.let { aspectCache[it] }
 
-    /** Marks a remote image URL as failed so subsequent lookups bypass it cleanly. */
+    /** Marks a remote image URL as failed so subsequent lookups bypass it and step to the next source. */
     fun markImageFailed(url: String?) {
         val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (failedImageUrls.size >= MAX_ASPECT_ENTRIES) failedImageUrls.clear()
         failedImageUrls[clean] = now()
+        evictCachedUrl(clean)
+    }
+
+    /** Marks a remote external artwork URL as non-landscape/invalid so subsequent lookups step to the next source. */
+    fun markNotLandscape(url: String?) {
+        val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (aspectCache.size >= MAX_ASPECT_ENTRIES) aspectCache.clear()
+        aspectCache[clean] = false
+        if (rejectedLandscapeUrls.size >= MAX_ASPECT_ENTRIES) rejectedLandscapeUrls.clear()
+        rejectedLandscapeUrls[clean] = now()
+        evictCachedUrl(clean)
     }
 
     fun isImageFailed(url: String?): Boolean {
         val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         val ts = failedImageUrls[clean] ?: return false
         return now() - ts < FAILED_URL_TTL_MS
+    }
+
+    /** Returns true when [url] has failed to load or been verified as non-landscape/invalid. */
+    fun isLandscapeRejected(url: String?): Boolean {
+        val clean = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (isImageFailed(clean)) return true
+        val ts = rejectedLandscapeUrls[clean]
+        if (ts != null && now() - ts < FAILED_URL_TTL_MS) return true
+        return aspectCache[clean] == false
+    }
+
+    private fun evictCachedUrl(cleanUrl: String) = synchronized(cacheLock) {
+        val it = resolutionCache.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next().value
+            if (entry.positive && entry.result.url == cleanUrl) {
+                it.remove()
+            }
+        }
     }
 
     /**
@@ -314,7 +369,7 @@ class HomeEpgArtworkRepository(
 
         val cacheKey = buildCacheKey(parsed)
         cachedExternal(cacheKey)?.let { cached ->
-            if (cached.isLandscape && cached.url != null && !isImageFailed(cached.url)) {
+            if (cached.isLandscape && cached.url != null && !isLandscapeRejected(cached.url)) {
                 return cached
             }
             if (!cached.isLandscape) {
@@ -334,7 +389,7 @@ class HomeEpgArtworkRepository(
         }
         deferred.start()
         val external = deferred.await()
-        return if (external.isLandscape && external.url != null && !isImageFailed(external.url)) {
+        return if (external.isLandscape && external.url != null && !isLandscapeRejected(external.url)) {
             external
         } else {
             fallbackFor(originalIcon)
@@ -400,6 +455,32 @@ class HomeEpgArtworkRepository(
         return resolved
     }
 
+    private suspend fun acceptCandidate(url: String?, source: HomeArtSource): ResolvedHomeArtwork? {
+        val clean = url?.trim()?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isLandscapeRejected(it) } ?: return null
+        val validator = dimensionValidator ?: return ResolvedHomeArtwork(clean, source, isLandscape = true)
+        if (isKnownLandscape(clean) == true) {
+            return ResolvedHomeArtwork(clean, source, isLandscape = true)
+        }
+        val dims = try {
+            validator(clean)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (dims == null) {
+            markImageFailed(clean)
+            return null
+        }
+        val (w, h) = dims
+        if (!isSuitablyLandscape(w, h)) {
+            markNotLandscape(clean)
+            return null
+        }
+        recordAspect(clean, w, h)
+        return ResolvedHomeArtwork(clean, source, isLandscape = true)
+    }
+
     private suspend fun resolveThroughChain(parsed: ParsedEpgProgramme): ResolvedHomeArtwork {
         val candidateKinds = when {
             parsed.episode != null -> listOf(Kind.SERIES)
@@ -413,18 +494,16 @@ class HomeEpgArtworkRepository(
         if (imdbMatch != null) {
             val (matchedKind, imdbId) = imdbMatch
 
-            // Priority 2: BetterPosters landscape/background ONLY when installed and actually exposing `background`.
+            // Priority 2: BetterPosters landscape/background ONLY when installed and exposing genuinely landscape `background`.
             val bpUrl = try {
-                betterPostersBackground(matchedKind, imdbId)?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
+                betterPostersBackground(matchedKind, imdbId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.d(TAG, "BetterPosters background skipped: ${e.javaClass.simpleName}")
                 null
             }
-            if (bpUrl != null) {
-                return ResolvedHomeArtwork(bpUrl, HomeArtSource.BETTER_POSTERS, isLandscape = true)
-            }
+            acceptCandidate(bpUrl, HomeArtSource.BETTER_POSTERS)?.let { return it }
 
             // Priority 3: Cinemeta (or compatible installed metadata add-on) episode thumbnail or backdrop.
             val cinemetaArt = fetchMetaArtwork(cinemetaBase, matchedKind, imdbId, parsed.episode)
@@ -525,19 +604,10 @@ class HomeEpgArtworkRepository(
                     s == episode.season && ep == episode.episode
                 }
                 ?.str("thumbnail")
-                ?.trim()
-                ?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
-            if (matchedThumb != null) {
-                return ResolvedHomeArtwork(matchedThumb, HomeArtSource.CINEMETA_EPISODE, isLandscape = true)
-            }
+            acceptCandidate(matchedThumb, HomeArtSource.CINEMETA_EPISODE)?.let { return it }
         }
 
-        val background = meta.str("background")
-            ?.trim()
-            ?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
-        if (background != null) {
-            return ResolvedHomeArtwork(background, HomeArtSource.CINEMETA_BACKDROP, isLandscape = true)
-        }
+        acceptCandidate(meta.str("background"), HomeArtSource.CINEMETA_BACKDROP)?.let { return it }
         return null
     }
 
@@ -566,40 +636,46 @@ class HomeEpgArtworkRepository(
         if (matchedKind == Kind.SERIES && parsed.episode != null) {
             val still = try {
                 tmdbClient.episodeStill(apiKey, match.tmdbId, parsed.episode.season, parsed.episode.episode)
-                    ?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 null
             }
-            if (still != null) {
-                return ResolvedHomeArtwork(still, HomeArtSource.TMDB_EPISODE, isLandscape = true)
-            }
+            acceptCandidate(still, HomeArtSource.TMDB_EPISODE)?.let { return it }
         }
 
-        val backdrop = match.backdropUrl?.takeIf { TitleMatcher.isValidPosterUrl(it) && !isImageFailed(it) }
-        if (backdrop != null) {
-            return ResolvedHomeArtwork(backdrop, HomeArtSource.TMDB_BACKDROP, isLandscape = true)
-        }
+        acceptCandidate(match.backdropUrl, HomeArtSource.TMDB_BACKDROP)?.let { return it }
         return null
     }
 
-    private suspend fun fetchJsonObject(url: String): JsonObject? = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@withContext null
-                json.parseToJsonElement(body) as? JsonObject
+    private suspend fun fetchJsonObject(url: String): JsonObject? {
+        synchronized(jsonCacheLock) {
+            val cached = jsonCache[url]
+            if (cached != null && now() - cached.updatedAt < JSON_CACHE_TTL_MS) {
+                return cached.obj
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
         }
+        val fresh = withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@withContext null
+                    json.parseToJsonElement(body) as? JsonObject
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        synchronized(jsonCacheLock) {
+            jsonCache[url] = JsonCacheEntry(fresh, now())
+        }
+        return fresh
     }
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
@@ -609,11 +685,13 @@ class HomeEpgArtworkRepository(
         private const val TAG = "HomeEpgArtwork"
         private const val MAX_CONCURRENT_LOOKUPS = 3
         private const val MAX_CACHE_ENTRIES = 256
+        private const val MAX_JSON_CACHE_ENTRIES = 64
         private const val MAX_ASPECT_ENTRIES = 512
         private const val MAX_PREFETCH_BATCH = 3
         private const val POSITIVE_TTL_MS = 12 * 60 * 60_000L
         private const val NEGATIVE_TTL_MS = 20 * 60_000L
         private const val FAILED_URL_TTL_MS = 30 * 60_000L
+        private const val JSON_CACHE_TTL_MS = 15 * 60_000L
         private const val EXTRA_ADDONS_TTL_MS = 15 * 60_000L
     }
 }

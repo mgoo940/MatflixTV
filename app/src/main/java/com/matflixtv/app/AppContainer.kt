@@ -19,7 +19,10 @@ import com.matflixtv.app.data.epg.XmltvParser
 import com.matflixtv.app.data.repo.CatalogueSync
 import com.matflixtv.app.data.catalogue.tvLanguage
 import com.matflixtv.app.data.catalogue.countriesOfLanguage
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import com.matflixtv.app.data.repo.ProviderRepository
 import com.matflixtv.app.data.logos.LogoRepository
 import com.matflixtv.app.data.logos.LogoPackRepository
@@ -197,7 +200,19 @@ class AppContainer(context: Context) {
         com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json)
     }
     val unifiedVodSources: com.matflixtv.app.data.search.UnifiedVodSourceRegistry by lazy {
-        com.matflixtv.app.data.search.UnifiedVodSourceRegistry()
+        com.matflixtv.app.data.search.UnifiedVodSourceRegistry().also { registry ->
+            background.launch {
+                combine(
+                    settings.settings.map { it.mergeIptvStremioSearch }.distinctUntilChanged(),
+                    db.providerDao().observeAll(),
+                ) { merge, providers ->
+                    merge to com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers)
+                }.distinctUntilChanged().collect { (merge, sig) ->
+                    val changed = registry.invalidateForConfig(sig)
+                    if (!merge && !changed) registry.clear()
+                }
+            }
+        }
     }
 
     private val player = lazy {
