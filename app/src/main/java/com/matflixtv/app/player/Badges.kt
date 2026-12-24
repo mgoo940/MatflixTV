@@ -4,7 +4,7 @@ import kotlin.math.roundToInt
 
 /** What the playing stream is, as far as the player knows; null = not known (yet). */
 /** [measuredFrameRate]: timed from the first frames when the stream doesn't say ([frameRate] null); used by Match frame rate (#100) and the FPS badge (#127). */
-data class StreamFormats(val height: Int?, val frameRate: Float?, val audioChannels: Int?, val measuredFrameRate: Float? = null) {
+data class StreamFormats(val height: Int?, val frameRate: Float?, val audioChannels: Int?, val measuredFrameRate: Float? = null, val width: Int? = null) {
     /** Sound and no picture. */
     val radio: Boolean get() = height == null && audioChannels != null
     companion object { val UNKNOWN = StreamFormats(null, null, null) }

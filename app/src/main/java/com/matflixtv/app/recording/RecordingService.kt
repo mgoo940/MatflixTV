@@ -62,11 +62,23 @@ class RecordingService : Service() {
             }
             container.db.recordingDao().get(id)?.let { r -> repo.running.update { it + (id to r.copy(actualStart = it[id]?.actualStart ?: System.currentTimeMillis())) } }
             withContext(Dispatchers.Main) { holdLocks(s.keepAwake); notify(repo.running.value.values.map { it.title }) }
-            val status = runRecording(id, container.db, store, StreamCapture(container.http), shared,
-                otherStreams = { repo.running.value.size > 1 || container.isWatching() }, resolve = container.stalkerLinks::resolve, catchUp = container::catchUpLinks)
+            val status = runRecording(
+                id, container.db, store, StreamCapture(container.http), shared,
+                otherStreams = { repo.running.value.size > 1 || container.isWatching() },
+                resolve = container.stalkerLinks::resolve,
+                catchUp = container::catchUpLinks,
+                is4kChannel = { container.live4kRegistry.is4kLiveChannel(it) },
+                wasStoppedFor4k = repo::consumeStoppedFor4k,
+                on4kDetected = { chId -> container.live4kRegistry.markDetected4k(chId) },
+            )
             container.db.recordingDao().get(id)?.let { r ->
-                if (r.fromCatchUp && status == RecStatus.STOPPED && r.statusReason == STREAM_LOST) repo.prompt.value = Prompt.ResumeDownload(id, r.title)
-                else if (status == RecStatus.FAILED || r.statusReason != null && status == RecStatus.STOPPED) repo.prompt.value = Prompt.Notice(getString(R.string.vod_rec_notice_title_reason, r.title, r.statusReason?.let { s -> recordingReason(this@RecordingService, s) }.orEmpty()))
+                if (r.statusReason == com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON) {
+                    repo.prompt.value = Prompt.Notice(getString(R.string.live_4k_recording_unavailable), res = R.string.live_4k_recording_unavailable)
+                } else if (r.fromCatchUp && status == RecStatus.STOPPED && r.statusReason == STREAM_LOST) {
+                    repo.prompt.value = Prompt.ResumeDownload(id, r.title)
+                } else if (status == RecStatus.FAILED || r.statusReason != null && status == RecStatus.STOPPED) {
+                    repo.prompt.value = Prompt.Notice(getString(R.string.vod_rec_notice_title_reason, r.title, r.statusReason?.let { s -> recordingReason(this@RecordingService, s) }.orEmpty()))
+                }
             }
         }.also { job ->
             job.invokeOnCompletion {

@@ -666,12 +666,15 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             if (previewed.value?.id == ch.id) {
                 // Ensure persisted live pause setting is applied before the very first cold-start stream opens.
                 player.timeshiftMinutes = s.timeshiftMinutes
+                val is4kLive = c.live4kRegistry.is4kLiveChannel(ch, ch.displayName(strip.value)) ||
+                    c.live4kRegistry.is4kLiveChannel(src, src.displayName(strip.value))
                 val rewindMode = com.matflixtv.app.player.resolveLiveRewindMode(
                     timeshiftMinutes = s.timeshiftMinutes,
                     source = s.liveRewindSource,
                     channelSupportsCatchUp = src.archiveDays != null,
                     catchUpEnabledGlobally = s.catchUpOn,
                     catchUpFailedForChannel = src.id in failedCatchUpChannels,
+                    is4kLiveChannel = is4kLive,
                 )
                 val isXtreamCatchUp = p.type != com.matflixtv.app.data.db.ProviderType.M3U ||
                     src.catchupSource?.substringBefore('|')?.equals("xc", ignoreCase = true) == true
@@ -699,6 +702,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                     drm = src.drm(),
                     channelAudioDelayMs = channelAudioDelay(ch),
                     catchUpRewind = catchUpConfig,
+                    disableLocalTimeshift = is4kLive,
                 )
             }
             saveLast(ch, key)
@@ -720,7 +724,9 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         if (!c.parental.allow(lockedNow(ch, on), "c${ch.id}", on?.stop ?: (System.currentTimeMillis() + 3_600_000L), ask = true)) return false
         val p = c.db.providerDao().get(ch.providerId) ?: return false
         val src = if (ch.mergeHead) com.matflixtv.app.data.repo.ChannelMerge.pick(c.db, c.http, ch, settings.value.mergeBy, p.userAgent, p.login()) else ch
-        pm.play(src.streamUrl, p.userAgent, p.login(), drm = src.drm(), channelAudioDelayMs = channelAudioDelay(ch))
+        val is4kLive = c.live4kRegistry.is4kLiveChannel(ch, ch.displayName(strip.value)) ||
+            c.live4kRegistry.is4kLiveChannel(src, src.displayName(strip.value))
+        pm.play(src.streamUrl, p.userAgent, p.login(), drm = src.drm(), channelAudioDelayMs = channelAudioDelay(ch), disableLocalTimeshift = is4kLive)
         return true
     }
 
@@ -731,6 +737,18 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun saveLast(ch: ChannelEntity, key: String?) = c.settings.update { it.copy(lastLiveChannelId = ch.id, lastLiveEntryKey = key) }
 
     init {
+        player.onLive4kDetected = {
+            val headId = previewed.value?.id
+            val srcId = playingSource.takeIf { it > 0L }
+            if (headId != null) {
+                c.live4kRegistry.markDetected4k(headId)
+                c.recordings.onChannelDetected4k(headId)
+            }
+            if (srcId != null && srcId != headId) {
+                c.live4kRegistry.markDetected4k(srcId)
+                c.recordings.onChannelDetected4k(srcId)
+            }
+        }
         // Parental controls: a rated programme starting on the channel being watched (live or catch-up rewind) is checked like a new channel.
         viewModelScope.launch {
             now.collect {

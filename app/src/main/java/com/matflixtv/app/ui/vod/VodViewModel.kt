@@ -461,6 +461,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val isStremioBrowser: Boolean = false,
         /** Actual underlying source item selected, used for parental control and provider checks. */
         val sourceItem: VodItem? = null,
+        /** Source-specific episode remote identifier (used for media-server subtitles/intros). */
+        val sourceEpisodeRemoteId: String? = null,
     )
 
     private fun activeProviderIdSets(kind: Kind): Pair<Set<Long>, Set<Long>>? {
@@ -573,6 +575,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 sourceProviderId = choice.sourceItem.providerId,
                 isStremioBrowser = false,
                 sourceItem = choice.sourceItem,
+                sourceEpisodeRemoteId = choice.episode.remoteId,
             )
         }
         if (stremio != null) {
@@ -582,6 +585,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 sourceProviderId = stremio.sourceItem.providerId,
                 isStremioBrowser = true,
                 sourceItem = stremio.sourceItem,
+                sourceEpisodeRemoteId = stremio.episode.remoteId,
             )
         }
         return options
@@ -754,17 +758,19 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
 
         var stremioMeta: com.matflixtv.app.data.model.SeriesDetail? = null
-        val stremioOpt = group.stremioSources.firstOrNull()
-        val stremioPair = if (stremioOpt != null) {
-            val stProvider = providerOf(stremioOpt.item)
-            val sd = if (stProvider != null) {
-                runCatching { source(stProvider).seriesDetail(stremioOpt.item.remoteId) }
-                    .onFailure { Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", it) }
-                    .getOrNull()
-            } else null
-            stremioMeta = sd
-            sd?.episodes?.takeIf { it.isNotEmpty() }?.let { stremioOpt.item to it }
-        } else null
+        var stremioPair: Pair<VodItem, List<Episode>>? = null
+        for (stremioOpt in group.stremioSources) {
+            val stProvider = providerOf(stremioOpt.item) ?: continue
+            val sd = runCatching { source(stProvider).seriesDetail(stremioOpt.item.remoteId) }
+                .onFailure { Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", it) }
+                .getOrNull()
+            if (sd != null && stremioMeta == null) stremioMeta = sd
+            if (sd != null && sd.episodes.isNotEmpty()) {
+                stremioMeta = sd
+                stremioPair = stremioOpt.item to sd.episodes
+                break
+            }
+        }
 
         val merged = com.matflixtv.app.data.search.mergeSeriesEpisodes(iptvEpisodeSets, stremioPair)
         val base = primaryDetail ?: VodDetail(
@@ -988,11 +994,33 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             // #47: Plex keeps sidecar subtitles as separate streams; a failed lookup just plays without them.
             val subTarget = effectiveSourceItem ?: item
+            val sourceEpisodeId = resolveSourceEpisodeRemoteId(url, item, episode, effectiveProviderId) ?: episode
             val subs = if (p?.type == com.matflixtv.app.data.db.ProviderType.PLEX && subTarget != null)
-                runCatching { source(p).subtitles(episode.ifEmpty { subTarget.remoteId }) }.getOrDefault(emptyList()) else emptyList()
+                runCatching { source(p).subtitles(sourceEpisodeId.ifEmpty { subTarget.remoteId }) }.getOrDefault(emptyList()) else emptyList()
             val persistedItem = item?.let { ensurePersisted(it) }
-            startPlay(p, real, persistedItem, episode, startMs, subs + onlineSubs(persistedItem, episode))
+            startPlay(p, real, persistedItem, episode, startMs, subs + onlineSubs(persistedItem, episode), sourceEpisodeRemoteId = sourceEpisodeId)
         }
+    }
+
+    private fun resolveSourceEpisodeRemoteId(
+        url: String,
+        item: VodItem?,
+        episode: String,
+        sourceProviderId: Long?,
+    ): String? {
+        if (item == null || item.kind != Kind.SERIES) return null
+        val epMap = episodeSources.value[item.detailKey] ?: return null
+        for (epSrc in epMap.values) {
+            epSrc.iptvChoices.firstOrNull { it.episode.streamUrl == url }?.let { return it.episode.remoteId }
+            epSrc.stremioChoice?.takeIf { it.episode.streamUrl == url }?.let { return it.episode.remoteId }
+        }
+        val canonicalEp = details.value[item.detailKey]?.episodes?.firstOrNull { it.remoteId == episode } ?: return null
+        val epSrc = epMap[canonicalEp.season to canonicalEp.number] ?: return null
+        if (sourceProviderId != null) {
+            epSrc.iptvChoices.firstOrNull { it.sourceItem.providerId == sourceProviderId }?.let { return it.episode.remoteId }
+            epSrc.stremioChoice?.takeIf { it.sourceItem.providerId == sourceProviderId }?.let { return it.episode.remoteId }
+        }
+        return null
     }
 
     private fun resolveSourceItemForPlayback(
@@ -1067,14 +1095,16 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun startPlay(p: ProviderEntity?, url: String, item: VodItem?, episode: String, startMs: Long,
-                          subs: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList()) {
+                          subs: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(),
+                          sourceEpisodeRemoteId: String = episode) {
         player.play(url, p?.userAgent, p?.login(), vod = true, startMs = startMs, subtitles = subs,
             parallel = p?.type == com.matflixtv.app.data.db.ProviderType.PLEX || p?.type == com.matflixtv.app.data.db.ProviderType.JELLYFIN || p?.type == com.matflixtv.app.data.db.ProviderType.EMBY)
         learn?.cancel()
         introJob?.cancel()
         intro.value = null
-        if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && episode.isNotEmpty()) introJob = viewModelScope.launch {
-            runCatching { source(p).intro(episode) }.onFailure { Log.i("MatflixVod", "No intro markers: $it") }.getOrNull()?.let { intro.value = url to it }
+        val introId = sourceEpisodeRemoteId.ifEmpty { episode }
+        if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && introId.isNotEmpty()) introJob = viewModelScope.launch {
+            runCatching { source(p).intro(introId) }.onFailure { Log.i("MatflixVod", "No intro markers: $it") }.getOrNull()?.let { intro.value = url to it }
         }
         stayedOn = null
         playing = item?.takeIf { it.kind == Kind.SERIES }?.let { Triple(url, it, episode) }

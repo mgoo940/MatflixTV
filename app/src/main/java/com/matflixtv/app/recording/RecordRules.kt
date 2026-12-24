@@ -111,6 +111,7 @@ class RecordRules(
     private val programmes: suspend (ChannelEntity, from: Long, to: Long) -> List<GuideProgramme>,
     private val nameOf: suspend (ChannelEntity) -> String,
     private val now: () -> Long = System::currentTimeMillis,
+    private val is4kChannel: (ChannelEntity) -> Boolean = { false },
 ) {
     private val server get() = recordings.server
     private val dao = db.recordRuleDao()
@@ -121,6 +122,13 @@ class RecordRules(
     suspend fun save(rule: RecordRuleEntity) {
         // A series picked on a keyed Dispatcharr channel becomes the server's own series rule (keyword rules stay here).
         val ch = rule.channelId?.takeIf { !rule.keyword }?.let { db.channelDao().get(it) }
+        if (ch != null && !rule.anyChannel && server?.serves(ch) != true && is4kChannel(ch)) {
+            recordings.prompt.value = Prompt.Notice(
+                com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON,
+                res = com.matflixtv.app.R.string.live_4k_recording_unavailable,
+            )
+            return
+        }
         val r = try {
             if (ch != null && server?.serves(ch) == true && server?.seriesRule(ch, rule.text) == true) rule.copy(server = true) else rule
         } catch (e: ServerRecordError) { recordings.prompt.value = Prompt.Notice(rule.text, res = e.resId); return }
@@ -155,7 +163,7 @@ class RecordRules(
 
     private suspend fun schedule(rule: RecordRuleEntity) {
         val t = now()
-        val hits = airings(rule).filter { it.p.start > t && it.p.start < t + AHEAD && (rule.keyword || norm(it.p.title) == norm(rule.text)) }
+        val hits = airings(rule).filter { it.p.start > t && it.p.start < t + AHEAD && !is4kChannel(it.ch) && (rule.keyword || norm(it.p.title) == norm(rule.text)) }
         if (hits.isEmpty()) return
         recordings.learnLimit(rule.providerId)
         val general = generalDetails(hits)
@@ -185,6 +193,7 @@ class RecordRules(
         for (r in rows) {
             val at = r.programmeStart ?: continue
             val ch = r.channelId?.let { db.channelDao().get(it) } ?: continue
+            if (is4kChannel(ch)) continue
             val same = programmes(ch, at - MOVED, at + MOVED).filter { it.title == r.title && it.desc == r.description && it.episodeNum == r.episodeNum }
             if (same.isEmpty() || same.any { it.start == at }) continue
             val p = same.filter { it.start > now() && kotlin.math.abs(it.start - at) <= MOVED && rows.none { o -> o.channelId == r.channelId && o.programmeStart == it.start } }

@@ -30,6 +30,8 @@ sealed interface CaptureEnd {
     data object StorageFull : CaptureEnd
     data class WriteError(val message: String) : CaptureEnd
     data class Unsupported(val why: String) : CaptureEnd
+    /** 4K/UHD live streams cannot be recorded locally. */
+    data object Unsupported4k : CaptureEnd
     /** Resuming a download: the server can only send it from the start. */
     data object CantResume : CaptureEnd
     /** The channel's address couldn't be had (a Stalker portal's link). */
@@ -91,7 +93,13 @@ class StreamCapture(
                                 }
                             }
                             when (val p = parsed?.first) {
-                                is Hls.Master -> hls = p.variants.maxBy { it.bandwidth }.url
+                                is Hls.Master -> {
+                                    val chosen = p.variants.maxBy { it.bandwidth }
+                                    if (com.matflixtv.app.player.is4kVideoDimensions(chosen.width, chosen.height)) {
+                                        throw Ended(CaptureEnd.Unsupported4k)
+                                    }
+                                    hls = chosen.url
+                                }
                                 is Hls.Media -> { hls = parsed.second; appendMedia(p, req, w, seq, deadline, wholeFile) }
                                 null -> Unit
                             }

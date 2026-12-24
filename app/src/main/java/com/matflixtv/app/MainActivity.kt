@@ -185,7 +185,8 @@ class MainActivity : ComponentActivity() {
                 com.matflixtv.app.ui.LocalVodTitleScale provides app.settings.collectAsState().value.vodTitleSize.scale,
                 com.matflixtv.app.ui.LocalRemoveVodTitlePrefixes provides app.settings.collectAsState().value.removeVodTitlePrefixes,
                 com.matflixtv.app.ui.LocalTmdbKey provides app.settings.collectAsState().value.let { s -> s.tmdbKey.takeIf { s.tmdbOn && it.isNotBlank() } },
-                com.matflixtv.app.ui.vod.LocalBetterPosters provides (application as IptvApp).container.betterPosters) {
+                com.matflixtv.app.ui.vod.LocalBetterPosters provides (application as IptvApp).container.betterPosters,
+                com.matflixtv.app.ui.vod.LocalVodPosterFallback provides (application as IptvApp).container.vodPosterFallback) {
             val catchUp = app.settings.collectAsState().value.catchUpOn
             androidx.compose.runtime.SideEffect { com.matflixtv.app.ui.catchUpOn = catchUp }
             val vodTabs = app.settings.collectAsState().value.vodTabs

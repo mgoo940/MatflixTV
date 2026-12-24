@@ -89,6 +89,17 @@ internal fun extractImdbId(raw: String?): String? {
 }
 
 /**
+ * Normalizes and validates a poster URL string from a playlist or Stremio catalogue response.
+ * Upgrades protocol-relative (`//host/path`) URLs to `https://` and rejects blank, placeholder,
+ * or malformed URLs so downstream artwork fallbacks trigger cleanly.
+ */
+fun normalizePosterUrl(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
+    return normalized.takeIf { com.matflixtv.app.data.addons.TitleMatcher.isValidPosterUrl(it) }
+}
+
+/**
  * Computes a stable deduplication key for a Stremio search result across Cinemeta and installed add-ons.
  * Prioritises IMDb IDs, then other stable metadata IDs, falling back to normalised title + year.
  */
@@ -369,7 +380,7 @@ class StremioSearchRepository(
             val rawId = obj.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val name = obj.str("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val imdbId = extractImdbId(obj.str("imdb_id")) ?: extractImdbId(rawId)
-            val poster = obj.str("poster")?.trim()?.takeIf { it.isNotEmpty() }
+            val poster = normalizePosterUrl(obj.str("poster")) ?: normalizePosterUrl(obj.str("thumbnail"))
             val year = (obj.str("releaseInfo") ?: obj.str("year"))?.take(4)?.toIntOrNull()
             val rating = obj["imdbRating"]?.let {
                 (it as? JsonPrimitive)?.doubleOrNull ?: (it as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
@@ -404,7 +415,7 @@ class StremioSearchRepository(
             val existing = existingByProvider[hit.providerId]?.get(hit.remoteId)
             if (existing != null) {
                 existing.copy(
-                    poster = existing.poster?.takeIf { it.isNotBlank() } ?: hit.poster,
+                    poster = normalizePosterUrl(existing.poster) ?: hit.poster,
                     year = existing.year ?: hit.year,
                     rating = existing.rating ?: hit.rating,
                 )

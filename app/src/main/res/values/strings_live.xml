@@ -202,4 +202,6 @@
     <string name="live_menu_timed_start">Start Recording At</string>
     <string name="live_menu_timed_length">From %1$s, Record For</string>
     <string name="live_reminder_switching">Switches to it at %1$s</string>
+    <string name="live_4k_timeshift_unavailable">Live pause and rewind are unavailable on 4K channels.</string>
+    <string name="live_4k_recording_unavailable">Recording is unavailable on 4K channels.</string>
 </resources>

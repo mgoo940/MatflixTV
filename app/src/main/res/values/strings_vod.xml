@@ -87,6 +87,8 @@
     <string name="vod_btn_from_start">"↺  From Start"</string>
     <string name="vod_btn_play">"▶  Play"</string>
     <string name="vod_btn_choose_source">Choose Source</string>
+    <string name="vod_btn_choose_source_episode">Choose Source (S%1$d · E%2$d)</string>
+    <string name="vod_choose_source_episode_title">Choose Source · S%1$d E%2$d</string>
     <string name="vod_source_matflixtv">MatflixTV</string>
     <string name="vod_source_matflixtv_variant">MatflixTV · %1$s</string>
     <string name="vod_source_variant">%1$s · %2$s</string>

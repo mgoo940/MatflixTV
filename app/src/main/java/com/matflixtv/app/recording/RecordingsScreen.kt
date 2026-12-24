@@ -79,6 +79,7 @@ private val FIXED_REASONS = mapOf(
     CANT_RESUME to R.string.vod_rec_reason_cant_resume,
     "Failed — provider refused a second stream" to R.string.vod_rec_reason_second_stream,
     "Stopped — storage full" to R.string.vod_rec_reason_storage_full,
+    com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON to R.string.live_4k_recording_unavailable,
 )
 private val DRM_REASON = Regex("This channel uses DRM \\((.*)\\) and can't be recorded")
 private val UNSUPPORTED_REASON = Regex("This channel can't be recorded \\((.*)\\)")

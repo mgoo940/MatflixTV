@@ -707,6 +707,7 @@ fun VodDetailScreen(
         startMs: Long,
         sourceProviderId: Long?,
         sourceItem: VodItem?,
+        menuTitle: String? = null,
     ) = scope.launch {
         val links = vm.sourceChoices(url, item, sourceProviderId)
         if (links.isEmpty()) {
@@ -725,6 +726,7 @@ fun VodDetailScreen(
                         sourceItem = sourceItem ?: item,
                     )
                 },
+                menuTitle = menuTitle,
             )
         }
     }
@@ -737,12 +739,13 @@ fun VodDetailScreen(
         }
     }
     fun chooseEpisodeSource(ep: Episode, title: String, startMs: Long) {
+        val epMenuTitle = context.getString(R.string.vod_choose_source_episode_title, ep.season, ep.number)
         val unified = vm.unifiedEpisodeOptions(item, ep)
         if (unified.isNotEmpty()) {
-            sources = SourcePick(title, ep.remoteId, startMs, unified)
+            sources = SourcePick(title, ep.remoteId, startMs, unified, menuTitle = epMenuTitle)
         } else if (ep.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) {
             val stremioSource = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number)?.stremioChoice?.sourceItem
-            openStremioStreams(ep.streamUrl, title, ep.remoteId, startMs, stremioSource?.providerId, stremioSource ?: item)
+            openStremioStreams(ep.streamUrl, title, ep.remoteId, startMs, stremioSource?.providerId, stremioSource ?: item, menuTitle = epMenuTitle)
         }
     }
     val stremio = item.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true || item.kind == Kind.SERIES && d?.episodes?.firstOrNull()?.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true
@@ -791,11 +794,16 @@ fun VodDetailScreen(
         } else {
             val eps = d?.episodes.orEmpty()
             val seasons = eps.map { it.season }.distinct().sorted()
-            var season by remember(item.id) { mutableStateOf<Int?>(null) }
+            var season by remember(item.detailKey) { mutableStateOf<Int?>(null) }
+            var focusedEpisode by remember(item.detailKey) { mutableStateOf<Episode?>(null) }
             val seriesRows = rows.filter { it.kind == item.kind && it.itemId == effectiveId }
             val next = nextEpisode(eps, seriesRows)
             val sel = season ?: next?.episode?.season ?: seasons.firstOrNull()
-            var menuFor by remember(item.id) { mutableStateOf<Episode?>(null) }
+            var menuFor by remember(item.detailKey) { mutableStateOf<Episode?>(null) }
+            val activeSourceEp = resolveActiveSourceEpisode(eps, sel, focusedEpisode, next?.episode)
+            val activeSourceRow = activeSourceEp?.let { ep -> seriesRows.find { it.episode == ep.remoteId } }
+            val canChooseActiveSource = activeSourceEp != null &&
+                (vm.hasUnifiedSourcesForEpisode(item, activeSourceEp) || activeSourceEp.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY))
             fun defaultEpisodeSourceItem(ep: Episode): VodItem? {
                 val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number) ?: return null
                 return epSrc.iptvChoices.firstOrNull()?.sourceItem ?: epSrc.stremioChoice?.sourceItem
@@ -819,9 +827,12 @@ fun VodDetailScreen(
                             onPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
                         }
                     }
-                    if (ne != null && (vm.hasUnifiedSourcesForEpisode(item, ne) || ne.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY))) {
-                        Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) {
-                            chooseEpisodeSource(ne, ntitle!!, neStart)
+                    if (canChooseActiveSource && activeSourceEp != null) {
+                        Btn(
+                            stringResource(R.string.vod_btn_choose_source_episode, activeSourceEp.season, activeSourceEp.number),
+                            Modifier.testTag("vod_choose_source_btn"),
+                        ) {
+                            chooseEpisodeSource(activeSourceEp, episodeTitle(activeSourceEp), resumeAt(activeSourceRow))
                         }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
@@ -838,7 +849,7 @@ fun VodDetailScreen(
                 LazyRow(state = seasonState, horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 50.dp),
                     modifier = Modifier.padding(bottom = 13.dp).focusProperties { enter = { selFocus } }.focusGroup()) {
                     items(seasons, key = { it }) { s ->
-                        FocusBox(onClick = { season = s }, onFocused = { season = s }, modifier = if (s == sel) Modifier.focusRequester(selFocus) else Modifier) { f ->
+                        FocusBox(onClick = { season = s }, onFocused = { season = s }, modifier = (if (s == sel) Modifier.focusRequester(selFocus) else Modifier).testTag("vod_season_tab_$s")) { f ->
                             Text(stringResource(R.string.vod_season_tab, s), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1,
                                 color = if (s == sel) Color.Black else LocalTheme.current.colors.muted,
                                 modifier = Modifier.border(1.5.dp, if (f) Color.White else Color.Transparent, RoundedCornerShape(17.dp)).padding(2.dp)
@@ -851,10 +862,12 @@ fun VodDetailScreen(
                     items(eps.filter { it.season == sel }, key = { "${it.season}:${it.number}:${it.remoteId}" }) { ep ->
                         val r = seriesRows.find { it.episode == ep.remoteId }
                         FocusBox(onClick = {
+                            focusedEpisode = ep
                             val src = defaultEpisodeSourceItem(ep)
                             onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
                         },
-                            modifier = Modifier.width(216.dp).onLongOk { menuFor = ep }) { f ->
+                            onFocused = { focusedEpisode = ep },
+                            modifier = Modifier.width(216.dp).testTag("vod_episode_card_${ep.season}_${ep.number}").onLongOk { focusedEpisode = ep; menuFor = ep }) { f ->
                             Column {
                                 Box(
                                     Modifier.graphicsLayer { val s = if (f) 1.06f else 1f; scaleX = s; scaleY = s }
@@ -895,12 +908,12 @@ fun VodDetailScreen(
         }
         sources?.let { pick ->
             ContextMenu(
-                stringResource(R.string.vod_btn_choose_source),
+                pick.menuTitle ?: stringResource(R.string.vod_btn_choose_source),
                 pick.options.map { opt ->
                     opt.label to {
                         sources = null
                         if (opt.isStremioBrowser) {
-                            openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
+                            openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem, menuTitle = pick.menuTitle)
                         } else {
                             onPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
                         }
@@ -911,11 +924,37 @@ fun VodDetailScreen(
     }
 }
 
+/**
+ * Resolves which episode the main Choose Source button should target on [VodDetailScreen]:
+ * prefers the currently focused/browsed episode in [selectedSeason] (refreshing from [episodes]
+ * after unified merging), otherwise falls back to [nextEpisode] in [selectedSeason], then the
+ * first episode in [selectedSeason], and finally [nextEpisode] or the first available episode.
+ */
+internal fun resolveActiveSourceEpisode(
+    episodes: List<Episode>,
+    selectedSeason: Int?,
+    focusedEpisode: Episode?,
+    nextEpisode: Episode?,
+): Episode? {
+    if (episodes.isEmpty()) return nextEpisode
+    if (focusedEpisode != null && (selectedSeason == null || focusedEpisode.season == selectedSeason)) {
+        episodes.firstOrNull { it.season == focusedEpisode.season && it.number == focusedEpisode.number }?.let { return it }
+    }
+    if (nextEpisode != null && (selectedSeason == null || nextEpisode.season == selectedSeason)) {
+        return episodes.firstOrNull { it.season == nextEpisode.season && it.number == nextEpisode.number } ?: nextEpisode
+    }
+    if (selectedSeason != null) {
+        episodes.firstOrNull { it.season == selectedSeason }?.let { return it }
+    }
+    return nextEpisode ?: episodes.firstOrNull()
+}
+
 private class SourcePick(
     val title: String,
     val episode: String,
     val startMs: Long,
     val options: List<VodViewModel.UnifiedPlayOption>,
+    val menuTitle: String? = null,
 )
 
 @Composable

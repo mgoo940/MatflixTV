@@ -166,6 +166,81 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         return "$IMAGE_BASE_W500$stillPath"
     }
 
+    /** Looks up a poster URL (`w342`) directly by IMDb identifier using TMDB `/3/find/{imdb_id}`. */
+    suspend fun posterByImdbId(key: String, series: Boolean, imdbId: String): String? {
+        val cleanId = TitleMatcher.extractImdbId(imdbId) ?: return null
+        val url = base.newBuilder()
+            .addPathSegments("3/find/$cleanId")
+            .addQueryParameter("external_source", "imdb_id")
+            .build()
+        val root = json.parseToJsonElement(get(key, url)).jsonObject
+        val results = root[if (series) "tv_results" else "movie_results"]?.jsonArray.orEmpty()
+            .mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+        val posterPath = results.firstNotNullOfOrNull { o ->
+            o["poster_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") }
+        } ?: return null
+        return "$IMAGE_BASE_W342$posterPath"
+    }
+
+    /**
+     * Conservative TMDB poster search (`w342`) using exact/article-stripped title and year matching.
+     * Rejects ambiguous matches rather than returning unrelated poster artwork.
+     */
+    suspend fun searchPoster(key: String, series: Boolean, title: String, year: Int?): String? {
+        val clean = title.trim()
+        if (clean.isEmpty()) return null
+        val targetNorm = TitleMatcher.normalizeTitle(clean)
+        if (targetNorm.isEmpty()) return null
+        val url = base.newBuilder().addPathSegments(if (series) "3/search/tv" else "3/search/movie")
+            .addQueryParameter("query", clean)
+            .apply { if (year != null) addQueryParameter(if (series) "first_air_date_year" else "year", "$year") }
+            .build()
+        val results = json.parseToJsonElement(get(key, url)).jsonObject["results"]?.jsonArray.orEmpty()
+            .mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+        if (results.isEmpty()) return null
+
+        val nameKey = if (series) "name" else "title"
+        val origNameKey = if (series) "original_name" else "original_title"
+        val dateKey = if (series) "first_air_date" else "release_date"
+
+        data class PosterCandidate(val primaryNorm: String, val origNorm: String, val year: Int?, val posterPath: String?)
+
+        val candidates = results.mapNotNull { o ->
+            val primary = o[nameKey]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val orig = o[origNameKey]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val y = o[dateKey]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+            val poster = o["poster_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") }
+            if (primary.isBlank() && orig.isBlank()) return@mapNotNull null
+            PosterCandidate(TitleMatcher.normalizeTitle(primary), TitleMatcher.normalizeTitle(orig), y, poster)
+        }
+        if (candidates.isEmpty()) return null
+
+        val exact = candidates.filter { it.primaryNorm == targetNorm || (it.origNorm.isNotEmpty() && it.origNorm == targetNorm) }
+        val stripArticle = { s: String -> s.replaceFirst(Regex("^(?:the|a|an)\\s+"), "").trim() }
+        val targetNoArticle = stripArticle(targetNorm)
+        val article = if (exact.isEmpty() && targetNoArticle.isNotEmpty()) {
+            candidates.filter {
+                stripArticle(it.primaryNorm) == targetNoArticle ||
+                    (it.origNorm.isNotEmpty() && stripArticle(it.origNorm) == targetNoArticle)
+            }
+        } else {
+            emptyList()
+        }
+
+        val picked = if (year != null) {
+            exact.filter { it.year == year }.singleOrNull()
+                ?: exact.filter { it.year != null && kotlin.math.abs(it.year - year) == 1 }.singleOrNull()
+                ?: article.filter { it.year == year }.singleOrNull()
+                ?: article.filter { it.year != null && kotlin.math.abs(it.year - year) == 1 }.singleOrNull()
+        } else {
+            exact.singleOrNull()
+                ?: exact.filter { it.primaryNorm == targetNorm }.singleOrNull()
+                ?: article.singleOrNull()
+        }
+        val posterPath = picked?.posterPath ?: return null
+        return "$IMAGE_BASE_W342$posterPath"
+    }
+
     /** Genre id → name in [language] (ISO 639-1). */
     suspend fun genres(key: String, series: Boolean, language: String): Map<Int, String> {
         val url = base.newBuilder().addPathSegments(if (series) "3/genre/tv/list" else "3/genre/movie/list").addQueryParameter("language", language).build()
@@ -233,6 +308,7 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         const val MIN_VOTES = 10L
         const val IMAGE_BASE_W780 = "https://image.tmdb.org/t/p/w780"
         const val IMAGE_BASE_W500 = "https://image.tmdb.org/t/p/w500"
+        const val IMAGE_BASE_W342 = "https://image.tmdb.org/t/p/w342"
     }
 }
 

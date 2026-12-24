@@ -40,13 +40,34 @@ class RecordingRepository(
     private val now: () -> Long = System::currentTimeMillis,
     /** Dispatcharr channels with a key record on the server. */
     val server: ServerRecorder? = null,
+    /** Identifies 4K/UHD live channels where local recording is disabled. */
+    private val is4kChannel: (ChannelEntity) -> Boolean = { false },
 ) {
     private val dao = db.recordingDao()
     val prompt = MutableStateFlow<Prompt?>(null)
     /** Recordings the service is running now, by id (set by the service). */
     val running = MutableStateFlow<Map<Long, RecordingEntity>>(emptyMap())
+    /** Active local recording IDs cancelled because their channel was detected as 4K at runtime. */
+    private val stoppedFor4k = java.util.Collections.synchronizedSet(HashSet<Long>())
     /** "Keep recording" was picked: further plays are refused with a notice, not asked again, until recordings end. */
     private var declined = false
+
+    fun consumeStoppedFor4k(id: Long): Boolean = stoppedFor4k.remove(id)
+
+    private fun notify4kBlocked() {
+        prompt.value = Prompt.Notice(com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON, res = R.string.live_4k_recording_unavailable)
+    }
+
+    /** Stops any active local recordings on [channelId] after runtime 4K detection without deleting completed recordings. */
+    fun onChannelDetected4k(channelId: Long) {
+        val active = running.value.values.filter { it.channelId == channelId && it.serverId == null }
+        if (active.isEmpty()) return
+        active.forEach { r ->
+            stoppedFor4k.add(r.id)
+            stopService(r.id)
+        }
+        notify4kBlocked()
+    }
 
     fun observe(): Flow<List<RecordingEntity>> = dao.observeAll()
 
@@ -67,11 +88,13 @@ class RecordingRepository(
         val r = row(ch, displayName, s, current?.title ?: "Live recording", current?.desc, t,
             current?.let { it.stop + s.endLateMin * MIN } ?: (t + NO_GUIDE_CAP), null).copy(episodeNum = current?.episodeNum)
         if (onServer(ch, r, R.string.vod_rec_notice_recording, listOf(r.title))) return
+        if (is4kChannel(ch)) { notify4kBlocked(); return }
         startNow(r, displayName)
     }
 
     /** A programme already shown, saved from catch-up now (#103). Uses a connection like Record now. */
     suspend fun recordCatchUp(ch: ChannelEntity, displayName: String, p: GuideProgramme) {
+        if (is4kChannel(ch)) { notify4kBlocked(); return }
         val r = row(ch, displayName, settings(), p.title, p.desc, p.start, p.stop, null).copy(episodeNum = p.episodeNum)
         startNow(r, displayName)
     }
@@ -90,11 +113,14 @@ class RecordingRepository(
     /** An interrupted catch-up download (#103): goes on from where it stopped, into the same file. */
     suspend fun resumeDownload(id: Long) {
         val r = dao.get(id)?.takeIf { it.fromCatchUp && it.status != RecStatus.RECORDING && it.location != null } ?: return
+        val ch = r.channelId?.let { db.channelDao().get(it) }
+        if (ch != null && is4kChannel(ch)) { notify4kBlocked(); return }
         startNow(r, r.channelName)
     }
 
     suspend fun schedule(ch: ChannelEntity, displayName: String, p: GuideProgramme) {
         if (onServer(ch, planned(ch, displayName, p, settings()), R.string.vod_rec_notice_scheduled, listOf(p.title, dayDate(p.start), clockTime(p.start)))) return
+        if (is4kChannel(ch)) { notify4kBlocked(); return }
         learnLimit(ch.providerId)
         val r = add(ch, displayName, p)
         val over = r.id in overLimit(dao.withStatus(RecStatus.SCHEDULED, RecStatus.RECORDING), storedLimit)
@@ -199,6 +225,8 @@ class RecordingRepository(
     suspend fun onWarn(id: Long) {
         val r = dao.get(id)?.takeIf { it.status == RecStatus.SCHEDULED && it.serverId == null } ?: return
         if (!settings().recordingOn) return
+        val ch = r.channelId?.let { db.channelDao().get(it) }
+        if (ch != null && is4kChannel(ch)) return
         val (inUse, canFree) = inUseFor(r)
         if (gate(limitFor(r.providerId), inUse, canFree) == Gate.ASK) prompt.value = Prompt.StartsSoon(id, r.title, r.channelName, r.scheduledStart)
     }
@@ -215,8 +243,15 @@ class RecordingRepository(
         if ((prompt.value as? Prompt.StartsSoon)?.id == id) prompt.value = null
         fun end(status: RecStatus, reason: String) = scope.launch { dao.update(r.copy(status = status, statusReason = reason)) }
         if (r.skipAsked) { dao.update(r.copy(status = RecStatus.SKIPPED, statusReason = "Skipped — you were watching")); return }
-        if (r.channelId == null || db.channelDao().get(r.channelId) == null) {
+        val ch = r.channelId?.let { db.channelDao().get(it) }
+        if (ch == null) {
             dao.update(r.copy(status = RecStatus.FAILED, statusReason = "Channel no longer in the playlist")); return
+        }
+        if (is4kChannel(ch)) {
+            disarm(id)
+            dao.update(r.copy(status = RecStatus.FAILED, statusReason = com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON))
+            notify4kBlocked()
+            return
         }
         val (inUse, canFree) = inUseFor(r)
         when (gate(limitFor(r.providerId), inUse, canFree)) {

@@ -19,7 +19,10 @@ import java.io.OutputStream
  */
 suspend fun runRecording(id: Long, db: AppDatabase, store: RecordingStore, capture: StreamCapture, shared: SharedCapture, otherStreams: () -> Boolean,
                          now: () -> Long = System::currentTimeMillis, resolve: suspend (String) -> String = { it },
-                         catchUp: suspend (ProviderEntity, ChannelEntity, Long, Long) -> List<String> = { _, _, _, _ -> emptyList() }): RecStatus {
+                         catchUp: suspend (ProviderEntity, ChannelEntity, Long, Long) -> List<String> = { _, _, _, _ -> emptyList() },
+                         is4kChannel: (ChannelEntity) -> Boolean = { false },
+                         wasStoppedFor4k: (Long) -> Boolean = { false },
+                         on4kDetected: (Long) -> Unit = {}): RecStatus {
     val dao = db.recordingDao()
     val row = dao.get(id) ?: return RecStatus.FAILED
     suspend fun finish(status: RecStatus, reason: String?, location: String?, bytes: Long): RecStatus {
@@ -30,6 +33,7 @@ suspend fun runRecording(id: Long, db: AppDatabase, store: RecordingStore, captu
     }
     val ch = row.channelId?.let { db.channelDao().get(it) } ?: return finish(RecStatus.FAILED, "Channel no longer in the playlist", null, 0)
     val p = db.providerDao().get(ch.providerId) ?: return finish(RecStatus.FAILED, "Channel no longer in the playlist", null, 0)
+    if (is4kChannel(ch)) return finish(RecStatus.FAILED, com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON, null, 0)
     // The capture copies bytes as they come: an encrypted stream would make an unplayable file.
     ch.drmType?.let { return finish(RecStatus.FAILED, "This channel uses DRM ($it) and can't be recorded", null, 0) }
     // Already over (#103): saved from catch-up, as fast as the provider sends it, until its end.
@@ -77,14 +81,26 @@ suspend fun runRecording(id: Long, db: AppDatabase, store: RecordingStore, captu
             CaptureEnd.StorageFull -> done(RecStatus.STOPPED, "Stopped — storage full")
             is CaptureEnd.WriteError -> done(RecStatus.STOPPED, "Stopped — ${end.message}")
             is CaptureEnd.Unsupported -> done(RecStatus.FAILED, "This channel can't be recorded (${end.why})")
+            CaptureEnd.Unsupported4k -> {
+                on4kDetected(ch.id)
+                runCatching { out.close() }
+                if (!resume) runCatching { store.delete(location) }
+                finish(RecStatus.STOPPED, com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON, if (resume) location else null, if (resume) from else 0)
+            }
             is CaptureEnd.NoLink -> done(RecStatus.FAILED, "Failed — ${end.message ?: "no stream link"}")
             CaptureEnd.CantResume -> done(RecStatus.STOPPED, CANT_RESUME)
         }
     } catch (e: CancellationException) {
         withContext(NonCancellable) {
-            // Stopped at (or after) its end, e.g. handed over to the next programme on the channel: that's a finished one.
-            val endedNormally = !past && (dao.get(id)?.scheduledEnd ?: Long.MAX_VALUE) <= now() + 1_000
-            done(if (endedNormally) RecStatus.DONE else RecStatus.STOPPED, null)
+            if (wasStoppedFor4k(id)) {
+                runCatching { out.close() }
+                if (!resume) runCatching { store.delete(location) }
+                finish(RecStatus.STOPPED, com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON, if (resume) location else null, if (resume) from else 0)
+            } else {
+                // Stopped at (or after) its end, e.g. handed over to the next programme on the channel: that's a finished one.
+                val endedNormally = !past && (dao.get(id)?.scheduledEnd ?: Long.MAX_VALUE) <= now() + 1_000
+                done(if (endedNormally) RecStatus.DONE else RecStatus.STOPPED, null)
+            }
         }
         throw e
     }

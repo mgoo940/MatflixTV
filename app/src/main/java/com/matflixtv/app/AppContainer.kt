@@ -157,6 +157,24 @@ class AppContainer(context: Context) {
             },
         )
     }
+    val vodPosterFallback: com.matflixtv.app.data.addons.VodPosterFallbackRepository by lazy {
+        com.matflixtv.app.data.addons.VodPosterFallbackRepository(
+            http = http,
+            json = json,
+            scope = background,
+            unifiedVodSources = unifiedVodSources,
+            tmdbClient = tmdbClient,
+            tmdbConfig = { settings.settings.first().let { it.tmdbOn to it.tmdbKey } },
+            extraMetaAddons = {
+                db.providerDao().all()
+                    .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
+                    .flatMap { prov ->
+                        runCatching { stremioAuth.addons(prov.password.orEmpty()) }.getOrDefault(emptyList())
+                    }
+                    .distinctBy { it.base.lowercase() }
+            },
+        )
+    }
     // After [settings]: started any earlier, it could run before that field is set (a crash at app start).
     init { background.launch { settings.settings.collect { com.matflixtv.app.data.epg.guideWorkHigh = it.updateSpeed == com.matflixtv.app.data.settings.UpdateSpeed.HIGH } } }
     val parental by lazy { com.matflixtv.app.data.parental.ParentalGate(settings) }
@@ -260,6 +278,8 @@ class AppContainer(context: Context) {
         com.matflixtv.app.recording.RecordingScheduler(appContext, db.recordingDao(), startNow = { recordings.onStart(it) }) // through the gate, as the alarm would
     }
 
+    val live4kRegistry = com.matflixtv.app.player.Live4kRegistry()
+
     val recordings: com.matflixtv.app.recording.RecordingRepository by lazy {
         background.launch {
             db.providerDao().all().forEach { p -> p.maxConnections?.let { limits[p.id] = it } }
@@ -274,6 +294,7 @@ class AppContainer(context: Context) {
             watching = ::isWatching, scope = background,
             server = com.matflixtv.app.recording.ServerRecorder(db, { p ->
                 p.password?.takeIf { it.isNotBlank() }?.let { com.matflixtv.app.data.source.DispatcharrApi(p.url, it, http, json) } }, appContext::getString),
+            is4kChannel = { live4kRegistry.is4kLiveChannel(it) },
         )
     }
 
@@ -290,7 +311,8 @@ class AppContainer(context: Context) {
                     (r.anyChannel || id == r.channelId) && (cats.isEmpty() || cat in cats) }
             },
             programmes = { ch, from, to -> guide.programmes(listOf(ch), from, to)[ch.id].orEmpty() },
-            nameOf = { ch -> ch.displayName(strip(ch.providerId)) })
+            nameOf = { ch -> ch.displayName(strip(ch.providerId)) },
+            is4kChannel = { live4kRegistry.is4kLiveChannel(it) })
     }
 
     /** Xtream: asks the provider for the login's stream limit and keeps it; falls back to the last known one. */

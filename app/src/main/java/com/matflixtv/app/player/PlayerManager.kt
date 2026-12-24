@@ -141,7 +141,7 @@ class PlayerManager(private val context: Context) {
         if (player.playbackState != Player.STATE_IDLE || wantedDecoder == audioDecoder && wantedBufferSeconds == bufferSeconds) return
         // Idle with a stream (a failed one waiting to retry): the new player must load it again, or it stays empty.
         val u = url
-        if (u != null) { this.url = null; reload(u, userAgent, login, vod, drm, null) } else applyDecoder()
+        if (u != null) { this.url = null; reload(u, userAgent, login, vod, drm, null, disableLocalTimeshift = localTimeshiftDisabled) } else applyDecoder()
     }
 
     /** Media3 1.5's subtitle renderer never forgets a network error, and from then on can keep the player buffering for good,
@@ -215,12 +215,14 @@ class PlayerManager(private val context: Context) {
             ?.let { g -> (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let { g.getTrackFormat(it) } }
         val v = selected(C.TRACK_TYPE_VIDEO)
         val a = selected(C.TRACK_TYPE_AUDIO)
-        val size = player.videoSize.height.takeIf { it > 0 && v != null } // the old stream's size lingers until the new one decodes
+        val sizeH = player.videoSize.height.takeIf { it > 0 && v != null } // the old stream's size lingers until the new one decodes
+        val sizeW = player.videoSize.width.takeIf { it > 0 && v != null }
         val f = StreamFormats(
-            height = size ?: v?.height?.takeIf { it != Format.NO_VALUE },
+            height = sizeH ?: v?.height?.takeIf { it != Format.NO_VALUE },
             frameRate = v?.frameRate?.takeIf { it > 0f },
             audioChannels = a?.channelCount?.takeIf { it != Format.NO_VALUE },
             measuredFrameRate = measuredFps.takeIf { v != null },
+            width = sizeW ?: v?.width?.takeIf { it != Format.NO_VALUE },
         )
         // Every track the stream offers and whether this box can decode it: shows why a stream starts audio-only.
         if (f != _formats.value) Log.i(TAG, "formats $f ${a?.sampleMimeType} stream par ${v?.pixelWidthHeightRatio} ${tail(url)} tracks " +
@@ -229,6 +231,35 @@ class PlayerManager(private val context: Context) {
             " text " + player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.joinToString { g ->
                 g.getTrackFormat(0).let { "${it.sampleMimeType}/${it.language}${if (g.isSelected) "*" else ""}" } })
         _formats.value = f
+        handleRuntime4kCheck(f)
+    }
+
+    /**
+     * Runtime fallback for unlabelled 4K live channels: once decoded video dimensions reach 4K/UHD,
+     * caches the channel as 4K for the session and tears down any active local timeshift buffer once
+     * so playback switches cleanly to direct live streaming without restart loops.
+     * Never restricts VOD playback or provider catch-up streams.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun handleRuntime4kCheck(f: StreamFormats) {
+        if (vod || url == null || !is4kVideoDimensions(f.width, f.height)) return
+        _live4kRestricted.value = true
+        if (!live4kNotified) {
+            live4kNotified = true
+            onLive4kDetected?.invoke(url)
+        }
+        if (!localTimeshiftDisabled) {
+            localTimeshiftDisabled = true
+            if (shift != null) {
+                Log.i(TAG, "4K live stream detected (${f.width}x${f.height}) for ${tail(url)}; disabling local timeshift and switching to direct playback")
+                closeShift()
+                player.stop()
+                player.clearMediaItems()
+                closeLive()
+                player.playWhenReady = true
+                start()
+            }
+        }
     }
     private var userAgent: String? = null
     private var retries = 0
@@ -557,12 +588,18 @@ class PlayerManager(private val context: Context) {
     fun play(url: String, userAgent: String?, login: Login? = null, vod: Boolean = false, drm: Drm? = null, startMs: Long = 0,
              fallbackUrl: String? = null, parallel: Boolean = false, lengthMs: Long = 0,
              subtitles: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(), channelAudioDelayMs: Int? = null,
-             catchUpRewind: CatchUpRewindConfig? = null) {
+             catchUpRewind: CatchUpRewindConfig? = null, disableLocalTimeshift: Boolean = false) {
         sideSubs = subtitles
         channelDelayMs = channelAudioDelayMs
         fallback = fallbackUrl
         clipMs = lengthMs
         this.parallel = parallel
+        val nextDisableLocal = !vod && disableLocalTimeshift
+        if (nextDisableLocal != this.localTimeshiftDisabled && url == this.url && !vod) {
+            shiftChanged = true
+        }
+        this.localTimeshiftDisabled = nextDisableLocal
+        _live4kRestricted.value = nextDisableLocal
         val nextCatchUp = if (vod) null else catchUpRewind
         if (nextCatchUp?.channelId != this.catchUpRewind?.channelId || (nextCatchUp == null) != (this.catchUpRewind == null)) {
             if (url == this.url && !vod) shiftChanged = true
@@ -597,6 +634,7 @@ class PlayerManager(private val context: Context) {
         shiftChanged = false
         if (guarded && guard?.invoke { play(url, userAgent, login, vod, drm, guarded = false, startMs) } == true) return
         loadGen++
+        live4kNotified = false
         resetCatchUpSession(clearConfig = vod)
         startAt = startMs
         handler.removeCallbacks(retry)
@@ -814,10 +852,13 @@ class PlayerManager(private val context: Context) {
         val shiftTs = liveTs || !asHls && !vod && spec == null && android.net.Uri.parse(req.url).let { it.isHierarchical && it.getQueryParameter("extension").equals("ts", ignoreCase = true) }
         // Live pause (#79) keeps HLS channels too, through a playlist of its own.
         val liveHls = !vod && spec == null && (asHls || androidx.media3.common.util.Util.inferContentType(android.net.Uri.parse(req.url)) == C.CONTENT_TYPE_HLS)
-        // When provider catch-up live rewind is active for this channel, avoid recording a duplicate local timeshift buffer.
+        // When provider catch-up live rewind is active, or local timeshift is disabled (4K live channel),
+        // play the original live stream directly without allocating a local timeshift buffer.
         val providerCatchUpMode = !vod && catchUpRewind != null && timeshiftMinutes > 0
-        val keepBytes = if (!providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && !shiftBroken) shiftRoom() else 0L
-        if (!providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && keepBytes == 0L && !shiftBroken) Log.i(TAG, "live pause: not enough free storage")
+        val allowLocalTimeshift = !vod && !localTimeshiftDisabled && !providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && !shiftBroken
+        val keepBytes = if (allowLocalTimeshift) shiftRoom() else 0L
+        if (!vod && localTimeshiftDisabled && !providerCatchUpMode && timeshiftMinutes > 0) Log.i(TAG, "live pause: disabled on 4K live channel ${tail(url)}")
+        if (allowLocalTimeshift && keepBytes == 0L) Log.i(TAG, "live pause: not enough free storage")
         val upstream = when {
             keepBytes > 0 && liveHls -> {
                 val meter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(context)
@@ -896,6 +937,14 @@ class PlayerManager(private val context: Context) {
     internal val inProviderCatchUpPlayback: Boolean get() = catchUpActive
     /** Storage failed while saving this stream: it plays without a buffer until another one is asked for. */
     private var shiftBroken = false
+    /** Local timeshift is disabled for the current 4K live channel without mutating [timeshiftMinutes]. */
+    private var localTimeshiftDisabled = false
+    private var live4kNotified = false
+    private val _live4kRestricted = MutableStateFlow(false)
+    /** True while the active live channel is identified as 4K/UHD (pre-play metadata or runtime video size). */
+    val live4kRestricted: StateFlow<Boolean> = _live4kRestricted
+    /** Invoked once per live stream load when decoded video dimensions identify an unlabelled 4K live channel. */
+    var onLive4kDetected: ((String?) -> Unit)? = null
     private var catchUpRewind: CatchUpRewindConfig? = null
     private var catchUpActive = false
     private var catchUpStartMs = 0L
@@ -1356,7 +1405,8 @@ class PlayerManager(private val context: Context) {
      */
     private fun fallbackCatchUpToLocalLive(reason: String) {
         val cu = catchUpRewind
-        Log.w(TAG, "catch-up live rewind failed ($reason) for ${tail(url)}; falling back to live + local buffer")
+        val targetMode = if (localTimeshiftDisabled) "direct live playback (4K)" else "live + local buffer"
+        Log.w(TAG, "catch-up live rewind failed ($reason) for ${tail(url)}; falling back to $targetMode")
         resetCatchUpSession(clearConfig = true)
         cu?.onFailed?.invoke()
         if (url == null) return
@@ -1422,7 +1472,7 @@ class PlayerManager(private val context: Context) {
             handler.postDelayed(scanTick, SCAN_TICK_MS)
             return
         }
-        if (shift == null) { if (speed < 0 && !vod) onRewindPastStart?.invoke(0); return }
+        if (shift == null) { if (speed < 0 && !vod && !localTimeshiftDisabled) onRewindPastStart?.invoke(0); return }
         handler.removeCallbacks(scanTick)
         _scan.value = speed
         // Forward plays faster; back can't be played, so it steps back each tick while paused.
@@ -1534,6 +1584,7 @@ class PlayerManager(private val context: Context) {
     /** A recording: a file here, on the SMB share, or (with [headers]) a Dispatcharr server's http(s) file. */
     fun playRecording(location: String, startMs: Long, headers: Map<String, String> = emptyMap()) {
         fallback = null; clipMs = 0; channelDelayMs = null
+        localTimeshiftDisabled = false; live4kNotified = false; _live4kRestricted.value = false
         handler.removeCallbacks(retry)
         resolving?.cancel()
         retries = 0; waiting = false
@@ -1563,11 +1614,11 @@ class PlayerManager(private val context: Context) {
         if (startMs > 0) player.seekTo(startMs)
     }
 
-    private fun reload(u: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, positionMs: Long?) {
+    private fun reload(u: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, positionMs: Long?, disableLocalTimeshift: Boolean = false) {
         val server = serverRecording?.takeIf { it.first == u }
         if (server != null) playRecording(u, positionMs ?: 0, server.second)
         else if (com.matflixtv.app.recording.isRecordingLocation(u)) playRecording(u, positionMs ?: 0)
-        else play(u, userAgent, login, vod, drm, startMs = positionMs ?: 0)
+        else play(u, userAgent, login, vod, drm, startMs = positionMs ?: 0, disableLocalTimeshift = disableLocalTimeshift)
     }
 
     /** Moves the player to [view] without re-preparing, so playback continues uninterrupted. */
@@ -1618,7 +1669,7 @@ class PlayerManager(private val context: Context) {
     /** The stream playing now, or the one [toForeground] will resume. */
     val currentUrl: String? get() = url ?: resume?.url
 
-    private data class Resume(val url: String, val userAgent: String?, val login: Login?, val positionMs: Long?, val vod: Boolean, val drm: Drm?, val catchUpRewind: CatchUpRewindConfig? = null)
+    private data class Resume(val url: String, val userAgent: String?, val login: Login?, val positionMs: Long?, val vod: Boolean, val drm: Drm?, val catchUpRewind: CatchUpRewindConfig? = null, val disableLocalTimeshift: Boolean = false)
     private var login: Login? = null
     private var drm: Drm? = null
     private var resume: Resume? = null
@@ -1627,7 +1678,7 @@ class PlayerManager(private val context: Context) {
     fun toBackground() {
         val u = url ?: return
         val vodPos = this.vod && player.isCurrentMediaItemSeekable && player.duration != C.TIME_UNSET
-        resume = Resume(u, userAgent, login, if (vodPos) player.currentPosition else null, this.vod, drm, catchUpRewind)
+        resume = Resume(u, userAgent, login, if (vodPos) player.currentPosition else null, this.vod, drm, catchUpRewind, localTimeshiftDisabled)
         stop()
     }
 
@@ -1636,9 +1687,9 @@ class PlayerManager(private val context: Context) {
         val r = resume ?: return
         resume = null
         if (r.catchUpRewind != null && !r.vod) {
-            play(r.url, r.userAgent, r.login, vod = false, drm = r.drm, catchUpRewind = r.catchUpRewind)
+            play(r.url, r.userAgent, r.login, vod = false, drm = r.drm, catchUpRewind = r.catchUpRewind, disableLocalTimeshift = r.disableLocalTimeshift)
         } else {
-            reload(r.url, r.userAgent, r.login, r.vod, r.drm, r.positionMs)
+            reload(r.url, r.userAgent, r.login, r.vod, r.drm, r.positionMs, disableLocalTimeshift = r.disableLocalTimeshift)
         }
     }
 
@@ -1656,6 +1707,9 @@ class PlayerManager(private val context: Context) {
     fun stop() {
         loadGen++
         fallback = null; clipMs = 0
+        localTimeshiftDisabled = false
+        live4kNotified = false
+        _live4kRestricted.value = false
         beforeStop()
         resetCatchUpSession(clearConfig = true)
         closeShift()
@@ -1702,8 +1756,8 @@ class PlayerManager(private val context: Context) {
         const val CATCHUP_CHUNK_MS = 60 * 60_000L
         const val CATCHUP_RESOLVE_TIMEOUT_MS = 8_000L
         const val TAG = "MatflixPlayer"
-        /** Last path segment only: Xtream URLs carry the username and password. */
-        fun tail(url: String?) = url?.substringBefore('|')?.substringAfterLast('/') // headers may hold tokens too
+        /** Last path segment only (query string stripped): Xtream/portal URLs can carry credentials or tokens. */
+        fun tail(url: String?) = url?.substringBefore('|')?.substringBefore('?')?.substringAfterLast('/')
     }
 }
 

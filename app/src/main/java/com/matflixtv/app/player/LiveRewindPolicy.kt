@@ -28,6 +28,7 @@ fun resolveLiveRewindMode(
     channelSupportsCatchUp: Boolean,
     catchUpEnabledGlobally: Boolean,
     catchUpFailedForChannel: Boolean,
+    is4kLiveChannel: Boolean = false,
 ): LiveRewindMode {
     if (timeshiftMinutes <= 0) return LiveRewindMode.OFF
     if (source == LiveRewindSource.AUTOMATIC &&
@@ -37,6 +38,7 @@ fun resolveLiveRewindMode(
     ) {
         return LiveRewindMode.PROVIDER_CATCHUP
     }
+    if (is4kLiveChannel) return LiveRewindMode.OFF
     return LiveRewindMode.LOCAL_BUFFER
 }
 

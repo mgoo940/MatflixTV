@@ -120,7 +120,17 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
 
     // Live pause (#79): the remote's media keys; without them, the overlay's buttons.
     val shifting = player.shifting.collectAsState().value && live
+    val live4kRestricted = live && !shifting && player.timeshiftMinutes > 0 && player.live4kRestricted.collectAsState().value
     val held = remember { ScanHold() }
+    fun blocked4kMediaKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
+        val restrictedKey = e.key == Key.MediaPause || e.key == Key.MediaPlayPause ||
+            e.key == Key.MediaPlay || e.key == Key.MediaRewind || e.key == Key.MediaFastForward
+        if (!restrictedKey) return false
+        if (e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0) {
+            android.widget.Toast.makeText(context, R.string.live_4k_timeshift_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+        }
+        return true
+    }
     fun mediaKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
         if (e.key == Key.MediaRewind || e.key == Key.MediaFastForward) {
             val dir = if (e.key == Key.MediaRewind) -1 else 1
@@ -149,7 +159,7 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
 
     Box(
         Modifier.fillMaxSize().background(Color.Black)
-            .onPreviewKeyEvent { lastKey = System.nanoTime(); (shifting || live && player.timeshiftMinutes > 0 && it.key == Key.MediaRewind) && mediaKey(it) || !live && vodSkip(it) || liveVm?.numberKey(it, true) == true },
+            .onPreviewKeyEvent { lastKey = System.nanoTime(); (live4kRestricted && blocked4kMediaKey(it)) || (shifting || live && player.timeshiftMinutes > 0 && it.key == Key.MediaRewind) && mediaKey(it) || !live && vodSkip(it) || liveVm?.numberKey(it, true) == true },
     ) {
         // 16:9 / 4:3: the view is boxed to that shape and the picture stretched to fill it; Fill zooms and crops.
         val box = when (aspect) { VideoAspect.WIDE -> 16f / 9; VideoAspect.STANDARD -> 4f / 3; else -> null }

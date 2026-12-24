@@ -655,6 +655,7 @@ fun mergeSeriesEpisodes(
 
     for ((option, episodes) in iptvSources) {
         for (ep in episodes) {
+            if (ep.streamUrl.isBlank()) continue
             val key = ep.season to ep.number
             allKeys += key
             val list = iptvByKey.getOrPut(key) { mutableListOf() }
@@ -673,6 +674,7 @@ fun mergeSeriesEpisodes(
     if (stremioSource != null) {
         val (stremioItem, stremioEpisodes) = stremioSource
         for (ep in stremioEpisodes) {
+            if (ep.streamUrl.isBlank()) continue
             val key = ep.season to ep.number
             allKeys += key
             stremioByKey.putIfAbsent(
