@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Mirë se vini në IMD TV</string>
+    <string name="pl_welcome">Mirë se vini në Matflix TV</string>
     <string name="pl_welcome_expl">Shtoni listën tuaj për të filluar. Skanoni kodin me telefon ose shkruani të dhënat me telekomandë.</string>
     <string name="pl_enter_remote">Shkruaj me telekomandë</string>
     <string name="pl_loading_title">Po ngarkohet lista juaj</string>

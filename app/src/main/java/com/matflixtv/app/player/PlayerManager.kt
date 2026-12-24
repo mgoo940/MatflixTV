@@ -1701,7 +1701,7 @@ class PlayerManager(private val context: Context) {
         /** Duration requested per provider catch-up live rewind stream segment. */
         const val CATCHUP_CHUNK_MS = 60 * 60_000L
         const val CATCHUP_RESOLVE_TIMEOUT_MS = 8_000L
-        const val TAG = "IptvPlayer"
+        const val TAG = "MatflixPlayer"
         /** Last path segment only: Xtream URLs carry the username and password. */
         fun tail(url: String?) = url?.substringBefore('|')?.substringAfterLast('/') // headers may hold tokens too
     }

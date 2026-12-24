@@ -38,7 +38,7 @@ internal class GuardedExtractors(private val captions: List<androidx.media3.comm
         return VideoPmtWait(TsExtractor(TsExtractor.MODE_SINGLE_PMT, if (transcode) 0 else TsExtractor.FLAG_EMIT_RAW_SUBTITLE_DATA, subtitles, TimestampAdjuster(0), object : TsPayloadReader.Factory by readers {
             override fun createPayloadReader(streamType: Int, esInfo: TsPayloadReader.EsInfo) = readers.createPayloadReader(streamType, esInfo)
                 // Rich (HDHomeRun, 21 Dec): a channel that never starts; its log should show what the stream holds.
-                .also { r -> android.util.Log.i("IptvTs", "stream type 0x%02x %s%s".format(streamType, esInfo.language ?: "", if (r == null) " (not played)" else "")) }
+                .also { r -> android.util.Log.i("MatflixTs", "stream type 0x%02x %s%s".format(streamType, esInfo.language ?: "", if (r == null) " (not played)" else "")) }
                 ?.let { if (streamType == TsExtractor.TS_STREAM_TYPE_H264 || streamType == TsExtractor.TS_STREAM_TYPE_H265) TimestampGuard(it) else it }
         }, TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES))
     }

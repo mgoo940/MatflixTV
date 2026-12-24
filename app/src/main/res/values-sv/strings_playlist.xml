@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Välkommen till IMD TV</string>
+    <string name="pl_welcome">Välkommen till Matflix TV</string>
     <string name="pl_welcome_expl">Lägg till din spellista för att börja titta. Skanna koden med telefonen eller skriv in uppgifterna med fjärrkontrollen.</string>
     <string name="pl_enter_remote">Skriv in med fjärrkontrollen</string>
     <string name="pl_loading_title">Läser in din spellista</string>

@@ -344,7 +344,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     VodDetail(it.backdrop, it.plot, it.genre, null, null, null, it.episodes)
                 }
             }.onSuccess { d -> details.value = details.value + (item.detailKey to d) }
-                .onFailure { Log.w("IptvVod", "Detail failed for ${item.name}", it) }
+                .onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }
         }
     }
 
@@ -480,7 +480,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         introJob?.cancel()
         intro.value = null
         if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && episode.isNotEmpty()) introJob = viewModelScope.launch {
-            runCatching { source(p).intro(episode) }.onFailure { Log.i("IptvVod", "No intro markers: $it") }.getOrNull()?.let { intro.value = url to it }
+            runCatching { source(p).intro(episode) }.onFailure { Log.i("MatflixVod", "No intro markers: $it") }.getOrNull()?.let { intro.value = url to it }
         }
         stayedOn = null
         playing = item?.takeIf { it.kind == Kind.SERIES }?.let { Triple(url, it, episode) }

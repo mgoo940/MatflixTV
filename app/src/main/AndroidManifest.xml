@@ -48,6 +48,10 @@
         android:requestLegacyExternalStorage="true"
         android:theme="@style/Theme.IptvTv">
 
+        <meta-data
+            android:name="com.matflixtv.app.BUILD_CHANNEL"
+            android:value="${matflixBuildChannel}" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

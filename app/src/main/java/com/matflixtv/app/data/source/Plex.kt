@@ -227,7 +227,7 @@ class PlexSource(
     /** Plex's own intro marker, else the file's chapter named as one (a shared server often has no markers). */
     override suspend fun intro(id: String): LongRange? {
         val item = get(url("/library/metadata/$id", "includeMarkers" to "1", "includeChapters" to "1")).items.firstOrNull() ?: return null
-        Log.i("IptvVod", "Plex markers: ${item.markers.map { it.type }}, chapters: ${item.chapters.map { it.tag }}")
+        Log.i("MatflixVod", "Plex markers: ${item.markers.map { it.type }}, chapters: ${item.chapters.map { it.tag }}")
         return item.markers.firstOrNull { it.type == "intro" && it.end > it.start }?.let { it.start..it.end } ?: chapterIntro(item.chapters)
     }
 

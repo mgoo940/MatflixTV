@@ -23,13 +23,13 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
             com.matflixtv.app.data.support.LogCollector.start(this@IptvApp)
             container.sync.start()
             container.search // created here, not lazily on the main thread (it registers a Room observer)
-            runCatching { container.betterPosters }.onFailure { android.util.Log.w("IptvApp", "BetterPosters warm-up failed", it) }
-            runCatching { container.providerRepository.sealOldRows() }.onFailure { android.util.Log.e("IptvApp", "Sealing logins failed", it) }
+            runCatching { container.betterPosters }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
+            runCatching { container.providerRepository.sealOldRows() }.onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
             // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
             runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }
-                .onFailure { android.util.Log.e("IptvApp", "Setting recording alarms failed", it) }
-            runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("IptvApp", "Recording rules failed", it) }
-            runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("IptvApp", "Dispatcharr recordings failed", it) }
+                .onFailure { android.util.Log.e("MatflixApp", "Setting recording alarms failed", it) }
+            runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("MatflixApp", "Recording rules failed", it) }
+            runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("MatflixApp", "Dispatcharr recordings failed", it) }
         }
     }
 

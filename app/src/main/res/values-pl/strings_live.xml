@@ -160,7 +160,7 @@
     <string name="multi_hint">OK na kafelku › Dodaj kanał · Wstecz, aby wyjść</string>
     <string name="multi_add_channel">Dodaj kanał</string>
     <string name="multi_locked">Zablokowany</string>
-    <string name="crash_title">IMD TV zatrzymała się podczas uruchamiania. Skopiuj poniższe szczegóły do zgłoszenia na GitHubie.</string>
+    <string name="crash_title">Matflix TV zatrzymała się podczas uruchamiania. Skopiuj poniższe szczegóły i wyślij je do pomocy technicznej Matflix TV.</string>
     <string name="crash_copy">Kopiuj</string>
     <string name="crash_open_anyway">Otwórz mimo to</string>
     <string name="live_picker_now">Teraz: %1$s</string>

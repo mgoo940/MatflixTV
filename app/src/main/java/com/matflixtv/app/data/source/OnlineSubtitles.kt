@@ -93,7 +93,7 @@ class OnlineSubtitles(private val http: OkHttpClient, private val cacheDir: File
     private fun bytes(r: Request): ByteArray? = http.newCall(r).execute().use { if (it.isSuccessful) it.body?.bytes() else null }
 
     private companion object {
-        const val TAG = "IptvSubs"
+        const val TAG = "MatflixSubs"
         const val TIMEOUT_MS = 6_000L
         const val OS_API = "https://api.opensubtitles.com/api/v1"
         val OS_UA = "Matflix TV v${com.matflixtv.app.BuildConfig.VERSION_NAME}"

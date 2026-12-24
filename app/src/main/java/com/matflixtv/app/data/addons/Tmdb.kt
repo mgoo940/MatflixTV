@@ -181,7 +181,7 @@ class TmdbRatings(private val client: TmdbClient, private val dao: TmdbDao,
                 .onSuccess { m -> status.value = TmdbStatus.OK; dao.put(TmdbScoreEntity(k, m.score, m.id, now()))
                     titles?.put(listOf(TmdbTitleEntity(k, m.genres.joinToString(","), m.popularity, now()))) }
                 .onFailure { status.value = (it as? TmdbRefused)?.status ?: TmdbStatus.OFFLINE; if (status.value == TmdbStatus.REFUSED) refused = key
-                    android.util.Log.i("IptvTmdb", "No TMDB score: ${it.javaClass.simpleName}") }
+                    android.util.Log.i("MatflixTmdb", "No TMDB score: ${it.javaClass.simpleName}") }
                 .getOrNull()?.score
         }
     }

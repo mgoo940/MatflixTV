@@ -7,7 +7,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /** NSD service type the master advertises; the service name is the box's name. */
-const val SYNC_SERVICE = "_imdtv-sync._tcp"
+const val SYNC_SERVICE = "_matflixtv-sync._tcp"
 const val PAIR_TRIES = 5
 const val PAIR_MS = 120_000L
 
@@ -33,13 +33,13 @@ fun sha256(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b
 
 enum class SyncPath(val method: String, val path: String) {
     /** Follower asks to pair; header X-Name. The master shows a code. */
-    HELLO("POST", "/imd-tv/sync/v1/hello"),
+    HELLO("POST", "/matflixtv/sync/v1/hello"),
     /** Follower sends X-Code (+ X-Name); the answer body is "<followerId> <key hex>". */
-    PAIR("POST", "/imd-tv/sync/v1/pair"),
+    PAIR("POST", "/matflixtv/sync/v1/pair"),
     /** Follower sends X-Follower and X-Hash (its last); 304 when unchanged, else the sealed snapshot. With X-History (it uses [HISTORY]), without watch positions. */
-    SNAPSHOT("GET", "/imd-tv/sync/v1/snapshot"),
-    /** Follower sends X-Follower and, sealed, what was watched there since the last time; the answer is the master's whole history, sealed. Masters before 1.3 answer 404. */
-    HISTORY("POST", "/imd-tv/sync/v1/history"),
+    SNAPSHOT("GET", "/matflixtv/sync/v1/snapshot"),
+    /** Follower sends X-Follower and, sealed, what was watched there since the last time; the answer is the master's whole history, sealed. */
+    HISTORY("POST", "/matflixtv/sync/v1/history"),
 }
 
 /** [headers] keys are lower case. */

@@ -176,7 +176,7 @@
     <string name="tt_fastext_watch">OK 視聴</string>
     <string name="tt_fastext_options">OK長押し オプション</string>
     <string name="tt_fastext_menu">戻る メニュー</string>
-    <string name="crash_title">IMD TVは起動中に停止しました。以下の詳細をコピーして、GitHubのIssueに貼り付けてください。</string>
+    <string name="crash_title">Matflix TVは起動中に停止しました。以下の詳細をコピーして、Matflix TVサポートまでお送りください。</string>
     <string name="crash_copy">コピー</string>
     <string name="crash_open_anyway">そのまま開く</string>
 </resources>

@@ -160,7 +160,7 @@
     <string name="multi_hint">OK på en ruta › Lägg till kanal · Tillbaka för att lämna</string>
     <string name="multi_add_channel">Lägg till kanal</string>
     <string name="multi_locked">Låst</string>
-    <string name="crash_title">IMD TV stoppades vid start. Kopiera uppgifterna nedan till ett GitHub-ärende.</string>
+    <string name="crash_title">Matflix TV stoppades vid start. Kopiera uppgifterna nedan och skicka dem till Matflix TV Support.</string>
     <string name="crash_copy">Kopiera</string>
     <string name="crash_open_anyway">Öppna ändå</string>
     <string name="live_picker_now">Nu: %1$s</string>

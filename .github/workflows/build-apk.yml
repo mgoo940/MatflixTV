@@ -82,6 +82,7 @@ jobs:
 
           if [ "$REQUESTED_TYPE" = "debug" ]; then
             mode="debug_temporary"
+            expected_channel="debug"
             gradle_task=":app:assembleDebug"
             apk_source="app/build/outputs/apk/debug/app-debug.apk"
             apk_name="Matflix-TV-Debug-Temporary.apk"
@@ -89,12 +90,14 @@ jobs:
           elif [ "$has_persistent" = true ]; then
             if [ "$REQUESTED_TYPE" = "tvTest" ]; then
               mode="persistent_tvtest"
+              expected_channel="tvTest"
               gradle_task=":app:assembleTvTest"
               apk_source="app/build/outputs/apk/tvTest/app-tvTest.apk"
               apk_name="Matflix-TV-Signed-Test.apk"
               artifact_name="Matflix-TV-Signed-Test-APK"
             else
               mode="persistent_release"
+              expected_channel="release"
               gradle_task=":app:assembleRelease"
               apk_source="app/build/outputs/apk/release/app-release.apk"
               apk_name="Matflix-TV.apk"
@@ -106,6 +109,7 @@ jobs:
               exit 1
             fi
             mode="debug_temporary"
+            expected_channel="debug"
             gradle_task=":app:assembleDebug"
             apk_source="app/build/outputs/apk/debug/app-debug.apk"
             apk_name="Matflix-TV-Debug-Temporary.apk"
@@ -113,6 +117,7 @@ jobs:
           fi
 
           echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "expected_channel=${expected_channel}" >> "$GITHUB_OUTPUT"
           echo "has_persistent=${has_persistent}" >> "$GITHUB_OUTPUT"
           echo "gradle_task=${gradle_task}" >> "$GITHUB_OUTPUT"
           echo "apk_source=${apk_source}" >> "$GITHUB_OUTPUT"
@@ -176,11 +181,16 @@ jobs:
           echo "::error::APK compilation failed. Review the Build APK step log and workflow summary for details."
 
       - name: Prepare APK artifact and verify signature
+        env:
+          STORE_PASS: ${{ secrets.MATFLIX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MATFLIX_KEY_ALIAS }}
         run: |
           set -euo pipefail
           apk_path="${{ steps.signing.outputs.apk_source }}"
           apk_name="${{ steps.signing.outputs.apk_name }}"
           mode="${{ steps.signing.outputs.mode }}"
+          expected_channel="${{ steps.signing.outputs.expected_channel }}"
+          expected_package="com.matflixtv.app"
 
           if [ ! -f "$apk_path" ]; then
             echo "::error::Expected compiled APK not found at $apk_path"
@@ -192,28 +202,95 @@ jobs:
           ls -lh "dist/${apk_name}"
 
           apksigner_bin="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
-          cert_summary=""
-          if [ -x "$apksigner_bin" ]; then
-            cert_summary=$("$apksigner_bin" verify --print-certs "dist/${apk_name}" | grep -E "Signer #1 certificate (DN|SHA-256 digest)" || true)
+          aapt2_bin="${ANDROID_HOME}/build-tools/35.0.0/aapt2"
+          if [ ! -x "$apksigner_bin" ]; then
+            echo "::error::apksigner not found or not executable at $apksigner_bin"
+            exit 1
           fi
+          if [ ! -x "$aapt2_bin" ]; then
+            echo "::error::aapt2 not found or not executable at $aapt2_bin"
+            exit 1
+          fi
+
+          # Fail closed if APK signature verification fails.
+          verify_output=$("$apksigner_bin" verify --verbose --print-certs "dist/${apk_name}")
+          cert_summary=$(printf '%s\n' "$verify_output" | grep -E "Signer #1 certificate (DN|SHA-256 digest)")
+          apk_dn=$(printf '%s\n' "$verify_output" | awk -F'Signer #1 certificate DN:[[:space:]]*' '/Signer #1 certificate DN:/{print $2; exit}')
+          apk_sha256=$(printf '%s\n' "$verify_output" | awk -F'Signer #1 certificate SHA-256 digest:[[:space:]]*' '/Signer #1 certificate SHA-256 digest:/{gsub(/[[:space:]:]/,"",$2); print tolower($2); exit}')
+
+          if [ -z "$apk_sha256" ]; then
+            echo "::error::Could not extract Signer #1 SHA-256 certificate digest from dist/${apk_name}"
+            exit 1
+          fi
+
+          if [ "$mode" != "debug_temporary" ]; then
+            keystore_path="${RUNNER_TEMP}/matflix-signing.keystore"
+            if [ ! -f "$keystore_path" ]; then
+              echo "::error::Expected persistent keystore not found at $keystore_path for signature verification."
+              exit 1
+            fi
+            expected_sha256=$(keytool -list -v \
+              -keystore "$keystore_path" \
+              -alias "$KEY_ALIAS" \
+              -storepass:env STORE_PASS | awk '/SHA-?256:/ { sub(/^.*SHA-?256:[[:space:]]*/, ""); gsub(/[[:space:]:]/, ""); print tolower($0); exit }')
+            if [ -z "$expected_sha256" ]; then
+              echo "::error::Could not extract SHA-256 fingerprint from persistent keystore."
+              exit 1
+            fi
+            if [ "$apk_sha256" != "$expected_sha256" ]; then
+              echo "::error::APK signing certificate SHA-256 (${apk_sha256}) does not match persistent keystore (${expected_sha256}). Refusing to publish/upload."
+              exit 1
+            fi
+            if printf '%s' "$apk_dn" | grep -qi "Android Debug"; then
+              echo "::error::Persistent build was unexpectedly signed with an Android Debug certificate (${apk_dn})."
+              exit 1
+            fi
+          fi
+
+          # Verify manifest package ID and Matflix TV build channel (release vs tvTest vs debug).
+          manifest_tree=$("$aapt2_bin" dump xmltree "dist/${apk_name}" --file AndroidManifest.xml)
+          ACTUAL_PACKAGE="$expected_package" EXPECTED_CHANNEL="$expected_channel" MANIFEST_TREE="$manifest_tree" python3 - <<'PY'
+          import os, re, sys
+          tree = os.environ["MANIFEST_TREE"]
+          expected_pkg = os.environ["ACTUAL_PACKAGE"]
+          expected_channel = os.environ["EXPECTED_CHANNEL"]
+
+          pkg_match = re.search(r'A:\s+package="([^"]+)"', tree)
+          actual_pkg = pkg_match.group(1) if pkg_match else None
+          if actual_pkg != expected_pkg:
+              print(f"::error::APK manifest package mismatch: expected '{expected_pkg}', got '{actual_pkg}'", file=sys.stderr)
+              sys.exit(1)
+
+          channel_match = re.search(
+              r'com\.matflixtv\.app\.BUILD_CHANNEL"[^\n]*\n\s*A:\s+[^\n]*:value(?:\([^)]*\))?="([^"]+)"',
+              tree,
+          )
+          actual_channel = channel_match.group(1) if channel_match else None
+          if actual_channel != expected_channel:
+              print(f"::error::APK BUILD_CHANNEL mismatch: expected '{expected_channel}', got '{actual_channel}'", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified APK manifest package={actual_pkg} buildChannel={actual_channel}")
+          PY
 
           {
             echo "### Matflix TV APK Build Summary"
             echo ""
             echo "- **Artifact:** \`${{ steps.signing.outputs.artifact_name }}\` (\`${apk_name}\`)"
             echo "- **Gradle task:** \`${{ steps.signing.outputs.gradle_task }}\`"
+            echo "- **Application ID:** \`${expected_package}\`"
+            echo "- **Build channel:** \`${expected_channel}\`"
+            echo "- **Signing SHA-256:** \`${apk_sha256}\`"
             if [ "$mode" != "debug_temporary" ]; then
-              echo "- **Signing:** Consistently signed with the persistent GitHub Actions signing key (upgrade-compatible over previous builds signed with the same key)."
+              echo "- **Signing:** Verified with \`apksigner\` and matched against the persistent GitHub Actions signing keystore (upgrade-compatible over previous builds signed with the same key)."
             else
               echo "- **Signing:** **Temporary debug build** (ephemeral debug keystore). Not upgrade-compatible with builds signed by a different key."
               echo "- **To enable upgrade-compatible builds:** Configure \`MATFLIX_KEYSTORE_BASE64\`, \`MATFLIX_KEYSTORE_PASSWORD\`, \`MATFLIX_KEY_ALIAS\`, and \`MATFLIX_KEY_PASSWORD\` in repository Actions Secrets."
             fi
-            if [ -n "$cert_summary" ]; then
-              echo ""
-              echo '```text'
-              echo "$cert_summary"
-              echo '```'
-            fi
+            echo ""
+            echo '```text'
+            echo "$cert_summary"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up temporary signing material

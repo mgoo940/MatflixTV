@@ -48,12 +48,16 @@ android {
     buildTypes {
         debug {
             signingConfig = signingConfigs.getByName("debugConfig")
+            manifestPlaceholders["matflixBuildChannel"] = "debug"
+            buildConfigField("String", "BUILD_CHANNEL", "\"debug\"")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debugConfig")
+            manifestPlaceholders["matflixBuildChannel"] = "release"
+            buildConfigField("String", "BUILD_CHANNEL", "\"release\"")
         }
         // TV testing only (assembleTvTest): release without R8, ~minutes instead of ~30. Same id and key, so install -r works over a release.
         // Never shipped: real releases and testers' APKs stay assembleRelease.
@@ -62,6 +66,8 @@ android {
             isMinifyEnabled = false
             isShrinkResources = false
             matchingFallbacks += "release"
+            manifestPlaceholders["matflixBuildChannel"] = "tvTest"
+            buildConfigField("String", "BUILD_CHANNEL", "\"tvTest\"")
         }
     }
 

@@ -160,7 +160,7 @@
     <string name="multi_hint">OK në një pllakë › Shto kanal · Prapa për të dalë</string>
     <string name="multi_add_channel">Shto kanal</string>
     <string name="multi_locked">I kyçur</string>
-    <string name="crash_title">IMD TV ndaloi gjatë nisjes. Kopjo detajet më poshtë në një issue në GitHub.</string>
+    <string name="crash_title">Matflix TV ndaloi gjatë nisjes. Kopjo detajet më poshtë dhe ndaji me mbështetjen e Matflix TV.</string>
     <string name="crash_copy">Kopjo</string>
     <string name="crash_open_anyway">Hape gjithsesi</string>
     <string name="live_picker_now">Tani: %1$s</string>

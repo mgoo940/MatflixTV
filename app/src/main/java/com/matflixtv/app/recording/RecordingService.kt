@@ -89,7 +89,7 @@ class RecordingService : Service() {
         @Suppress("DEPRECATION")
         val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifi = runCatching { applicationContext.getSystemService(WifiManager::class.java).createWifiLock(mode, "matflixtv:recording").apply { acquire() } }
-            .onFailure { Log.w("IptvRecord", "no Wi-Fi lock: $it") }.getOrNull()
+            .onFailure { Log.w("MatflixRecord", "no Wi-Fi lock: $it") }.getOrNull()
     }
 
     private fun releaseLocks() {

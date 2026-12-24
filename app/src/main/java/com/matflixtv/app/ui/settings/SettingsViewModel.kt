@@ -107,7 +107,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun setBorrowSiblingGuide(on: Boolean) = launchFor { p ->
         c.settings.update { it.copy(borrowSiblingGuide = on) }
         val m = c.epgMatcher.rematch(p, borrow = on)
-        android.util.Log.i("IptvEpg", "Provider $p: ${m.matched} matched (${m.borrowed} borrowed), ${m.unmatched} unmatched")
+        android.util.Log.i("MatflixEpg", "Provider $p: ${m.matched} matched (${m.borrowed} borrowed), ${m.unmatched} unmatched")
     }
     /** A short message at the foot of Settings, e.g. after Reset appearance. */
     val notice = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)

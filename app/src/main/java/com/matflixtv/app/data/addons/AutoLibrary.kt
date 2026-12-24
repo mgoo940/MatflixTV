@@ -69,9 +69,9 @@ class AutoLibrary(
             }
             for (k in kinds) lookUpTheRest(key, k)
         } catch (e: TmdbRefused) {
-            Log.i("IptvTmdb", "Automatic library stopped: ${e.status}")
+            Log.i("MatflixTmdb", "Automatic library stopped: ${e.status}")
         } catch (e: java.io.IOException) {
-            Log.i("IptvTmdb", "Automatic library stopped: ${e.javaClass.simpleName}")
+            Log.i("MatflixTmdb", "Automatic library stopped: ${e.javaClass.simpleName}")
         }
     }
 

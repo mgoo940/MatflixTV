@@ -160,7 +160,7 @@
     <string name="multi_hint">OK σε ένα πλακίδιο › Προσθήκη καναλιού · Πίσω για έξοδο</string>
     <string name="multi_add_channel">Προσθήκη καναλιού</string>
     <string name="multi_locked">Κλειδωμένο</string>
-    <string name="crash_title">Το IMD TV σταμάτησε κατά την εκκίνηση. Αντιγράψτε τις λεπτομέρειες παρακάτω σε ένα issue στο GitHub.</string>
+    <string name="crash_title">Το Matflix TV σταμάτησε κατά την εκκίνηση. Αντιγράψτε τις λεπτομέρειες παρακάτω και μοιραστείτε τις με την υποστήριξη Matflix TV.</string>
     <string name="crash_copy">Αντιγραφή</string>
     <string name="crash_open_anyway">Άνοιγμα ούτως ή άλλως</string>
     <string name="live_picker_now">Τώρα: %1$s</string>

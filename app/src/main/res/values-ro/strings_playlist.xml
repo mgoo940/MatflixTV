@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Bun venit la IMD TV</string>
+    <string name="pl_welcome">Bun venit la Matflix TV</string>
     <string name="pl_welcome_expl">Adaugă playlistul pentru a începe. Scanează codul cu telefonul sau introdu datele cu telecomanda.</string>
     <string name="pl_enter_remote">Introdu cu telecomanda</string>
     <string name="pl_loading_title">Se încarcă playlistul</string>

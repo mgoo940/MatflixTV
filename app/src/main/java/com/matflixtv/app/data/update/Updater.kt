@@ -23,9 +23,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.IOException
 
@@ -35,6 +37,13 @@ const val MATFLIX_RELEASES_URL = "https://api.github.com/repos/$MATFLIX_GITHUB_O
 const val MATFLIX_APK_NAME = "Matflix-TV.apk"
 private const val CHECK_EVERY_MS = 60 * 60 * 1000L
 private const val LATER_MS = 24 * 60 * 60 * 1000L
+private const val MAX_DOWNLOAD_REDIRECTS = 5
+
+private val TRUSTED_GITHUB_ASSET_REDIRECT_HOSTS = setOf(
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+)
 
 private val PRODUCTION_TAG_REGEX = Regex("""^v?\d+(?:\.\d+){1,3}$""", RegexOption.IGNORE_CASE)
 private val NON_PRODUCTION_NAME_REGEX = Regex(
@@ -57,13 +66,32 @@ internal data class GhRelease(
     val assets: List<GhAsset> = emptyList(),
 )
 
-data class Update(val version: String, val apkUrl: String)
+data class Update(
+    val version: String,
+    val apkUrl: String,
+    val tag: String = "v$version",
+)
 
 enum class UpdateCheckResult {
     UPDATE_AVAILABLE,
     UP_TO_DATE,
     RATE_LIMITED,
     FAILED,
+}
+
+/** Policy governing trusted release-asset URLs and every redirect hop during APK downloads. */
+interface UpdateUrlPolicy {
+    fun isTrustedReleaseAssetUrl(url: String, releaseTag: String): Boolean
+    fun isTrustedDownloadRedirectUrl(url: HttpUrl, releaseTag: String): Boolean
+}
+
+/** Production URL policy restricting Matflix TV updates strictly to GitHub Releases and GitHub asset CDNs over HTTPS. */
+object ProductionUpdateUrlPolicy : UpdateUrlPolicy {
+    override fun isTrustedReleaseAssetUrl(url: String, releaseTag: String): Boolean =
+        isTrustedReleaseApkUrl(url, expectedTag = releaseTag)
+
+    override fun isTrustedDownloadRedirectUrl(url: HttpUrl, releaseTag: String): Boolean =
+        isTrustedGitHubDownloadRedirect(url, expectedTag = releaseTag)
 }
 
 /** True when release tag [tag] ("v1.3.2") is a newer version than [current] ("1.3.1"). */
@@ -80,24 +108,47 @@ fun isNewer(tag: String, current: String): Boolean {
 /**
  * Strict URL validation for Matflix TV release APKs hosted exclusively under
  * `https://github.com/mgoo940/MatflixTV/releases/download/<tag>/Matflix-TV.apk`.
+ * When [expectedTag] is supplied, the path tag segment must match [expectedTag] exactly.
  */
-fun isTrustedReleaseApkUrl(url: String): Boolean {
+fun isTrustedReleaseApkUrl(url: String, expectedTag: String? = null): Boolean {
     val parsed = url.toHttpUrlOrNull() ?: return false
     if (!parsed.isHttps) return false
     if (!parsed.host.equals("github.com", ignoreCase = true)) return false
     if (parsed.port != 443) return false
+    if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
     if (parsed.query != null || parsed.fragment != null) return false
     val segments = parsed.pathSegments
     if (segments.size != 6) return false
+    val tagSegment = segments[4]
+    val expected = expectedTag?.trim()
+    if (expected != null && (expected.isEmpty() || tagSegment != expected)) return false
     return segments[0] == MATFLIX_GITHUB_OWNER &&
         segments[1] == MATFLIX_GITHUB_REPO &&
         segments[2] == "releases" &&
         segments[3] == "download" &&
-        segments[4].isNotBlank() &&
-        segments[4] != "." &&
-        segments[4] != ".." &&
+        tagSegment.isNotBlank() &&
+        tagSegment != "." &&
+        tagSegment != ".." &&
         segments[5] == MATFLIX_APK_NAME
 }
+
+/**
+ * Validates each redirect hop during an update APK download: must stay HTTPS on port 443 without
+ * embedded credentials and target either the exact Matflix TV release asset URL on `github.com`
+ * or an official GitHub release-asset CDN host.
+ */
+fun isTrustedGitHubDownloadRedirect(url: HttpUrl, expectedTag: String? = null): Boolean {
+    if (!url.isHttps) return false
+    if (url.port != 443) return false
+    if (url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+    val host = url.host.lowercase()
+    if (host == "github.com") return isTrustedReleaseApkUrl(url.toString(), expectedTag)
+    return host in TRUSTED_GITHUB_ASSET_REDIRECT_HOSTS
+}
+
+/** Convenience overload for validating a redirect URL string. */
+fun isTrustedGitHubDownloadRedirect(url: String, expectedTag: String? = null): Boolean =
+    url.toHttpUrlOrNull()?.let { isTrustedGitHubDownloadRedirect(it, expectedTag) } ?: false
 
 /** True only for signed production releases (never drafts, pre-releases, debug, tvTest or unsigned builds). */
 internal fun isProductionRelease(release: GhRelease): Boolean {
@@ -113,30 +164,40 @@ internal fun isProductionRelease(release: GhRelease): Boolean {
 internal fun selectLatestProductionUpdate(
     releases: List<GhRelease>,
     currentVersion: String,
-    urlValidator: (String) -> Boolean = ::isTrustedReleaseApkUrl,
+    urlPolicy: UpdateUrlPolicy = ProductionUpdateUrlPolicy,
 ): Update? {
     var bestRelease: GhRelease? = null
     var bestAsset: GhAsset? = null
     for (release in releases) {
         if (!isProductionRelease(release)) continue
-        if (!isNewer(release.tag, currentVersion)) continue
-        val apk = release.assets.firstOrNull { it.name == MATFLIX_APK_NAME && urlValidator(it.url) } ?: continue
-        if (bestRelease == null || isNewer(release.tag, bestRelease.tag)) {
+        val releaseTag = release.tag.trim()
+        if (!isNewer(releaseTag, currentVersion)) continue
+        val apk = release.assets.firstOrNull {
+            it.name == MATFLIX_APK_NAME && urlPolicy.isTrustedReleaseAssetUrl(it.url, releaseTag)
+        } ?: continue
+        if (bestRelease == null || isNewer(releaseTag, bestRelease.tag)) {
             bestRelease = release
             bestAsset = apk
         }
     }
     val chosen = bestRelease ?: return null
     val asset = bestAsset ?: return null
-    return Update(chosen.tag.trim().trimStart('v', 'V'), asset.url)
+    val chosenTag = chosen.tag.trim()
+    return Update(
+        version = chosenTag.trimStart('v', 'V'),
+        apkUrl = asset.url,
+        tag = chosenTag,
+    )
 }
 
 private class HttpStatusException(val code: Int) : IOException("HTTP $code")
+private class UntrustedUpdateUrlException(message: String) : IOException(message)
 
 /**
  * Verified one-click updates from Matflix TV GitHub Releases (`mgoo940/MatflixTV`):
- * downloads `Matflix-TV.apk`, verifies package ID, signing certificate SHA-256 digests, and
- * versionCode before passing the APK to Android's PackageInstaller. Never auto-uninstalls.
+ * downloads `Matflix-TV.apk` over strictly verified HTTPS URLs/redirects, verifies package ID,
+ * production build channel, signing certificate SHA-256 digests, and versionCode before passing
+ * the APK to Android's PackageInstaller. Never auto-uninstalls.
  */
 class Updater(
     private val context: Context,
@@ -146,7 +207,7 @@ class Updater(
     private val releasesUrl: String = MATFLIX_RELEASES_URL,
     private val currentVersion: String = BuildConfig.VERSION_NAME,
     private val apkVerifier: ApkVerifier = AndroidApkVerifier(context),
-    private val urlValidator: (String) -> Boolean = ::isTrustedReleaseApkUrl,
+    private val urlPolicy: UpdateUrlPolicy = ProductionUpdateUrlPolicy,
     /** Writes an automatic credential-free backup and returns its status message, before download (#195). */
     private val backup: suspend () -> String? = { null },
 ) {
@@ -194,6 +255,43 @@ class Updater(
             json.decodeFromString<GhRelease>(body)
         }
 
+    /** Executes an APK download while validating every redirect hop explicitly against [urlPolicy]. */
+    private fun executeVerifiedDownload(u: Update): Response {
+        val noRedirectClient = http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        var currentUrl = u.apkUrl.toHttpUrlOrNull()
+            ?: throw UntrustedUpdateUrlException("Invalid update download URL")
+        var hops = 0
+        while (true) {
+            val response = noRedirectClient.newCall(Request.Builder().url(currentUrl).build()).execute()
+            if (response.code in setOf(301, 302, 303, 307, 308)) {
+                val location = response.header("Location")
+                response.close()
+                if (location.isNullOrBlank()) {
+                    throw UntrustedUpdateUrlException("Redirect missing Location header")
+                }
+                if (++hops > MAX_DOWNLOAD_REDIRECTS) {
+                    throw UntrustedUpdateUrlException("Too many download redirects")
+                }
+                val nextUrl = currentUrl.resolve(location)
+                    ?: throw UntrustedUpdateUrlException("Unresolvable redirect target")
+                if (!urlPolicy.isTrustedDownloadRedirectUrl(nextUrl, u.tag)) {
+                    throw UntrustedUpdateUrlException("Untrusted update redirect host: ${nextUrl.host}")
+                }
+                currentUrl = nextUrl
+                continue
+            }
+            if (!response.isSuccessful) {
+                val code = response.code
+                response.close()
+                throw HttpStatusException(code)
+            }
+            return response
+        }
+    }
+
     /** After an update (not a fresh install), fetches this version's release notes once. Offline: tries next launch. */
     suspend fun checkWhatsNew() = withContext(Dispatchers.IO) {
         if (!AUTO_UPDATES_ENABLED) return@withContext
@@ -233,7 +331,7 @@ class Updater(
             return@withContext UpdateCheckResult.FAILED
         }
         lastCheck = System.currentTimeMillis()
-        val u = selectLatestProductionUpdate(releases, currentVersion, urlValidator)
+        val u = selectLatestProductionUpdate(releases, currentVersion, urlPolicy)
         available.value = u
         if (u != null && (manual || System.currentTimeMillis() >= (prefs.data.first()[laterUntil] ?: 0L))) {
             prompt.value = true
@@ -256,7 +354,7 @@ class Updater(
     suspend fun install(u: Update) = withContext(Dispatchers.IO) {
         if (progress.value != null) return@withContext
         error.value = null
-        if (!urlValidator(u.apkUrl)) {
+        if (!urlPolicy.isTrustedReleaseAssetUrl(u.apkUrl, u.tag)) {
             failed(context.getString(R.string.set_b_update_bad_url))
             return@withContext
         }
@@ -271,11 +369,7 @@ class Updater(
             }
             if (saved != null) { progress.value = saved; kotlinx.coroutines.delay(2_500) }
             progress.value = context.getString(R.string.set_b_downloading)
-            http.newCall(Request.Builder().url(u.apkUrl).build()).execute().use { r ->
-                if (!r.isSuccessful) throw HttpStatusException(r.code)
-                if (!r.request.url.isHttps && urlValidator === ::isTrustedReleaseApkUrl) {
-                    throw IOException(context.getString(R.string.set_b_update_bad_url))
-                }
+            executeVerifiedDownload(u).use { r ->
                 val body = r.body ?: throw IOException("empty response body")
                 val total = body.contentLength()
                 body.byteStream().use { input ->
@@ -300,6 +394,11 @@ class Updater(
                     failed(context.getString(R.string.set_b_update_wrong_package))
                     return@withContext
                 }
+                is ApkVerificationResult.NonProductionBuild -> {
+                    Log.w("Updater", "Rejected non-production APK build channel: ${verification.actualChannel}")
+                    failed(context.getString(R.string.set_b_update_not_production))
+                    return@withContext
+                }
                 is ApkVerificationResult.VersionNotNewer -> {
                     Log.w("Updater", "Rejected APK versionCode ${verification.archiveVersionCode} <= installed ${verification.installedVersionCode}")
                     failed(context.getString(R.string.set_b_update_not_newer))
@@ -321,6 +420,9 @@ class Updater(
                 reopenMarker(context).createNewFile()
                 s.commit(PendingIntent.getBroadcast(context, id, Intent(context, UpdateReceiver::class.java), flags).intentSender)
             }
+        } catch (e: UntrustedUpdateUrlException) {
+            Log.w("Updater", "Rejected update download URL/redirect: ${e.message}")
+            failed(context.getString(R.string.set_b_update_bad_url))
         } catch (e: HttpStatusException) {
             Log.w("Updater", "Update download HTTP error: ${e.code}", e)
             val msg = if (e.code == 403 || e.code == 429) {

@@ -10,12 +10,19 @@ import com.matflixtv.app.BuildConfig
 import java.io.File
 import java.security.MessageDigest
 
+/** Manifest meta-data key identifying whether an APK is a production release, tvTest, or debug build. */
+const val META_BUILD_CHANNEL = "com.matflixtv.app.BUILD_CHANNEL"
+
+/** Only APKs declaring this manifest build channel are accepted by the in-app production updater. */
+const val EXPECTED_PRODUCTION_BUILD_CHANNEL = "release"
+
 /** Parsed metadata extracted from an APK archive or installed package for update verification. */
 data class ApkMetadata(
     val packageName: String,
     val versionCode: Long,
     val signerDigests: Set<String>,
     val historyDigests: Set<String> = emptySet(),
+    val buildChannel: String? = null,
 )
 
 /** Outcome of verifying a downloaded Matflix TV update APK before handing it to PackageInstaller. */
@@ -23,6 +30,7 @@ sealed class ApkVerificationResult {
     data class Verified(val packageName: String, val versionCode: Long) : ApkVerificationResult()
     data object CorruptArchive : ApkVerificationResult()
     data class PackageMismatch(val actualPackage: String, val expectedPackage: String) : ApkVerificationResult()
+    data class NonProductionBuild(val actualChannel: String?) : ApkVerificationResult()
     data class VersionNotNewer(val archiveVersionCode: Long, val installedVersionCode: Long) : ApkVerificationResult()
     data object SignatureMismatch : ApkVerificationResult()
 }
@@ -37,18 +45,22 @@ internal fun sha256Hex(bytes: ByteArray): String =
 
 /**
  * Pure verification of archive metadata against the installed Matflix TV package.
- * Fails closed on missing archive metadata, mismatched package ID, non-increasing versionCode,
- * or missing/incompatible signing certificate digests.
+ * Fails closed on missing archive metadata, mismatched package ID, non-production build channel
+ * (e.g. tvTest/debug/missing), non-increasing versionCode, or missing/incompatible signing digests.
  */
 internal fun verifyApkMetadata(
     archive: ApkMetadata?,
     expectedPackage: String,
     installedVersionCode: Long,
     installedSignerDigests: Set<String>,
+    expectedBuildChannel: String = EXPECTED_PRODUCTION_BUILD_CHANNEL,
 ): ApkVerificationResult {
     if (archive == null) return ApkVerificationResult.CorruptArchive
     if (archive.packageName != expectedPackage) {
         return ApkVerificationResult.PackageMismatch(archive.packageName, expectedPackage)
+    }
+    if (archive.buildChannel != expectedBuildChannel) {
+        return ApkVerificationResult.NonProductionBuild(archive.buildChannel)
     }
     if (archive.versionCode <= installedVersionCode) {
         return ApkVerificationResult.VersionNotNewer(archive.versionCode, installedVersionCode)
@@ -80,6 +92,7 @@ internal fun signaturesCompatible(
 class AndroidApkVerifier(
     private val context: Context,
     private val expectedPackage: String = BuildConfig.APPLICATION_ID,
+    private val expectedBuildChannel: String = EXPECTED_PRODUCTION_BUILD_CHANNEL,
 ) : ApkVerifier {
     override fun verify(apkFile: File): ApkVerificationResult {
         if (!apkFile.isFile || apkFile.length() <= 0L) return ApkVerificationResult.CorruptArchive
@@ -92,17 +105,20 @@ class AndroidApkVerifier(
             ?: return ApkVerificationResult.CorruptArchive
         val archivePackage = archiveInfo.packageName ?: return ApkVerificationResult.CorruptArchive
         val (archiveSigners, archiveHistory) = extractSignerDigests(archiveInfo)
+        val archiveChannel = archiveInfo.applicationInfo?.metaData?.getString(META_BUILD_CHANNEL)
         val metadata = ApkMetadata(
             packageName = archivePackage,
             versionCode = PackageInfoCompat.getLongVersionCode(archiveInfo),
             signerDigests = archiveSigners,
             historyDigests = archiveHistory,
+            buildChannel = archiveChannel,
         )
         return verifyApkMetadata(
             archive = metadata,
             expectedPackage = expectedPackage,
             installedVersionCode = installedVersionCode,
             installedSignerDigests = installedSigners,
+            expectedBuildChannel = expectedBuildChannel,
         )
     }
 
@@ -122,7 +138,7 @@ class AndroidApkVerifier(
 
     @Suppress("DEPRECATION")
     private fun getArchivePackageInfo(pm: PackageManager, archivePath: String): PackageInfo? {
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val flags = PackageManager.GET_META_DATA or if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
         } else {
             PackageManager.GET_SIGNATURES

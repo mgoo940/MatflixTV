@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Bem-vindo ao IMD TV</string>
+    <string name="pl_welcome">Bem-vindo ao Matflix TV</string>
     <string name="pl_welcome_expl">Adicione a sua lista de reprodução para começar a ver. Leia o código com o telemóvel ou introduza os dados com o comando.</string>
     <string name="pl_enter_remote">Introduzir com o comando</string>
     <string name="pl_loading_title">A carregar a sua lista de reprodução</string>

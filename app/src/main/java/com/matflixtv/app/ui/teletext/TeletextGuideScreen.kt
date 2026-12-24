@@ -89,14 +89,14 @@ fun TeletextGuideScreen(vm: LiveViewModel, nav: @Composable () -> Unit, onFullSc
     }
 }
 
-/** "P100  IMD TEXT 100  Sun 13/12  22:58:31": the line every teletext page starts with; the seconds tick. */
+/** "P100  MATFLIX TEXT 100  Sun 13/12  22:58:31": the line every teletext page starts with; the seconds tick. */
 @Composable
 private fun PageHeader(modifier: Modifier) {
     val now by produceState(System.currentTimeMillis()) { while (true) { delay(1_000 - System.currentTimeMillis() % 1_000); value = System.currentTimeMillis() } }
     val secs = (now / 1000 % 60).toString().padStart(2, '0')
     Row(modifier.fillMaxWidth().height(22.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("P100", fontSize = 16.sp, color = Color.White)
-        Text("IMD TEXT 100", fontSize = 16.sp, color = CYAN, modifier = Modifier.weight(1f))
+        Text("MATFLIX TEXT 100", fontSize = 16.sp, color = CYAN, modifier = Modifier.weight(1f))
         Text(dayDate(now), fontSize = 16.sp, color = Color.White)
         Text(if (com.matflixtv.app.ui.use24Hour) "${clockTime(now)}:$secs" else clockTime(now), fontSize = 16.sp, color = YELLOW)
     }

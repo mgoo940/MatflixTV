@@ -148,7 +148,7 @@ class EpgImporter(
     }
 
     companion object {
-        const val TAG = "IptvEpg"
+        const val TAG = "MatflixEpg"
         /** Xtream EPG URLs carry the username and password in the query. */
         fun logUrl(url: String) = url.substringBefore('?')
         private fun hostOf(url: String) = runCatching { java.net.URI(url).host }.getOrNull()

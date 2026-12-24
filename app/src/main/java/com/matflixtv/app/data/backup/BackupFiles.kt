@@ -15,7 +15,7 @@ import com.matflixtv.app.data.files.listSharedFiles
 import java.io.File
 import java.time.LocalDate
 
-fun backupFileName(date: LocalDate) = "iptv-backup-$date.json"
+fun backupFileName(date: LocalDate) = "matflixtv-backup-$date.json"
 
 /** Saves to Download/ on a USB volume if one is mounted, else internal Downloads. Returns where, for the message. */
 /** Saves to [folder] when one is set and readable with all files access; otherwise to Downloads / a USB stick. */
@@ -60,7 +60,7 @@ suspend fun writeBackup(context: Context, json: String, folder: String? = null):
 /** Backups in Downloads / on USB, newest first (files this app wrote are visible without storage permission). */
 suspend fun listBackups(context: Context, folder: String? = null): List<SharedFile> = withContext(Dispatchers.IO) {
     val inFolder = folder?.let(::File)?.takeIf { hasAllFilesAccess() }?.let { backupFilesIn(it, folder) }.orEmpty()
-    (inFolder + listSharedFiles(context, setOf("json")).filter { it.name.startsWith("iptv-backup-") })
+    (inFolder + listSharedFiles(context, setOf("json")).filter { it.name.startsWith("matflixtv-backup-") || it.name.startsWith("iptv-backup-") })
         .distinctBy { it.uri }.sortedByDescending { it.modified }
 }
 

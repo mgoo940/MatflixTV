@@ -160,7 +160,7 @@
     <string name="multi_hint">OK sur une vignette › Ajouter une chaîne · Retour pour quitter</string>
     <string name="multi_add_channel">Ajouter une chaîne</string>
     <string name="multi_locked">Verrouillée</string>
-    <string name="crash_title">IMD TV s\'est arrêtée au démarrage. Copiez les détails ci-dessous dans un ticket GitHub.</string>
+    <string name="crash_title">Matflix TV s\'est arrêtée au démarrage. Copiez les détails ci-dessous et partagez-les avec le support Matflix TV.</string>
     <string name="crash_copy">Copier</string>
     <string name="crash_open_anyway">Ouvrir quand même</string>
     <string name="live_picker_now">En ce moment : %1$s</string>

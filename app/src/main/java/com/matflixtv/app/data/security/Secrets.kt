@@ -20,7 +20,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 object Secrets {
     private const val PREFIX = "enc1:"
     private const val ALIAS = "iptv_credentials"
-    private const val TAG = "IptvSecrets"
+    private const val TAG = "MatflixSecrets"
     // Keystore calls are slow on TV boxes; the provider rows are read on every change, so remember results.
     private val plain = ConcurrentHashMap<String, String>()
 

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Adding a playlist (welcome, loading, favourites) and Settings › Open-source logos. -->
-    <string name="pl_welcome">IMD TVへようこそ</string>
+    <string name="pl_welcome">Matflix TVへようこそ</string>
     <string name="pl_welcome_expl">プレイリストを追加して視聴を始めましょう。スマートフォンでコードを読み取るか、リモコンで詳細を入力してください。</string>
     <string name="pl_enter_remote">リモコンで入力</string>
     <string name="pl_loading_title">プレイリストを読み込み中</string>

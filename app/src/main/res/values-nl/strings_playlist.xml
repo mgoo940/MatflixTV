@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Welkom bij IMD TV</string>
+    <string name="pl_welcome">Welkom bij Matflix TV</string>
     <string name="pl_welcome_expl">Voeg je playlist toe om te beginnen met kijken. Scan de code met je telefoon of voer de gegevens in met de afstandsbediening.</string>
     <string name="pl_enter_remote">Invoeren met de afstandsbediening</string>
     <string name="pl_loading_title">Je playlist wordt geladen</string>

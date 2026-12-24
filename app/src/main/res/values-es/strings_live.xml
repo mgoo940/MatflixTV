@@ -160,7 +160,7 @@
     <string name="multi_hint">OK en un recuadro › Añadir canal · Atrás para salir</string>
     <string name="multi_add_channel">Añadir canal</string>
     <string name="multi_locked">Bloqueado</string>
-    <string name="crash_title">IMD TV se detuvo al iniciarse. Copia los detalles de abajo en una incidencia de GitHub.</string>
+    <string name="crash_title">Matflix TV se detuvo al iniciarse. Copia los detalles de abajo y compártelos con el soporte de Matflix TV.</string>
     <string name="crash_copy">Copiar</string>
     <string name="crash_open_anyway">Abrir de todos modos</string>
     <string name="live_picker_now">Ahora: %1$s</string>

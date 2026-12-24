@@ -160,7 +160,7 @@
     <string name="multi_hint">OK num mosaico › Adicionar canal · Voltar para sair</string>
     <string name="multi_add_channel">Adicionar canal</string>
     <string name="multi_locked">Bloqueado</string>
-    <string name="crash_title">O IMD TV parou ao iniciar. Copie os detalhes abaixo para um issue no GitHub.</string>
+    <string name="crash_title">O Matflix TV parou ao iniciar. Copie os detalhes abaixo e partilhe-os com o suporte da Matflix TV.</string>
     <string name="crash_copy">Copiar</string>
     <string name="crash_open_anyway">Abrir mesmo assim</string>
     <string name="live_picker_now">Agora: %1$s</string>

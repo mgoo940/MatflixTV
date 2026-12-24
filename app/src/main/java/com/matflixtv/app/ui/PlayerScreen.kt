@@ -485,7 +485,7 @@ private fun MatchFrameRate(player: PlayerManager, activity: android.app.Activity
         val display = window?.decorView?.display
         if (fps == null || window == null || display == null) return@LaunchedEffect
         val mode = pickMode(display.supportedModes.toList(), display.mode, fps)
-        android.util.Log.i("IptvPlayer", "match frame rate: $fps fps, display ${display.mode.physicalWidth}x${display.mode.physicalHeight}@${display.mode.refreshRate}" +
+        android.util.Log.i("MatflixPlayer", "match frame rate: $fps fps, display ${display.mode.physicalWidth}x${display.mode.physicalHeight}@${display.mode.refreshRate}" +
             " → ${mode?.refreshRate ?: "stay"}; modes ${display.supportedModes.joinToString { "${it.physicalWidth}x${it.physicalHeight}@${it.refreshRate}" }}")
         if (mode != null) window.attributes = window.attributes.apply { preferredDisplayModeId = mode.modeId }
     }

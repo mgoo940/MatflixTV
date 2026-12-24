@@ -53,7 +53,7 @@ class RecordingScheduler(
     private fun set(at: Long, pi: PendingIntent) {
         // Android 12–12L asks the user for exact alarms; without them, the start may be a few minutes late.
         if (Build.VERSION.SDK_INT in 31..32 && !alarms.canScheduleExactAlarms()) {
-            Log.w("IptvRecord", "exact alarms not allowed; using an inexact one")
+            Log.w("MatflixRecord", "exact alarms not allowed; using an inexact one")
             alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
         } else {
             alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)

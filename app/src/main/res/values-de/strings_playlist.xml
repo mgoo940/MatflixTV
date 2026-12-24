@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Willkommen bei IMD TV</string>
+    <string name="pl_welcome">Willkommen bei Matflix TV</string>
     <string name="pl_welcome_expl">Füge deine Playlist hinzu, um loszulegen. Scanne den Code mit deinem Smartphone oder gib die Daten mit der Fernbedienung ein.</string>
     <string name="pl_enter_remote">Mit der Fernbedienung eingeben</string>
     <string name="pl_loading_title">Deine Playlist wird geladen</string>

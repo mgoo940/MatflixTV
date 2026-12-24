@@ -99,6 +99,6 @@ private class Counting(out: OutputStream) : FilterOutputStream(out) {
     override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len); count += len }
 }
 
-private const val TAG = "IptvRecord"
+private const val TAG = "MatflixRecord"
 const val CANT_RESUME = "Stopped — the provider can't resume this download"
 const val STREAM_LOST = "Stopped — stream lost"

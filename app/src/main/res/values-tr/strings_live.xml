@@ -160,7 +160,7 @@
     <string name="multi_hint">Bir kutucukta OK › Kanal ekle · Çıkmak için Geri</string>
     <string name="multi_add_channel">Kanal ekle</string>
     <string name="multi_locked">Kilitli</string>
-    <string name="crash_title">IMD TV başlatılırken durdu. Aşağıdaki ayrıntıları bir GitHub kaydına kopyalayın.</string>
+    <string name="crash_title">Matflix TV başlatılırken durdu. Aşağıdaki ayrıntıları kopyalayıp Matflix TV Destek ile paylaşın.</string>
     <string name="crash_copy">Kopyala</string>
     <string name="crash_open_anyway">Yine de aç</string>
     <string name="live_picker_now">Şimdi: %1$s</string>

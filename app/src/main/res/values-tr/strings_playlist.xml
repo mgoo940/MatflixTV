@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">IMD TV\'ye hoş geldiniz</string>
+    <string name="pl_welcome">Matflix TV\'ye hoş geldiniz</string>
     <string name="pl_welcome_expl">İzlemeye başlamak için oynatma listenizi ekleyin. Kodu telefonunuzla tarayın veya bilgileri kumandayla girin.</string>
     <string name="pl_enter_remote">Kumandayla gir</string>
     <string name="pl_loading_title">Oynatma listeniz yükleniyor</string>

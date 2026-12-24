@@ -21,15 +21,17 @@ class SyncProtocolTest {
     @Test fun keyHexRoundTrips() { val k = newSyncKey(); assertArrayEquals(k, k.hex().unhex()) }
 
     @Test fun requestsMatchExactly() {
-        val r = parseSyncRequest("GET /imd-tv/sync/v1/snapshot HTTP/1.1\r\nX-Follower: abc\r\nX-Hash: 12\r\n\r\n")!!
+        assertEquals("_matflixtv-sync._tcp", SYNC_SERVICE)
+        val r = parseSyncRequest("GET /matflixtv/sync/v1/snapshot HTTP/1.1\r\nX-Follower: abc\r\nX-Hash: 12\r\n\r\n")!!
         assertEquals(SyncPath.SNAPSHOT, r.path)
         assertEquals("abc", r.headers["x-follower"])
-        assertNull(parseSyncRequest("GET /imd-tv/sync/v1/snapshot?x=1 HTTP/1.1\r\n\r\n"))
-        assertNull(parseSyncRequest("POST /imd-tv/sync/v1/snapshot HTTP/1.1\r\n\r\n"))
-        assertNull(parseSyncRequest("GET /imd-tv/sync/v1/snapshot\r\n\r\n"))
+        assertNull(parseSyncRequest("GET /matflixtv/sync/v1/snapshot?x=1 HTTP/1.1\r\n\r\n"))
+        assertNull(parseSyncRequest("POST /matflixtv/sync/v1/snapshot HTTP/1.1\r\n\r\n"))
+        assertNull(parseSyncRequest("GET /matflixtv/sync/v1/snapshot\r\n\r\n"))
+        assertNull(parseSyncRequest("GET /imd-tv/sync/v1/snapshot HTTP/1.1\r\nX-Follower: abc\r\n\r\n"))
         assertNull(parseSyncRequest("garbage"))
-        assertEquals(SyncPath.HISTORY, parseSyncRequest("POST /imd-tv/sync/v1/history HTTP/1.1\r\nX-Follower: abc\r\n\r\n")!!.path)
-        assertEquals(SyncPath.PAIR, parseSyncRequest("POST /imd-tv/sync/v1/pair HTTP/1.0\r\nX-Code: 1\r\n\r\n")!!.path)
+        assertEquals(SyncPath.HISTORY, parseSyncRequest("POST /matflixtv/sync/v1/history HTTP/1.1\r\nX-Follower: abc\r\n\r\n")!!.path)
+        assertEquals(SyncPath.PAIR, parseSyncRequest("POST /matflixtv/sync/v1/pair HTTP/1.0\r\nX-Code: 1\r\n\r\n")!!.path)
     }
 
     @Test fun pairingAllowsFiveTriesAndOneSuccess() {
@@ -55,9 +57,9 @@ class SyncProtocolTest {
         assertEquals(40, cleanName("x".repeat(100)).length)
     }
 
-    @Test fun advertisedNameDropsAndroidsNumber() { // #167
-        assertEquals("GamesRoom270", advertisedBox("GamesRoom270 (IMD TV) (5)"))
-        assertEquals("GamesRoom270", advertisedBox("GamesRoom270 (IMD TV)"))
-        assertEquals("Lounge (2)", advertisedBox("Lounge (2) (IMD TV)"))
+    @Test fun advertisedNameDropsAndroidsNumber() {
+        assertEquals("GamesRoom270", advertisedBox("GamesRoom270 (Matflix TV) (5)"))
+        assertEquals("GamesRoom270", advertisedBox("GamesRoom270 (Matflix TV)"))
+        assertEquals("Lounge (2)", advertisedBox("Lounge (2) (Matflix TV)"))
     }
 }

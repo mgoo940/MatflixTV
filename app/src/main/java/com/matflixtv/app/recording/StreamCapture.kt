@@ -206,7 +206,7 @@ internal class CaptureWriter(private val out: OutputStream, private val freeByte
     }
 }
 
-private const val TAG = "IptvRecord"
+private const val TAG = "MatflixRecord"
 private const val MIB = 1L shl 20
 private const val SPACE_CHECK = 32 * MIB
 private const val MIN_FREE = 64 * MIB

@@ -22,7 +22,7 @@ class RecordingReceiver : BroadcastReceiver() {
                     ACTION_START -> c.recordings.onStart(id)
                 }
             } catch (e: Exception) {
-                Log.w("IptvRecord", "recording alarm ${intent.action} failed: $e") // never crash the process from an alarm
+                Log.w("MatflixRecord", "recording alarm ${intent.action} failed: $e") // never crash the process from an alarm
             } finally {
                 pending.finish()
             }

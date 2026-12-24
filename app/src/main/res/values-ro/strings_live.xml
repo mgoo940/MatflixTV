@@ -160,7 +160,7 @@
     <string name="multi_hint">OK pe o casetă › Adaugă canal · Înapoi pentru a ieși</string>
     <string name="multi_add_channel">Adaugă canal</string>
     <string name="multi_locked">Blocat</string>
-    <string name="crash_title">IMD TV s-a oprit la pornire. Copiază detaliile de mai jos într-un issue pe GitHub.</string>
+    <string name="crash_title">Matflix TV s-a oprit la pornire. Copiază detaliile de mai jos și trimite-le către asistența Matflix TV.</string>
     <string name="crash_copy">Copiază</string>
     <string name="crash_open_anyway">Deschide oricum</string>
     <string name="live_picker_now">Acum: %1$s</string>

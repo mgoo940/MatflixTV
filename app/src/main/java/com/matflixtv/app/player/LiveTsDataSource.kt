@@ -219,7 +219,7 @@ class LiveTsDataSource(private val upstream: DataSource, private val retries: In
     }
 
     companion object {
-        const val TAG = "IptvPlayer"
+        const val TAG = "MatflixPlayer"
         private const val TAIL = 188 * 16 // 16 TS packets: unique enough to find in the repeated video
         private const val MIN_NEEDLE = 188 * 4
         private const val MAX_FAILURES = 4

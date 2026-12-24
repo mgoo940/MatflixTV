@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="pl_welcome">Καλώς ήρθατε στο IMD TV</string>
+    <string name="pl_welcome">Καλώς ήρθατε στο Matflix TV</string>
     <string name="pl_welcome_expl">Προσθέστε τη λίστα σας για να ξεκινήσετε. Σαρώστε τον κωδικό με το τηλέφωνό σας ή εισαγάγετε τα στοιχεία με το τηλεχειριστήριο.</string>
     <string name="pl_enter_remote">Εισαγωγή με το τηλεχειριστήριο</string>
     <string name="pl_loading_title">Φόρτωση της λίστας σας</string>

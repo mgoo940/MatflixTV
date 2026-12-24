@@ -70,7 +70,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
     }
 
     companion object {
-        const val TAG = "IptvSync"
+        const val TAG = "MatflixSync"
         const val KEY_ON_LAUNCH = "on_launch"
         private const val MAX_RETRIES = 2
         private const val CHANNEL = "playlist-update"

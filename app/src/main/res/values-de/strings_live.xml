@@ -160,7 +160,7 @@
     <string name="multi_hint">OK auf einer Kachel › Sender hinzufügen · Zurück zum Verlassen</string>
     <string name="multi_add_channel">Sender hinzufügen</string>
     <string name="multi_locked">Gesperrt</string>
-    <string name="crash_title">IMD TV wurde beim Start beendet. Kopiere die Details unten in ein GitHub-Issue.</string>
+    <string name="crash_title">Matflix TV wurde beim Start beendet. Kopiere die Details unten und teile sie mit dem Matflix TV Support.</string>
     <string name="crash_copy">Kopieren</string>
     <string name="crash_open_anyway">Trotzdem öffnen</string>
     <string name="live_picker_now">Jetzt: %1$s</string>

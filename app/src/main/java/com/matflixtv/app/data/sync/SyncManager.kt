@@ -60,17 +60,15 @@ data class SyncState(val role: SyncRole = SyncRole.OFF, val followers: List<Foll
 /** A master found on the network. */
 data class FoundBox(val name: String, val host: String, val port: Int)
 
-private const val TAG = "IptvSync"
+private const val TAG = "MatflixSync"
 private const val MAX_HISTORY = 8 shl 20
 /** Android 14's advertiser wants names unique across service types, and a TV's own services already use its name. */
 private const val SERVICE_SUFFIX = " (Matflix TV)"
-private const val LEGACY_SERVICE_SUFFIX = " (IMD TV)"
 /** The box name in an advertised service name. Android numbers a name it sees taken ("Box (Matflix TV) (5)", from an earlier
  *  registration still cached on the network), and a follower then never found its master by name again (#167). */
 internal fun advertisedBox(serviceName: String) = serviceName
     .replace(Regex(" \\(\\d+\\)$"), "")
     .removeSuffix(SERVICE_SUFFIX)
-    .removeSuffix(LEGACY_SERVICE_SUFFIX)
 
 private val stateJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
