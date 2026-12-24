@@ -6,6 +6,8 @@ import com.matflixtv.app.data.search.UnifiedSourceOption
 import com.matflixtv.app.data.search.UnifiedVodGroup
 import com.matflixtv.app.data.search.UnifiedVodSourceRegistry
 import com.matflixtv.app.data.search.normalizePosterUrl
+import com.matflixtv.app.data.source.STREMIO_PLAY
+import com.matflixtv.app.data.source.StremioAddon
 import com.matflixtv.app.ui.vod.VodItem
 import com.matflixtv.app.ui.vod.buildPosterCandidateQueue
 import com.matflixtv.app.ui.vod.detailKey
@@ -255,5 +257,53 @@ class VodPosterFallbackTest {
         assertEquals("${TmdbClient.IMAGE_BASE_W342}/matrix_poster.jpg", resolved)
         assertEquals(1, tmdbCalls.get())
         assertFalse(enabledRepo.isImageFailed(resolved!!))
+    }
+
+    @Test
+    fun searchesCinemetaByTitleAndYearAndResolvesMatchingExtraMetaAddons() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/catalog/movie/top/search=") -> MockResponse().setBody(
+                        """{"metas":[{"id":"TT1160419","type":"movie","name":"Dune","releaseInfo":"2021","poster":"https://images.metahub.space/poster/medium/tt1160419/img"}]}""",
+                    )
+                    path == "/extra/meta/movie/kitsu%3A42.json" -> MockResponse().setBody(
+                        """{"meta":{"id":"kitsu:42","type":"movie","name":"Akira","poster":"https://extra.example/akira.jpg"}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val customAddon = StremioAddon.of(
+            server.url("/extra/manifest.json").toString(),
+            json.parseToJsonElement(
+                """{"id":"org.custom.meta","name":"Custom Meta","types":["movie"],"idPrefixes":["kitsu:"],"resources":["meta"],"catalogs":[]}""",
+            ),
+        )
+        val repo = VodPosterFallbackRepository(
+            http = http,
+            json = json,
+            scope = this,
+            unifiedVodSources = UnifiedVodSourceRegistry(),
+            extraMetaAddons = { listOf(customAddon) },
+            cinemetaManifestUrl = server.url("/manifest.json").toString(),
+        )
+
+        // No direct IMDb ID -> resolves via Cinemeta search + TitleMatcher.pickBestMatch + case-insensitive ID map
+        val iptvTitle = movie(101L, "xt-101", "UK | Dune (2021) FHD", poster = null, year = 2021, providerId = 1L)
+        assertEquals(
+            "https://images.metahub.space/poster/medium/tt1160419/img",
+            repo.resolveFallbackPoster(iptvTitle),
+        )
+
+        // Non-IMDb Stremio metadata ID -> resolves via matching installed meta add-on using addon.serves("meta", type, id)
+        val kitsuItem = movie(-42L, "kitsu:42", "Akira", poster = null, year = 1988, providerId = 99L)
+            .copy(streamUrl = "${STREMIO_PLAY}movie/kitsu:42")
+        assertEquals(
+            "https://extra.example/akira.jpg",
+            repo.resolveFallbackPoster(kitsuItem),
+        )
     }
 }

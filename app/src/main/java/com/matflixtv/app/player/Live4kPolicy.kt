@@ -26,12 +26,16 @@ fun is4kChannelName(name: String?): Boolean {
     return LIVE_4K_NAME_REGEX.containsMatchIn(text)
 }
 
-/** True when [channel] metadata (provider name, custom name, display name, or EPG id) marks it as a 4K/UHD channel. */
-fun is4kChannelMetadata(channel: ChannelEntity, displayName: String? = null): Boolean =
+/** True when [channel] metadata (provider name, custom name, display name, or TVG/EPG id) marks it as a 4K/UHD channel. */
+fun is4kChannelMetadata(
+    channel: ChannelEntity,
+    displayName: String? = null,
+): Boolean =
     is4kChannelName(channel.name) ||
         is4kChannelName(channel.customName) ||
         is4kChannelName(displayName) ||
-        is4kChannelName(channel.epgId)
+        is4kChannelName(channel.tvgId) ||
+        is4kChannelName(channel.epgChannelId)
 
 /**
  * True when decoded/manifest video dimensions represent a 4K / UHD stream

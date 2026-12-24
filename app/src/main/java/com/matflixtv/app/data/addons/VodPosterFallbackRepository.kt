@@ -300,13 +300,20 @@ class VodPosterFallbackRepository(
                     val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                     val release = (obj["releaseInfo"] as? JsonPrimitive)?.contentOrNull
                         ?: (obj["year"] as? JsonPrimitive)?.contentOrNull
-                    byId.putIfAbsent(id, obj)
-                    CinemetaCandidate(id = id, name = name, year = TitleMatcher.parseYear(release))
+                    byId.putIfAbsent(id.lowercase(Locale.ROOT), obj)
+                    MetaCandidate(
+                        id = id,
+                        type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: type,
+                        name = name,
+                        year = TitleMatcher.extractYear(release),
+                    )
                 }
-                val best = TitleMatcher.pickBestMatch(parsed, candidates) ?: return FetchResult.Miss
-                val direct = byId[best.id]?.let(::extractPosterFromMeta)
+                val kind = if (type == "movie") Kind.MOVIE else Kind.SERIES
+                val bestId = TitleMatcher.pickBestMatch(parsed, kind, candidates)
+                    ?: return FetchResult.Miss
+                val direct = byId[bestId.lowercase(Locale.ROOT)]?.let(::extractPosterFromMeta)
                 if (direct != null) return FetchResult.Hit(direct)
-                fetchMetaPoster(cinemetaBase, type, best.id)
+                fetchMetaPoster(cinemetaBase, type, bestId)
             }
             HttpOutcome.NotFound -> FetchResult.Miss
             HttpOutcome.TransientError -> FetchResult.TransientError
@@ -326,8 +333,7 @@ class VodPosterFallbackRepository(
             !addon.configurationRequired &&
                 !addon.base.equals(cinemetaBase, ignoreCase = true) &&
                 !addon.id.contains("cinemeta", ignoreCase = true) &&
-                addon.hasResource("meta", type) &&
-                addon.matchesPrefix(id)
+                addon.serves("meta", type, id)
         }
 
     private sealed interface HttpOutcome {

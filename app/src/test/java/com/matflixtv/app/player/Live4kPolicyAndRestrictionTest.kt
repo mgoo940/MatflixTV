@@ -98,6 +98,14 @@ class Live4kPolicyAndRestrictionTest {
         assertFalse(is4kChannelName(null))
         assertFalse(is4kChannelName("   "))
 
+        // Channel metadata (tvgId and epgChannelId)
+        val byTvgId = ChannelEntity(providerId = 1L, categoryId = 1L, remoteId = "1", name = "Sports 1", logo = null, number = 1, tvgId = "sky.sports.uhd.uk", streamUrl = "http://s/1.ts")
+        val byEpgChannelId = ChannelEntity(providerId = 1L, categoryId = 1L, remoteId = "2", name = "Sports 2", logo = null, number = 2, tvgId = null, epgChannelId = "tnt-4k.uk", streamUrl = "http://s/2.ts")
+        val regularHd = ChannelEntity(providerId = 1L, categoryId = 1L, remoteId = "3", name = "Channel 4 HD", logo = null, number = 3, tvgId = "channel4.hd.uk", epgChannelId = "ch4-hd", streamUrl = "http://s/3.ts")
+        assertTrue(is4kChannelMetadata(byTvgId))
+        assertTrue(is4kChannelMetadata(byEpgChannelId))
+        assertFalse(is4kChannelMetadata(regularHd))
+
         // Video dimensions
         assertTrue(is4kVideoDimensions(3840, 2160))
         assertTrue(is4kVideoDimensions(4096, 2160))
