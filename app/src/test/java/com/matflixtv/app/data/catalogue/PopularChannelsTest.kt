@@ -52,4 +52,54 @@ class PopularChannelsTest {
         assertTrue(findPopular(rows("5" to null), table, "DE").isEmpty()) // too short to tell
         assertTrue(findPopular(rows("MTV" to null), table, "ZZ").isEmpty()) // every country has one
     }
+
+    @Test fun ukSkyTvHdPreferredOverOtherCategoriesAndNon4kInUkSkyTv() {
+        val candidates = listOf(
+            PopularRow(10L, "UK: BBC One FHD", "GB", "UK | Entertainment"),
+            PopularRow(11L, "UK: BBC One", "GB", "UK | SKY TV"),
+            PopularRow(12L, "UK: BBC One HD", "GB", "UK | SKY TV"),
+            PopularRow(13L, "UK: BBC One 4K", "GB", "UK | SKY TV"),
+        )
+        val pick = findPopular(candidates, table, "GB").single().picks.single { it.name == "BBC One" }
+        assertEquals(12L, pick.channelId)
+    }
+
+    @Test fun ukSkyTvNon4kPreferredOverOtherCategoryHdWhile4kStaysLowestPriority() {
+        // Non-4K copy inside UK | SKY TV beats an HD copy from another category.
+        val non4kSky = listOf(
+            PopularRow(20L, "UK: ITV 1 FHD", "GB", "UK | General"),
+            PopularRow(21L, "UK: ITV 1", "GB", "UK | SKY TV"),
+        )
+        val non4kPick = findPopular(non4kSky, table, "GB").single().picks.single { it.name == "ITV1" }
+        assertEquals(21L, non4kPick.channelId)
+
+        // A 4K-only copy in UK | SKY TV must NOT beat a standard HD/non-4K copy in another eligible category.
+        val only4kInSky = listOf(
+            PopularRow(30L, "UK: BBC Two 4K", "GB", "UK | SKY TV"),
+            PopularRow(31L, "UK: BBC Two HD", "GB", "UK | General"),
+        )
+        val fallbackPick = findPopular(only4kInSky, table, "GB").single().picks.single { it.name == "BBC Two" }
+        assertEquals(31L, fallbackPick.channelId)
+    }
+
+    @Test fun ukSkyTvDynamicNameVariationsNeverMatchUnrelatedCategoriesAndFallBackCleanly() {
+        // Category name variations match dynamically without hardcoded IDs; UK | Sky Sports is NOT UK | SKY TV.
+        val variations = listOf(
+            PopularRow(40L, "UK: Sky Sports Main Event HD", "GB", "UK | Sky Sports"),
+            PopularRow(41L, "UK: Sky Sports Main Event HD", "GB", "UK - Sky TV"),
+            PopularRow(42L, "UK: Random Unlisted Channel HD", "GB", "UK | SKY TV"),
+        )
+        val picks = findPopular(variations, table, "GB").single().picks
+        assertEquals(listOf("Sky Sports Main Event"), picks.map { it.name })
+        assertEquals(41L, picks.single().channelId)
+
+        // When UK | SKY TV is absent, falls back to the best matching copy from another eligible category.
+        val noSkyCategory = listOf(
+            PopularRow(50L, "UK: Channel 4", "GB", "UK | General"),
+            PopularRow(51L, "UK: Channel 4 FHD", "GB", "UK | Entertainment"),
+        )
+        val fallback = findPopular(noSkyCategory, table, "GB").single().picks.single { it.name == "Channel 4" }
+        assertEquals(51L, fallback.channelId)
+    }
 }
+

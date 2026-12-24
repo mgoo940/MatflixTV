@@ -158,4 +158,46 @@ class SearchRepositoryTest {
         db.programmeDao().insertAll(listOf(prog("one", now - 5 * h), prog("one", now - 3 * h), prog("one", now - h / 2), prog("one", now - 60 * h), prog("two", now - 5 * h)))
         assertEquals(listOf(now - 3 * h to "One SD", now - 5 * h to "One SD"), repo.past(p, emptyList(), "doctor", now).map { it.p.start to it.ch.name })
     }
+
+    @Test fun inCategoryPageHydratesProgressivelyWithoutPermanentTruncation() = runTest {
+        val action = cat(Kind.MOVIE, "action")
+        val drama = cat(Kind.MOVIE, "drama")
+        db.movieDao().upsert(
+            (1..120).map { i ->
+                movie(if (i <= 90) action else drama, "m$i", "Batman %03d".format(i))
+            }
+        )
+
+        val page1 = repo.inCategoryPage(listOf(p), Kind.MOVIE, null, "batman", limit = 50)
+        assertEquals(50, page1.items.size)
+        assertEquals(120, page1.total)
+        assertEquals("Batman 001", page1.items.first().name)
+        assertEquals("Batman 050", page1.items.last().name)
+
+        // Growing the limit hydrates only the newly requested batch while preserving exact ranked prefix order.
+        val page2 = repo.inCategoryPage(listOf(p), Kind.MOVIE, null, "batman", limit = 100)
+        assertEquals(100, page2.items.size)
+        assertEquals(120, page2.total)
+        assertEquals(page1.items.map { it.id }, page2.items.take(50).map { it.id })
+        assertEquals("Batman 100", page2.items.last().name)
+
+        // All 120 matches remain reachable (no permanent truncation).
+        val page3 = repo.inCategoryPage(listOf(p), Kind.MOVIE, null, "batman", limit = 150)
+        assertEquals(120, page3.items.size)
+        assertEquals(120, page3.total)
+        assertEquals("Batman 120", page3.items.last().name)
+
+        // Category-scoped search stays strictly limited to that category and also supports paging.
+        val scopedPage1 = repo.inCategoryPage(listOf(p), Kind.MOVIE, drama, "batman", limit = 10)
+        assertEquals(10, scopedPage1.items.size)
+        assertEquals(30, scopedPage1.total)
+        assertTrue(scopedPage1.items.all { it.categoryId == drama })
+
+        // Inserting a new movie invalidates both the index and the cached paged query immediately.
+        db.movieDao().upsert(listOf(movie(action, "m0", "Batman 000")))
+        val refreshed = repo.inCategoryPage(listOf(p), Kind.MOVIE, null, "batman", limit = 50)
+        assertEquals(121, refreshed.total)
+        assertEquals("Batman 000", refreshed.items.first().name)
+    }
 }
+

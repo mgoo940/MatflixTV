@@ -504,4 +504,249 @@ class GuideDefaultsTest {
             c.playerManager.stop()
         }
     }
+
+    @Test
+    fun resolveChannelGuideEntrySyncsHomeChannelCategoryHandlesNowPlayingAndFallbacksSafely() {
+        val uk4k = cat(10, "UK | 4K")
+        val ukSkyTv = cat(11, "UK | SKY TV")
+        val customGroup = RailEntry.Custom(
+            com.matflixtv.app.data.db.CustomGroupEntity(id = 99L, providerId = 1L, name = "My Channels", sortOrder = 0)
+        )
+        val entries = listOf(RailEntry.Favourites, RailEntry.Recent, customGroup, uk4k, ukSkyTv)
+        val bbcTwo = com.matflixtv.app.data.db.ChannelEntity(
+            id = 202L, providerId = 1L, categoryId = 11L, remoteId = "bbc2",
+            name = "UK: BBC Two HD", logo = null, number = 102, tvgId = null, streamUrl = "http://127.0.0.1:9/bbc2.ts",
+        )
+
+        // Opening BBC Two from Home Favourites while previously in UK | 4K switches to UK | SKY TV.
+        val fromHome = resolveChannelGuideEntry(
+            channel = bbcTwo,
+            entries = entries,
+            currentEntry = uk4k,
+            currentEntryChannelIds = setOf(101L),
+            preserveExistingCategory = false,
+            isFavourite = true,
+        )
+        assertEquals("c11", fromHome?.key)
+
+        // Opening Now Playing while already browsing BBC Two inside Favourites preserves Favourites.
+        val nowPlayingInFav = resolveChannelGuideEntry(
+            channel = bbcTwo,
+            entries = entries,
+            currentEntry = RailEntry.Favourites,
+            currentEntryChannelIds = setOf(202L, 203L),
+            preserveExistingCategory = true,
+            isFavourite = true,
+        )
+        assertEquals("fav", nowPlayingInFav?.key)
+
+        // Opening Now Playing when current category does NOT contain BBC Two repairs to UK | SKY TV.
+        val nowPlayingMismatch = resolveChannelGuideEntry(
+            channel = bbcTwo,
+            entries = entries,
+            currentEntry = uk4k,
+            currentEntryChannelIds = setOf(101L),
+            preserveExistingCategory = true,
+            isFavourite = true,
+        )
+        assertEquals("c11", nowPlayingMismatch?.key)
+
+        // When the original provider category is hidden/removed, fall back to Custom -> Favourites -> Recent containing it.
+        val withoutSky = listOf(RailEntry.Favourites, RailEntry.Recent, customGroup, uk4k)
+        assertEquals(
+            customGroup.key,
+            resolveChannelGuideEntry(
+                channel = bbcTwo,
+                entries = withoutSky,
+                currentEntry = uk4k,
+                currentEntryChannelIds = setOf(101L),
+                preserveExistingCategory = false,
+                customGroupIdsContainingChannel = setOf(99L),
+                isFavourite = true,
+            )?.key,
+        )
+        assertEquals(
+            "fav",
+            resolveChannelGuideEntry(
+                channel = bbcTwo,
+                entries = withoutSky,
+                currentEntry = uk4k,
+                currentEntryChannelIds = setOf(101L),
+                preserveExistingCategory = false,
+                isFavourite = true,
+            )?.key,
+        )
+
+        // If NO visible category contains the channel, return null (never select an unrelated category like UK | 4K).
+        assertNull(
+            resolveChannelGuideEntry(
+                channel = bbcTwo,
+                entries = listOf(uk4k),
+                currentEntry = uk4k,
+                currentEntryChannelIds = setOf(101L),
+                preserveExistingCategory = false,
+                isFavourite = false,
+                isRecent = false,
+            )
+        )
+    }
+
+    @Test
+    fun resolveZapTargetBlocksStaleOrUnrelatedCategoryListsAndWrapsOnceSynced() {
+        // Stale listing key while category switch is still loading -> refuse to zap inside old category.
+        assertNull(
+            resolveZapTarget(
+                listedKey = "c10",
+                activeEntryKey = "c11",
+                listedChannelIds = listOf(101L, 102L),
+                currentChannelId = 202L,
+                delta = 1,
+            )
+        )
+        // Current channel missing from loaded list -> never jump to list.first() in an unrelated category.
+        assertNull(
+            resolveZapTarget(
+                listedKey = "c10",
+                activeEntryKey = "c10",
+                listedChannelIds = listOf(101L, 102L),
+                currentChannelId = 202L,
+                delta = 1,
+            )
+        )
+        // Once synced to the target category containing currentChannelId, zaps and wraps cleanly.
+        assertEquals(
+            203L,
+            resolveZapTarget(
+                listedKey = "c11",
+                activeEntryKey = "c11",
+                listedChannelIds = listOf(201L, 202L, 203L),
+                currentChannelId = 202L,
+                delta = 1,
+            ),
+        )
+        assertEquals(
+            201L,
+            resolveZapTarget(
+                listedKey = "c11",
+                activeEntryKey = "c11",
+                listedChannelIds = listOf(201L, 202L, 203L),
+                currentChannelId = 203L,
+                delta = 1,
+            ),
+        )
+    }
+
+    @Test
+    fun openChannelFromHomeSynchronisesGuideCategoryZapListAndPersistedStateFromUk4kToUkSkyTv(): Unit = kotlinx.coroutines.runBlocking {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<com.matflixtv.app.IptvApp>()
+        runCatching { androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().build()) }
+        val c = app.container
+        c.playerManager.stop()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { c.db.clearAllTables() }
+        c.settings.update { it.copy(lastGuideCategories = emptyMap(), lastLiveChannelId = null, lastLiveEntryKey = null, parentalOn = false) }
+
+        fun awaitMain(timeoutMs: Long = 5_000, condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!condition()) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (System.currentTimeMillis() >= deadline) break
+                Thread.sleep(10)
+            }
+            assertTrue("Timed out waiting for condition", condition())
+        }
+
+        val providerId = c.db.providerDao().insert(
+            com.matflixtv.app.data.db.ProviderEntity(
+                name = "Matflix TV",
+                type = com.matflixtv.app.data.db.ProviderType.XTREAM,
+                url = "https://matflixtv.xyz",
+                username = "u",
+                password = "p",
+                userAgent = null,
+                streamFormat = com.matflixtv.app.data.model.StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+            )
+        )
+        c.providerRepository.setActive(providerId)
+        c.db.categoryDao().upsert(
+            listOf(
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "uk4k", name = "UK | 4K", sortOrder = 0),
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "uksky", name = "UK | SKY TV", sortOrder = 1),
+            )
+        )
+        val cats = c.db.categoryDao().byRemoteIds(providerId, Kind.LIVE).associateBy { it.remoteId }
+        val uk4kId = cats.getValue("uk4k").id
+        val ukSkyId = cats.getValue("uksky").id
+
+        c.db.channelDao().upsert(
+            listOf(
+                com.matflixtv.app.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = uk4kId, remoteId = "tnt4k",
+                    name = "UK: TNT Sports Ultimate 4K", logo = null, number = 1, tvgId = null, streamUrl = "http://127.0.0.1:9/tnt4k.ts",
+                ),
+                com.matflixtv.app.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = uk4kId, remoteId = "sky4k",
+                    name = "UK: Sky Sports Main Event 4K", logo = null, number = 2, tvgId = null, streamUrl = "http://127.0.0.1:9/sky4k.ts",
+                ),
+                com.matflixtv.app.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = ukSkyId, remoteId = "bbc1",
+                    name = "UK: BBC One HD", logo = null, number = 101, tvgId = null, streamUrl = "http://127.0.0.1:9/bbc1.ts",
+                ),
+                com.matflixtv.app.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = ukSkyId, remoteId = "bbc2",
+                    name = "UK: BBC Two HD", logo = null, number = 102, tvgId = null, streamUrl = "http://127.0.0.1:9/bbc2.ts",
+                ),
+                com.matflixtv.app.data.db.ChannelEntity(
+                    providerId = providerId, categoryId = ukSkyId, remoteId = "itv1",
+                    name = "UK: ITV 1 HD", logo = null, number = 103, tvgId = null, streamUrl = "http://127.0.0.1:9/itv1.ts",
+                ),
+            )
+        )
+        val allChannels = c.db.channelDao().byProvider(providerId).associateBy { it.remoteId }
+        val tnt4k = allChannels.getValue("tnt4k")
+        val bbc2 = allChannels.getValue("bbc2")
+        val itv1 = allChannels.getValue("itv1")
+
+        // BBC Two is favourited so it appears in Home › Favourites On Now.
+        c.db.favouriteDao().add(
+            com.matflixtv.app.data.db.FavouriteEntity(providerId, Kind.LIVE, bbc2.id, System.currentTimeMillis())
+        )
+
+        val live = LiveViewModel(app)
+        try {
+            awaitMain { live.rail.value.orEmpty().any { it.entry.key == "c$uk4kId" } && live.rail.value.orEmpty().any { it.entry.key == "c$ukSkyId" } }
+            val uk4kEntry = live.rail.value.orEmpty().map { it.entry }.first { it.key == "c$uk4kId" }
+
+            // User was watching TNT Sports 4K in UK | 4K.
+            live.select(uk4kEntry)
+            live.focused.value = tnt4k
+            awaitMain { live.listing.value.first == "c$uk4kId" && live.channels.value.any { it.id == tnt4k.id } }
+
+            // User goes to Home and selects BBC Two from Favourites On Now.
+            live.openChannelFromHome(bbc2, preserveExistingCategory = false)
+            assertEquals("c$ukSkyId", live.entry.value?.key)
+            assertEquals(bbc2.id, live.focused.value?.id)
+
+            // Wait for UK | SKY TV channel listing and persisted settings to synchronise.
+            awaitMain { live.listing.value.first == "c$ukSkyId" && live.channels.value.any { it.id == bbc2.id } }
+            awaitMain { live.settings.value.lastGuideCategories[providerId] == "c$ukSkyId" && live.settings.value.lastLiveChannelId == bbc2.id }
+
+            // Pressing Up/Down in fullscreen zaps within UK | SKY TV (BBC Two -> ITV 1), never UK | 4K.
+            live.zapBy(1)
+            assertEquals(itv1.id, live.focused.value?.id)
+            assertEquals("c$ukSkyId", live.entry.value?.key)
+
+            // Deliberate Favourites browsing inside TV Guide + returning via Home Now Playing preserves Favourites.
+            val favEntry = live.rail.value.orEmpty().map { it.entry }.first { it == RailEntry.Favourites }
+            live.select(favEntry)
+            live.focused.value = bbc2
+            awaitMain { live.listing.value.first == "fav" && live.channels.value.any { it.id == bbc2.id } }
+            live.openChannelFromHome(bbc2, preserveExistingCategory = true)
+            assertEquals("fav", live.entry.value?.key)
+        } finally {
+            c.playerManager.stop()
+        }
+    }
 }
+

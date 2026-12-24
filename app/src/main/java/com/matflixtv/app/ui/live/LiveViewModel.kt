@@ -853,11 +853,16 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Full screen Up/Down (spec §4.2): the next/previous channel of the selected category, wrapping. */
     fun zapBy(delta: Int) {
-        if (listing.value.first != entry.value?.key) return // a just-switched category's list hasn't loaded: don't zap in the old one
-        val list = channels.value
-        val id = zap(list.map { it.id }, focused.value?.id ?: return, delta) ?: return
-        val ch = list.first { it.id == id }
-        if (ch.id == focused.value?.id) return // a category of one zaps to itself
+        val (listedKey, list) = listing.value
+        val currentId = (previewing ?: focused.value)?.id
+        val id = resolveZapTarget(
+            listedKey = listedKey,
+            activeEntryKey = entry.value?.key,
+            listedChannelIds = list.map { it.id },
+            currentChannelId = currentId,
+            delta = delta,
+        ) ?: return
+        val ch = list.firstOrNull { it.id == id } ?: return
         zapTo(ch)
     }
 
@@ -930,9 +935,156 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var categorySyncJob: kotlinx.coroutines.Job? = null
+
+    private fun entryKeyForPersistence(e: RailEntry?): String? = when (e) {
+        is RailEntry.Custom, RailEntry.Favourites -> e.key
+        else -> null
+    }
+
     private fun selectCategoryOf(ch: ChannelEntity) {
-        if (ch.id in channels.value.map { it.id }) return
-        rail.value?.map { it.entry }?.find { it is RailEntry.Provider && it.category.id == ch.categoryId }?.let { select(it) }
+        val (listedKey, listed) = listing.value
+        val curEntry = entry.value
+        val curIds = if (listedKey == curEntry?.key) listed.mapTo(HashSet()) { it.id } else emptySet()
+        if (ch.id in curIds) return
+        val entries = rail.value?.map { it.entry }.orEmpty()
+        resolveChannelGuideEntry(
+            channel = ch,
+            entries = entries,
+            currentEntry = curEntry,
+            currentEntryChannelIds = curIds,
+            preserveExistingCategory = false,
+            isFavourite = ch.id in favouriteIds.value,
+            isRecent = recents.value.any { it.id == ch.id },
+        )?.let {
+            guidePos = null
+            select(it)
+        }
+    }
+
+    /**
+     * Opens a live channel selected from Home (Favourites On Now, Recently watched, Sport On Now,
+     * Now Playing, or Celestial Q Home), keeping playback, TV Guide category, fullscreen Up/Down
+     * navigation, and persisted last-played state synchronised.
+     *
+     * - If [ch] is already actively playing in the Home preview window, updates navigation context
+     *   without restarting or reconnecting the live stream.
+     * - When [preserveExistingCategory] is true (Now Playing), retains the current guide category
+     *   only if it is still visible and actually contains [ch].
+     * - Otherwise synchronises to [ch]'s actual playlist and provider category, falling back gracefully
+     *   to an eligible visible category containing [ch] if the original category is unavailable/hidden.
+     */
+    fun openChannelFromHome(ch: ChannelEntity, preserveExistingCategory: Boolean = false) {
+        categorySyncJob?.cancel()
+        val alreadyPlaying = isActivelyPlaying(ch)
+        val activeProviderId = provider.value?.id
+        val switchingPlaylist = activeProviderId != null && ch.providerId != activeProviderId
+
+        val currentEntries = if (switchingPlaylist) emptyList() else rail.value?.map { it.entry }.orEmpty()
+        val (listedKey, listedChannels) = listing.value
+        val currentEntry = entry.value
+        val currentEntryIds = if (!switchingPlaylist && listedKey == currentEntry?.key) {
+            listedChannels.mapTo(HashSet()) { it.id }
+        } else {
+            emptySet()
+        }
+        val isFavNow = ch.id in favouriteIds.value
+        val isRecentNow = recents.value.any { it.id == ch.id }
+
+        val immediateEntry = if (!switchingPlaylist && currentEntries.isNotEmpty()) {
+            resolveChannelGuideEntry(
+                channel = ch,
+                entries = currentEntries,
+                currentEntry = currentEntry,
+                currentEntryChannelIds = currentEntryIds,
+                preserveExistingCategory = preserveExistingCategory,
+                isFavourite = isFavNow,
+                isRecent = isRecentNow,
+            )
+        } else {
+            null
+        }
+
+        if (focused.value?.id != ch.id || (immediateEntry != null && immediateEntry.key != currentEntry?.key)) {
+            guidePos = null
+        }
+        focused.value = ch
+
+        val immediatePersistKey = when {
+            immediateEntry != null -> entryKeyForPersistence(immediateEntry)
+            alreadyPlaying && preserveExistingCategory -> playingListKey(ch)
+            else -> null
+        }
+
+        if (immediateEntry != null) {
+            if (entry.value?.key != immediateEntry.key) {
+                select(immediateEntry)
+            } else {
+                selectionOrigin = GuideSelectionOrigin.EXPLICIT
+                selectionProviderId = ch.providerId
+                persistGuideCategory(immediateEntry)
+            }
+            previewedKey = immediatePersistKey
+        } else if (switchingPlaylist) {
+            entry.value = null
+            selectionOrigin = GuideSelectionOrigin.NONE
+            selectionProviderId = null
+            guidePos = null
+            leavePast()
+            pendingEntryKey = ch.categoryId?.let { "c$it" }
+            previewedKey = null
+        } else {
+            previewedKey = null
+        }
+
+        if (!alreadyPlaying) {
+            preview(ch, key = immediatePersistKey)
+        }
+        watched(ch, immediatePersistKey)
+
+        if (switchingPlaylist || immediateEntry == null) {
+            categorySyncJob = viewModelScope.launch {
+                if (switchingPlaylist) {
+                    c.providerRepository.setActive(ch.providerId)
+                }
+                val loadedEntries = rail.filterNotNull()
+                    .first { list ->
+                        list.isNotEmpty() && (!switchingPlaylist || provider.value?.id == ch.providerId)
+                    }
+                    .map { it.entry }
+                val groupIds = runCatching { c.db.customGroupDao().groupsOf(ch.id).toSet() }.getOrDefault(emptySet())
+                val favNow = ch.id in favouriteIds.value
+                val recentNow = recents.value.any { it.id == ch.id } ||
+                    runCatching { c.db.recentDao().all(ch.providerId).any { it.channelId == ch.id } }.getOrDefault(false)
+                val (curListedKey, curListedChannels) = listing.value
+                val curEntry = entry.value
+                val curIds = if (curListedKey == curEntry?.key) curListedChannels.mapTo(HashSet()) { it.id } else emptySet()
+                val resolved = resolveChannelGuideEntry(
+                    channel = ch,
+                    entries = loadedEntries,
+                    currentEntry = curEntry,
+                    currentEntryChannelIds = curIds,
+                    preserveExistingCategory = preserveExistingCategory,
+                    customGroupIdsContainingChannel = groupIds,
+                    isFavourite = favNow,
+                    isRecent = recentNow,
+                )
+                if (focused.value?.id != ch.id && previewingChannel.value?.id != ch.id) return@launch
+                if (resolved != null) {
+                    val key = entryKeyForPersistence(resolved)
+                    previewedKey = key
+                    if (entry.value?.key != resolved.key) {
+                        guidePos = null
+                        select(resolved)
+                    } else {
+                        selectionOrigin = GuideSelectionOrigin.EXPLICIT
+                        selectionProviderId = ch.providerId
+                        persistGuideCategory(resolved)
+                    }
+                    saveLast(ch, key)
+                }
+            }
+        }
     }
 
     /** A Recents card: play it and select its category, so Up/Down then zaps there and Back lands on it in the guide. */

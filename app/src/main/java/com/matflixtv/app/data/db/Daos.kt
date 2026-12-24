@@ -146,8 +146,8 @@ data class SearchRow(val id: Long, val name: String, val customName: String?, va
 /** [country] as detectCountry gives it, null = none detected. */
 data class CountryCount(val country: String?, val channels: Int, val hidden: Boolean)
 
-/** A channel for [com.matflixtv.app.data.catalogue.findPopular]; [country] is its category's. */
-data class PopularRow(val id: Long, val name: String, val country: String?)
+/** A channel for [com.matflixtv.app.data.catalogue.findPopular]; [country] and [categoryName] are its category's. */
+data class PopularRow(val id: Long, val name: String, val country: String?, val categoryName: String? = null)
 
 @Dao
 abstract class ChannelDao {
@@ -207,7 +207,7 @@ abstract class ChannelDao {
 
     /** Visible channels in visible (or no) categories, in the playlist's order. */
     @Query(
-        """SELECT ch.id, ch.name, c.country FROM channel ch LEFT JOIN category c ON c.id = ch.categoryId
+        """SELECT ch.id, ch.name, c.country, c.name AS categoryName FROM channel ch LEFT JOIN category c ON c.id = ch.categoryId
            WHERE ch.providerId = :providerId AND ch.hidden = 0 AND ch.mergedInto IS NULL AND coalesce(c.hidden, 0) = 0
            ORDER BY c.sortOrder, ch.id"""
     )

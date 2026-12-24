@@ -231,6 +231,7 @@ fun HomeScreen(
     onOpen: (VodItem) -> Unit,
     onMultiWatch: () -> Unit,
     onOpenGuide: () -> Unit = {},
+    onNowPlayingFullScreen: (ChannelEntity) -> Unit = onFullScreen,
 ) {
     val settings by live.settings.collectAsState()
     val hidden = settings.homeHidden
@@ -420,7 +421,7 @@ fun HomeScreen(
                                     logoSource = logoSource,
                                     modifier = if (nowKey == target) Modifier.focusRequester(first) else Modifier,
                                     onFocused = { hero = nowCh },
-                                    onClick = { live.homeKey = nowKey; onFullScreen(nowCh) },
+                                    onClick = { live.homeKey = nowKey; onNowPlayingFullScreen(nowCh) },
                                 )
                             }
                         }

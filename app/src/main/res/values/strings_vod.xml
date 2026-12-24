@@ -59,6 +59,8 @@
     <string name="vod_search_series">Series</string>
     <string name="vod_search_stremio_movies">Stremio Movies</string>
     <string name="vod_search_stremio_series">Stremio Series</string>
+    <string name="vod_search_searching">Searching…</string>
+    <string name="vod_search_loading_more">Loading more…</string>
     <string name="vod_search_stremio_searching">Searching Stremio…</string>
     <string name="vod_search_no_channels">No channels found</string>
     <string name="vod_search_no_movies">No movies found</string>

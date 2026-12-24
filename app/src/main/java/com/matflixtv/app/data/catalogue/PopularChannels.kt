@@ -45,8 +45,26 @@ fun findPopular(rows: List<PopularRow>, table: List<PopularChannel>, tvCountry: 
         val (r, country, k) = n ?: continue
         val key = k.key.replace("-", "")
         val hit = (if (country != null) byCountry[country]?.get(key) else unplaced(key)) ?: continue
-        // HD first: 4K copies are the ones a small box can't play.
-        val rank = when (k.quality) { "hd" -> 0; null -> 1; else -> 2 }
+        val skyTier = if (hit.country == "GB") r.categoryName?.let { com.matflixtv.app.ui.live.ukSkyTvMatchTier(it) } else null
+        // UK channels prefer visible UK | SKY TV copies (HD/FHD first, then other non-4K), then fall back
+        // to the best matching copy from another eligible category (HD/FHD, non-4K, then 4K last).
+        val rank = when (k.quality) {
+            "hd" -> when (skyTier) {
+                1 -> 0
+                2 -> 1
+                else -> 4
+            }
+            null -> when (skyTier) {
+                1 -> 2
+                2 -> 3
+                else -> 5
+            }
+            else -> when (skyTier) {
+                1 -> 6
+                2 -> 7
+                else -> 8
+            }
+        }
         if (rank < (best[hit]?.first ?: Int.MAX_VALUE)) best[hit] = rank to r.id
     }
     return table.mapNotNull { c -> best[c]?.let { c to PopularPick(it.second, c.kind, c.name, c.logo) } }

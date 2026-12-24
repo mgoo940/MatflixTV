@@ -487,8 +487,15 @@ class MainActivity : ComponentActivity() {
                             app.playFullScreen(ch.displayName(live.strip.value), live = true, showBannerOnEntry = showBannerOnEntry)
                         }
                     }
+                    fun openFullScreenFromHome(ch: com.matflixtv.app.data.db.ChannelEntity, preserveExistingCategory: Boolean) {
+                        if (!app.takeMultiPick(ch)) {
+                            live.openChannelFromHome(ch, preserveExistingCategory = preserveExistingCategory)
+                            app.playFullScreen(ch.displayName(live.strip.value), live = true, showBannerOnEntry = true)
+                        }
+                    }
                     val full: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = false) }
-                    val fullFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = true) }
+                    val fullFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreenFromHome(ch, preserveExistingCategory = false) }
+                    val nowPlayingFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreenFromHome(ch, preserveExistingCategory = true) }
                     // #65: a tile's channel full screen, as from search: Back lands on it in its own category. The paused stream isn't played again.
                     val MultiWatchHost = @androidx.compose.runtime.Composable {
                         val multi by app.multi.collectAsState()
@@ -548,14 +555,16 @@ class MainActivity : ComponentActivity() {
                             onMultiWatch = app::openMultiWatch,
                             onOpenGuide = {
                                 live.previewing?.let { playing ->
-                                    if (live.focused.value?.id != playing.id) {
-                                        live.focused.value = playing
-                                        if (live.channels.value.none { it.id == playing.id }) live.showInGuide(playing)
+                                    live.focused.value = playing
+                                    val (listedKey, listed) = live.listing.value
+                                    if (listedKey != live.entry.value?.key || listed.none { it.id == playing.id }) {
+                                        live.showInGuide(playing)
                                     }
                                 }
                                 if (themeId == ThemeId.CELESTIAL_Q) live.qHome = false
                                 selectTab(Tab.LIVE)
                             },
+                            onNowPlayingFullScreen = nowPlayingFromHome,
                         )
                             else androidx.compose.runtime.LaunchedEffect(Unit) { selectTab(Tab.LIVE) }
                     } }

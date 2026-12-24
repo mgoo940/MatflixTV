@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,13 +84,66 @@ data class VodDetail(
 fun MovieEntity.item() = VodItem(id, Kind.MOVIE, remoteId, name, poster, year, rating, categoryId, streamUrl, providerId)
 fun SeriesEntity.item() = VodItem(id, Kind.SERIES, remoteId, name, poster, year, rating, categoryId, null, providerId)
 
+const val VOD_SEARCH_PAGE_SIZE = com.matflixtv.app.data.search.SearchRepository.DEFAULT_VOD_PAGE_SIZE
+const val VOD_SEARCH_DEBOUNCE_MS = 300L
+
+/** Local VOD search state for Movies / Series tabs with immediate loading feedback and incremental paging. */
+data class VodLocalSearchState(
+    val query: String,
+    val loading: Boolean,
+    val items: List<VodItem> = emptyList(),
+    val total: Int = 0,
+    val loadingMore: Boolean = false,
+) {
+    val hasMore: Boolean get() = items.size < total
+}
+
+/**
+ * Progressive, debounced, cancellable local VOD search flow:
+ * - Emits `null` immediately when [query] has no searchable words (normal rows/grid view).
+ * - Immediately emits `VodLocalSearchState(query, loading = true)` on any non-blank query, clearing stale
+ *   results from a prior query while waiting [debounceMs] for typing to settle.
+ * - Cancels outdated in-flight searches via [transformLatest] when [query], [scope], or [version] changes.
+ * - Expands incrementally without re-debouncing or clearing visible items when [limit] grows for the same query.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+fun vodPagedSearchFlow(
+    query: kotlinx.coroutines.flow.Flow<String>,
+    scope: kotlinx.coroutines.flow.Flow<Pair<Kind, Long?>>,
+    limit: kotlinx.coroutines.flow.Flow<Int>,
+    version: kotlinx.coroutines.flow.Flow<Long> = flowOf(0L),
+    debounceMs: Long = VOD_SEARCH_DEBOUNCE_MS,
+    search: suspend (Kind, Long?, String, Int) -> com.matflixtv.app.data.search.Section<VodItem>,
+): kotlinx.coroutines.flow.Flow<VodLocalSearchState?> =
+    combine(query, scope, version) { q, s, v -> Triple(q, s, v) }
+        .distinctUntilChanged()
+        .transformLatest { (q, s, _) ->
+            if (com.matflixtv.app.data.search.queryWords(q).isEmpty()) {
+                emit(null)
+                return@transformLatest
+            }
+            emit(VodLocalSearchState(query = q, loading = true))
+            if (debounceMs > 0L) kotlinx.coroutines.delay(debounceMs)
+            var loaded: com.matflixtv.app.data.search.Section<VodItem>? = null
+            limit.distinctUntilChanged().collectLatest { currentLimit ->
+                val prev = loaded
+                if (prev != null) {
+                    if (prev.items.size >= prev.total || currentLimit <= prev.items.size) return@collectLatest
+                    emit(VodLocalSearchState(query = q, loading = false, items = prev.items, total = prev.total, loadingMore = true))
+                }
+                val next = search(s.first, s.second, q, currentLimit)
+                loaded = next
+                emit(VodLocalSearchState(query = q, loading = false, items = next.items, total = next.total, loadingMore = false))
+            }
+        }
+
 /** In-category matches: null for a blank query (normal view), else [search] of the scope (kind, category or null = all) after a 300 ms pause. */
 @OptIn(kotlinx.coroutines.FlowPreview::class, ExperimentalCoroutinesApi::class)
 fun vodMatches(query: kotlinx.coroutines.flow.Flow<String>, scope: kotlinx.coroutines.flow.Flow<Pair<Kind, Long?>>,
                version: kotlinx.coroutines.flow.Flow<Long> = flowOf(0L),
                search: suspend (Kind, Long?, String) -> List<VodItem>): kotlinx.coroutines.flow.Flow<List<VodItem>?> =
     combine(query, scope) { q, s -> q to s }
-        .debounce { (q, _) -> if (com.matflixtv.app.data.search.queryWords(q).isEmpty()) 0L else 300L }
+        .debounce { (q, _) -> if (com.matflixtv.app.data.search.queryWords(q).isEmpty()) 0L else VOD_SEARCH_DEBOUNCE_MS }
         .distinctUntilChanged()
         .combine(version) { qs, _ -> qs } // a catalogue write re-runs the same query
         .mapLatest { (q, s) -> if (com.matflixtv.app.data.search.queryWords(q).isEmpty()) null else search(s.first, s.second, q) }
@@ -290,14 +345,42 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    /** The in-category search bar's text; [matches] null = no query, show the normal rows/grid. */
+    /** The in-category search bar's text; [searchDisplay] null = no query, show the normal rows/grid. */
     val query = MutableStateFlow("")
+    private val searchLimit = MutableStateFlow(VOD_SEARCH_PAGE_SIZE)
     private val searchScope = combine(kind, gridCategory) { k, g -> k to g?.id }
-    private val localMatches: StateFlow<List<VodItem>?> = vodMatches(query, searchScope, c.search.version) { k, cat, q ->
-        val p = provider.value ?: return@vodMatches emptyList()
-        // All searches every playlist in use (this one's matches first); a category, only its own playlist.
-        if (cat == null) inUse(k).flatMap { c.search.inCategory(it, k, null, q) }
-        else c.search.inCategory(gridCategory.value?.takeIf { it.id == cat }?.providerId ?: p.id, k, cat.takeIf { it >= 0 }, q)
+
+    init {
+        viewModelScope.launch {
+            combine(query, searchScope) { q, s -> q to s }.distinctUntilChanged().collect {
+                searchLimit.value = VOD_SEARCH_PAGE_SIZE
+            }
+        }
+    }
+
+    fun setQuery(text: String) {
+        if (query.value != text) {
+            searchLimit.value = VOD_SEARCH_PAGE_SIZE
+            query.value = text
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val current = searchDisplay.value ?: return
+        if (current.localLoading || current.loadingMore || !current.hasMoreLocal) return
+        searchLimit.update { it + VOD_SEARCH_PAGE_SIZE }
+    }
+
+    private val localSearchState: StateFlow<VodLocalSearchState?> = vodPagedSearchFlow(
+        query = query,
+        scope = searchScope,
+        limit = searchLimit,
+        version = c.search.version,
+    ) { k, cat, q, limit ->
+        val p = provider.value ?: return@vodPagedSearchFlow com.matflixtv.app.data.search.Section(emptyList(), 0)
+        // All searches every playlist in use (active first); a category searches only its own playlist.
+        val providerIds = if (cat == null) inUse(k) else listOf(gridCategory.value?.takeIf { it.id == cat }?.providerId ?: p.id)
+        c.search.inCategoryPage(providerIds, k, cat?.takeIf { it >= 0 }, q, limit)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val providersById: StateFlow<Map<Long, ProviderEntity>> = c.db.providerDao().observeAll()
@@ -335,6 +418,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         else "${k.name}::" + linked.joinToString("|") { "${it.id}:${it.contentOff}:${it.password.hashCode()}" }
     }.distinctUntilChanged()
 
+    private val vodStremioAvailable: StateFlow<Boolean> = vodStremioProviderKey.map { it != null }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     val vodStremioSearch: StateFlow<com.matflixtv.app.ui.search.StremioSearchState> =
         com.matflixtv.app.ui.search.stremioSearchFlow(query, vodStremioProviderKey) { q ->
             val currentKind = kind.value
@@ -345,18 +432,31 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             )
         }.stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.ui.search.StremioSearchState.INACTIVE)
 
-    /** Combined search display model for Movies / Series screens (supports merged mode and separate Stremio mode). */
+    /** Combined search display model for Movies / Series screens (supports merged mode, separate Stremio mode, immediate loading, and incremental paging). */
     data class VodSearchDisplay(
         val primary: List<VodItem>,
         val stremioSeparate: List<VodItem> = emptyList(),
         val stremioActive: Boolean = false,
         val stremioLoading: Boolean = false,
         val merged: Boolean = false,
+        val query: String = "",
+        val localLoading: Boolean = false,
+        val loadingMore: Boolean = false,
+        val totalLocal: Int = primary.size,
+        val hasMoreLocal: Boolean = false,
+    )
+
+    private data class VodSearchMeta(
+        val kind: Kind,
+        val gridCat: CategoryEntity?,
+        val merge: Boolean,
+        val providers: Map<Long, ProviderEntity>,
     )
 
     private data class VodSearchInputs(
-        val local: List<VodItem>?,
+        val local: VodLocalSearchState?,
         val stremio: com.matflixtv.app.ui.search.StremioSearchState,
+        val stremioAvailable: Boolean,
         val kind: Kind,
         val gridCat: CategoryEntity?,
         val merge: Boolean,
@@ -364,21 +464,60 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     )
 
     val searchDisplay: StateFlow<VodSearchDisplay?> = combine(
-        combine(localMatches, vodStremioSearch, kind) { l, s, k -> Triple(l, s, k) },
-        combine(gridCategory, mergeSearch, providersById) { g, m, p -> Triple(g, m, p) },
-    ) { (local, stremio, k), (cat, merge, providers) ->
-        VodSearchInputs(local, stremio, k, cat, merge, providers)
+        combine(localSearchState, vodStremioSearch, vodStremioAvailable) { l, s, avail -> Triple(l, s, avail) },
+        combine(kind, gridCategory, mergeSearch, providersById) { k, g, m, p -> VodSearchMeta(k, g, m, p) },
+    ) { (local, stremio, avail), meta ->
+        VodSearchInputs(
+            local = local,
+            stremio = stremio,
+            stremioAvailable = avail,
+            kind = meta.kind,
+            gridCat = meta.gridCat,
+            merge = meta.merge,
+            providers = meta.providers,
+        )
     }.mapLatest { input ->
         withContext(Dispatchers.Default) {
             val sig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(input.merge, input.providers.values)
             c.unifiedVodSources.invalidateForConfig(sig)
             if (!input.merge) c.unifiedVodSources.clear()
-            val local = input.local ?: return@withContext null
+            val localState = input.local ?: return@withContext null
+            val trimmedQuery = localState.query.trim()
+            val stremioEligible = input.gridCat == null && input.stremioAvailable &&
+                trimmedQuery.length >= com.matflixtv.app.data.search.STREMIO_SEARCH_MIN_CHARS
+            val stremioForCurrentQuery = input.stremio.active && input.stremio.query == trimmedQuery
+            val stremioLoadingNow = stremioEligible && (!stremioForCurrentQuery || input.stremio.loading)
+
+            // While the new query is debouncing or running its initial local lookup, show immediate loading feedback
+            // and never surface stale results from an earlier query.
+            if (localState.loading) {
+                return@withContext VodSearchDisplay(
+                    primary = emptyList(),
+                    stremioActive = stremioEligible,
+                    stremioLoading = stremioLoadingNow,
+                    merged = input.merge && input.gridCat == null,
+                    query = localState.query,
+                    localLoading = true,
+                    loadingMore = false,
+                    totalLocal = 0,
+                    hasMoreLocal = false,
+                )
+            }
+
+            val local = localState.items
             // Preserve explicitly category-scoped search as strictly local-only.
             if (input.gridCat != null) {
-                return@withContext VodSearchDisplay(primary = local, merged = false)
+                return@withContext VodSearchDisplay(
+                    primary = local,
+                    merged = false,
+                    query = localState.query,
+                    localLoading = false,
+                    loadingMore = localState.loadingMore,
+                    totalLocal = localState.total,
+                    hasMoreLocal = localState.hasMore,
+                )
             }
-            val remoteForKind = if (input.stremio.active) {
+            val remoteForKind = if (stremioForCurrentQuery) {
                 if (input.kind == Kind.MOVIE) input.stremio.movies.items else input.stremio.series.items
             } else {
                 emptyList()
@@ -394,9 +533,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 c.unifiedVodSources.registerAll(mergedResult.groupsByKey, configSignature = sig)
                 VodSearchDisplay(
                     primary = mergedResult.section.items,
-                    stremioActive = input.stremio.active,
-                    stremioLoading = input.stremio.loading,
+                    stremioActive = stremioEligible || stremioForCurrentQuery,
+                    stremioLoading = stremioLoadingNow,
                     merged = true,
+                    query = localState.query,
+                    localLoading = false,
+                    loadingMore = localState.loadingMore,
+                    totalLocal = localState.total,
+                    hasMoreLocal = localState.hasMore,
                 )
             } else {
                 val (localStremio, localIptv) = local.partition {
@@ -406,9 +550,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 VodSearchDisplay(
                     primary = localIptv,
                     stremioSeparate = separateStremio,
-                    stremioActive = input.stremio.active || separateStremio.isNotEmpty(),
-                    stremioLoading = input.stremio.loading,
+                    stremioActive = stremioEligible || stremioForCurrentQuery || separateStremio.isNotEmpty(),
+                    stremioLoading = stremioLoadingNow,
                     merged = false,
+                    query = localState.query,
+                    localLoading = false,
+                    loadingMore = localState.loadingMore,
+                    totalLocal = localState.total,
+                    hasMoreLocal = localState.hasMore,
                 )
             }
         }
@@ -434,7 +583,15 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Media servers' own part-watched titles into Continue watching (each at most every 5 min). */
     fun refreshResume() { viewModelScope.launch { inUse(kind.value).forEach { c.providerRepository.importResume(it) } } }
 
-    fun warmSearch() { viewModelScope.launch { inUse(kind.value).forEach { c.search.warm(it, emptyList(), listOf(kind.value)) } } }
+    private var warmJob: kotlinx.coroutines.Job? = null
+
+    fun warmSearch() {
+        val targetKind = kind.value
+        warmJob?.cancel()
+        warmJob = viewModelScope.launch {
+            inUse(targetKind).forEach { c.search.warm(it, emptyList(), listOf(targetKind)) }
+        }
+    }
 
     val focused = MutableStateFlow<VodItem?>(null)
     /** #55: the title opened from the rows/grid, so Back lands on it (the screen is rebuilt after the detail page). */

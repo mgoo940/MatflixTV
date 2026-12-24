@@ -57,6 +57,7 @@ data class StremioSearchState(
     val loading: Boolean = false,
     val movies: Section<VodItem> = Section(emptyList(), 0),
     val series: Section<VodItem> = Section(emptyList(), 0),
+    val query: String = "",
 ) {
     companion object {
         val INACTIVE = StremioSearchState()
@@ -86,7 +87,7 @@ fun stremioSearchFlow(
                 flowOf(StremioSearchState.INACTIVE)
             } else {
                 flow {
-                    emit(StremioSearchState(active = true, loading = true))
+                    emit(StremioSearchState(active = true, loading = true, query = q))
                     val found = try {
                         search(q)
                     } catch (e: CancellationException) {
@@ -94,7 +95,7 @@ fun stremioSearchFlow(
                     } catch (_: Exception) {
                         StremioSearchResults.EMPTY
                     }
-                    emit(StremioSearchState(active = true, loading = false, movies = found.movies, series = found.series))
+                    emit(StremioSearchState(active = true, loading = false, movies = found.movies, series = found.series, query = q))
                 }
             }
         }

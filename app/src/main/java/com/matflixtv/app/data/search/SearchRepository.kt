@@ -1,6 +1,7 @@
 package com.matflixtv.app.data.search
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -56,8 +57,28 @@ class SearchRepository(private val db: AppDatabase) {
     private class Entry(val id: Long, val folded: String, val number: Int?, val categoryId: Long?)
     private class Index(val key: String, val entries: List<Entry>)
 
-    private val lock = Mutex()
-    private val cache = HashMap<Pair<Long, Kind>, Index>()
+    private data class VodQueryKey(
+        val providerIds: List<Long>,
+        val kind: Kind,
+        val categoryId: Long?,
+        val words: List<String>,
+        val indexKey: String,
+    )
+
+    private class CachedVodMatches(
+        val key: VodQueryKey,
+        val ids: List<Long>,
+        val hydrated: List<VodItem>,
+    )
+
+    private val locks = java.util.concurrent.ConcurrentHashMap<Pair<Long, Kind>, Mutex>()
+    private val cache = java.util.concurrent.ConcurrentHashMap<Pair<Long, Kind>, Index>()
+    private val vodQueryLocks = java.util.concurrent.ConcurrentHashMap<Kind, Mutex>()
+    private val vodQueryCache = java.util.concurrent.ConcurrentHashMap<Kind, CachedVodMatches>()
+
+    private fun indexKey(kind: Kind, strip: List<String>): String =
+        listOf("provider", "category", tableOf(kind)).joinToString(",") { "${writes[it] ?: 0}" } + "|" +
+            (if (kind == Kind.LIVE) strip.joinToString("\u001f") else "")
 
     /** Builds the indexes ahead of the first query (about 4 s for the whole catalogue on a Chromecast). */
     suspend fun warm(providerId: Long, strip: List<String>, kinds: List<Kind> = Kind.entries) =
@@ -136,41 +157,122 @@ class SearchRepository(private val db: AppDatabase) {
         val words = queryWords(query)
         if (words.isEmpty()) return emptyList()
         val ids = find(providerId, kind, emptyList(), words, categoryId)
-        return withContext(Dispatchers.Default) { ids.chunked(500).flatMap { part ->
-            load(part) { if (kind == Kind.MOVIE) db.movieDao().byIds(it).associate { m -> m.id to m.item() } else db.seriesDao().byIds(it).associate { s -> s.id to s.item() } }
-        } }
+        return withContext(Dispatchers.Default) {
+            ids.chunked(SQL_CHUNK).flatMap { part ->
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                hydrateVod(kind, part)
+            }
+        }
+    }
+
+    /**
+     * Searches [providerIds] (in order) for visible items of [kind] matching [query] (optionally scoped to
+     * [categoryId]) and hydrates only up to [limit] rows from SQLite while returning the full [Section.total].
+     *
+     * Caches ranked matching IDs and already-hydrated prefix rows for the active query + catalogue write version
+     * so incremental "load more" calls hydrate only newly requested rows without re-scanning or re-ranking.
+     */
+    suspend fun inCategoryPage(
+        providerIds: List<Long>,
+        kind: Kind,
+        categoryId: Long?,
+        query: String,
+        limit: Int = DEFAULT_VOD_PAGE_SIZE,
+    ): Section<VodItem> = withContext(Dispatchers.Default) {
+        val words = queryWords(query)
+        if (words.isEmpty() || providerIds.isEmpty() || limit <= 0) return@withContext Section(emptyList(), 0)
+        val queryKey = VodQueryKey(providerIds, kind, categoryId, words, indexKey(kind, emptyList()))
+
+        // Fast path: cached ranked IDs already hydrated to at least [limit] (or all matches).
+        vodQueryCache[kind]?.takeIf { it.key == queryKey }?.let { hit ->
+            val target = minOf(limit, hit.ids.size)
+            if (hit.hydrated.size >= target) {
+                return@withContext Section(
+                    items = if (hit.hydrated.size == target) hit.hydrated else hit.hydrated.take(target),
+                    total = hit.ids.size,
+                )
+            }
+        }
+
+        val queryMutex = vodQueryLocks.computeIfAbsent(kind) { Mutex() }
+        queryMutex.withLock {
+            val existing = vodQueryCache[kind]?.takeIf { it.key == queryKey }
+            val ids = existing?.ids ?: buildList {
+                for (pid in providerIds) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    addAll(find(pid, kind, emptyList(), words, categoryId))
+                }
+            }
+            val target = minOf(limit, ids.size)
+            val already = existing?.hydrated.orEmpty()
+            val hydrated = if (already.size >= target) {
+                if (already.size == target) already else already.take(target)
+            } else {
+                val missing = ids.subList(already.size, target)
+                val added = missing.chunked(SQL_CHUNK).flatMap { part ->
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    hydrateVod(kind, part)
+                }
+                val combined = ArrayList<VodItem>(already.size + added.size)
+                combined.addAll(already)
+                combined.addAll(added)
+                vodQueryCache[kind] = CachedVodMatches(queryKey, ids, combined)
+                combined
+            }
+            if (existing == null) {
+                vodQueryCache[kind] = CachedVodMatches(queryKey, ids, hydrated)
+            }
+            Section(hydrated, ids.size)
+        }
+    }
+
+    private suspend fun hydrateVod(kind: Kind, ids: List<Long>): List<VodItem> = load(ids) {
+        if (kind == Kind.MOVIE) db.movieDao().byIds(it).associate { m -> m.id to m.item() }
+        else db.seriesDao().byIds(it).associate { s -> s.id to s.item() }
     }
 
     /** Ranked ids of the matches. */
     private suspend fun find(providerId: Long, kind: Kind, strip: List<String>, words: List<String>, categoryId: Long?): List<Long> {
         val entries = index(providerId, kind, strip)
         return withContext(Dispatchers.Default) {
-            val hits = entries.filter { (categoryId == null || it.categoryId == categoryId) && matchesAll(it.folded, words) }
-            rank(hits.map { Hit(it.id, it.folded, it.number) }, words)
+            val hits = ArrayList<Hit>()
+            for (e in entries) {
+                if ((categoryId == null || e.categoryId == categoryId) && matchesAll(e.folded, words)) {
+                    hits += Hit(e.id, e.folded, e.number)
+                }
+            }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            rank(hits, words)
         }
     }
 
-    private suspend fun index(providerId: Long, kind: Kind, strip: List<String>): List<Entry> = lock.withLock {
-        // Read before loading: a write during the build bumps it again, so the next query rebuilds.
-        val key = listOf("provider", "category", tableOf(kind)).joinToString(",") { "${writes[it] ?: 0}" } + "|" + (if (kind == Kind.LIVE) strip.joinToString("\u001f") else "")
-        cache[providerId to kind]?.takeIf { it.key == key }?.let { return it.entries }
-        val rows: List<SearchRow> = when (kind) {
-            Kind.LIVE -> db.channelDao().searchable(providerId)
-            Kind.MOVIE -> db.movieDao().searchable(providerId)
-            Kind.SERIES -> db.seriesDao().searchable(providerId)
-        }
-        val entries = withContext(Dispatchers.Default) {
-            rows.mapNotNull { r ->
-                when {
-                    kind != Kind.LIVE -> Entry(r.id, foldForSearch(r.name), null, r.categoryId)
-                    isHeaderChannel(r.name) -> null // "#### SKY CINEMA ####" divider rows are not channels
-                    // Shown name first (ranking reads its start), then the provider name so a stripped tag still matches.
-                    else -> Entry(r.id, foldForSearch(displayName(r.name, r.customName, strip)) + " " + foldForSearch(r.name), r.number, r.categoryId)
+    private suspend fun index(providerId: Long, kind: Kind, strip: List<String>): List<Entry> {
+        val pair = providerId to kind
+        val fastKey = indexKey(kind, strip)
+        cache[pair]?.takeIf { it.key == fastKey }?.let { return it.entries }
+        val mutex = locks.computeIfAbsent(pair) { Mutex() }
+        return mutex.withLock {
+            // Read before loading: a write during the build bumps it again, so the next query rebuilds.
+            val key = indexKey(kind, strip)
+            cache[pair]?.takeIf { it.key == key }?.let { return@withLock it.entries }
+            val rows: List<SearchRow> = when (kind) {
+                Kind.LIVE -> db.channelDao().searchable(providerId)
+                Kind.MOVIE -> db.movieDao().searchable(providerId)
+                Kind.SERIES -> db.seriesDao().searchable(providerId)
+            }
+            val entries = withContext(Dispatchers.Default) {
+                rows.mapNotNull { r ->
+                    when {
+                        kind != Kind.LIVE -> Entry(r.id, foldForSearch(r.name), null, r.categoryId)
+                        isHeaderChannel(r.name) -> null // "#### SKY CINEMA ####" divider rows are not channels
+                        // Shown name first (ranking reads its start), then the provider name so a stripped tag still matches.
+                        else -> Entry(r.id, foldForSearch(displayName(r.name, r.customName, strip)) + " " + foldForSearch(r.name), r.number, r.categoryId)
+                    }
                 }
             }
+            cache[pair] = Index(key, entries)
+            entries
         }
-        cache[providerId to kind] = Index(key, entries)
-        entries
     }
 
     /** Full rows for [ids], kept in [ids] order. */
@@ -178,5 +280,9 @@ class SearchRepository(private val db: AppDatabase) {
         if (ids.isEmpty()) return emptyList()
         val byId = fetch(ids)
         return ids.mapNotNull { byId[it] }
+    }
+
+    companion object {
+        const val DEFAULT_VOD_PAGE_SIZE = 50
     }
 }

@@ -159,3 +159,87 @@ internal fun resolveGuideEntry(
     savedGuideEntryKey = savedGuideEntryKey,
     parentalOn = parentalOn,
 ).entry
+
+/**
+ * Resolves the eligible visible TV Guide [RailEntry] for [channel] when opened from Home or synced
+ * into the guide:
+ * 1. When [preserveExistingCategory] is true (e.g. Home's "Now Playing" shortcut), preserves
+ *    [currentEntry] if it is still visible in [entries] and actually contains [channel].
+ * 2. Prefers [channel]'s own visible provider category (`c<categoryId>`) in [entries].
+ * 3. If the original provider category is unavailable, hidden, or removed, falls back gracefully to
+ *    an eligible visible category in [entries] that actually contains [channel] (matching genre group,
+ *    custom category, Favourites, Recently watched, or Catch-up).
+ * 4. Returns `null` when no visible entry contains [channel] (never selecting an unrelated category).
+ */
+internal fun resolveChannelGuideEntry(
+    channel: com.matflixtv.app.data.db.ChannelEntity,
+    entries: List<RailEntry>,
+    currentEntry: RailEntry?,
+    currentEntryChannelIds: Set<Long>,
+    preserveExistingCategory: Boolean,
+    customGroupIdsContainingChannel: Set<Long> = emptySet(),
+    isFavourite: Boolean = false,
+    isRecent: Boolean = false,
+): RailEntry? {
+    if (entries.isEmpty()) return null
+    if (preserveExistingCategory && currentEntry != null) {
+        val stillVisible = entries.firstOrNull { it.key == currentEntry.key }
+        if (stillVisible != null && channel.id in currentEntryChannelIds) {
+            return stillVisible
+        }
+    }
+    // Primary: the channel's own actual visible provider category.
+    channel.categoryId?.let { catId ->
+        entries.firstOrNull {
+            it is RailEntry.Provider && it.category.id == catId && !it.category.hidden
+        }?.let { return it }
+    }
+    // Fallback 1: auto-guide / genre group containing this channel or its category.
+    entries.firstOrNull { entry ->
+        entry is RailEntry.Genres && (
+            (entry.channelIds != null && channel.id in entry.channelIds) ||
+                (entry.channelIds == null && channel.categoryId != null && channel.categoryId in entry.categoryIds)
+            )
+    }?.let { return it }
+    // Fallback 2: visible custom category containing this channel.
+    if (customGroupIdsContainingChannel.isNotEmpty()) {
+        entries.firstOrNull {
+            it is RailEntry.Custom && it.group.id in customGroupIdsContainingChannel
+        }?.let { return it }
+    }
+    // Fallback 3: Favourites if the channel is favourited and Favourites is visible.
+    if (isFavourite) {
+        entries.firstOrNull { it == RailEntry.Favourites }?.let { return it }
+    }
+    // Fallback 4: Recently watched if the channel is in recents and Recently watched is visible.
+    if (isRecent) {
+        entries.firstOrNull { it == RailEntry.Recent }?.let { return it }
+    }
+    // Fallback 5: Catch-up if the channel has catch-up archive and Catch-up is visible.
+    if (channel.archiveDays != null) {
+        entries.firstOrNull { it == RailEntry.CatchUp }?.let { return it }
+    }
+    return null
+}
+
+/**
+ * Safely resolves the next/previous channel ID for full-screen Up/Down zapping:
+ * - Returns `null` when [activeEntryKey] is null or [listedKey] does not match [activeEntryKey]
+ *   (preventing zapping against a stale category list while the new category is loading).
+ * - Returns `null` when [currentChannelId] is absent from [listedChannelIds]
+ *   (preventing accidental zapping inside an unrelated category).
+ * - Otherwise wraps within [listedChannelIds] via [zap], returning `null` if unchanged.
+ */
+internal fun resolveZapTarget(
+    listedKey: String?,
+    activeEntryKey: String?,
+    listedChannelIds: List<Long>,
+    currentChannelId: Long?,
+    delta: Int,
+): Long? {
+    if (activeEntryKey == null || listedKey != activeEntryKey) return null
+    val current = currentChannelId ?: return null
+    if (current !in listedChannelIds) return null
+    val next = zap(listedChannelIds, current, delta) ?: return null
+    return next.takeIf { it != current }
+}

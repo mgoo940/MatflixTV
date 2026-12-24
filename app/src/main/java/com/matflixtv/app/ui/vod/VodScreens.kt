@@ -192,7 +192,7 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
             nav = nav,
             searchBar = {
                 com.matflixtv.app.ui.search.SearchBar(
-                    query, { vm.query.value = it },
+                    query, { vm.setQuery(it) },
                     stringResource(R.string.vod_search_in, gridCat?.name ?: stringResource(if (kind == Kind.MOVIE) R.string.vod_all_movies else R.string.vod_all_series)),
                     Modifier.width(410.dp).testTag("vod_search_bar"),
                     // Right opens the category rail (#44): nothing to the bar's right takes focus, so Right went nowhere.
@@ -220,12 +220,39 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                 val separateStremio = display.stremioSeparate
                 val showSeparateStremio = !display.merged && display.stremioActive
                 val showMergedLoading = display.merged && display.stremioActive && display.stremioLoading
-                if (found.isEmpty() && !showSeparateStremio && !showMergedLoading) {
+                if (display.localLoading) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 6.dp).testTag("vod_local_searching"),
+                    ) {
+                        com.matflixtv.app.ui.Spinner(size = 14.dp)
+                        Text(
+                            stringResource(R.string.vod_search_searching),
+                            fontSize = 14.sp,
+                            color = LocalTheme.current.colors.muted,
+                        )
+                    }
+                } else if (found.isEmpty() && !showSeparateStremio && !showMergedLoading) {
                     Text(stringResource(R.string.vod_no_matches), fontSize = 15.sp, color = LocalTheme.current.colors.muted)
                 } else {
+                    val searchGridState = remember(kind, gridCat?.id, display.query) {
+                        androidx.compose.foundation.lazy.grid.LazyGridState()
+                    }
+                    LaunchedEffect(searchGridState, display.hasMoreLocal, display.loadingMore, found.size) {
+                        if (!display.hasMoreLocal || display.loadingMore) return@LaunchedEffect
+                        androidx.compose.runtime.snapshotFlow {
+                            searchGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        }.collect { lastVisible ->
+                            if (found.isNotEmpty() && lastVisible >= (found.size - 14).coerceAtLeast(0)) {
+                                vm.loadMoreSearchResults()
+                            }
+                        }
+                    }
                     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowToTop) {
                         LazyVerticalGrid(
                             GridCells.Fixed(7),
+                            state = searchGridState,
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 6.dp, end = 42.dp, bottom = 20.dp),
                             modifier = Modifier.fillMaxSize().offset(x = (-8).dp).testTag("vod_search_results_grid"),
@@ -259,9 +286,26 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                                 Poster(
                                     item,
                                     Modifier.then(if (i == home) Modifier.focusRequester(firstItem) else Modifier).onPreviewKeyEvent { i % 7 == 0 && railLeft(it) },
-                                    onFocused = { vm.focused.value = item },
+                                    onFocused = {
+                                        vm.focused.value = item
+                                        if (display.hasMoreLocal && !display.loadingMore && i >= (found.size - 14).coerceAtLeast(0)) {
+                                            vm.loadMoreSearchResults()
+                                        }
+                                    },
                                     onClick = { onOpen(item) },
                                 )
+                            }
+                            if (display.loadingMore) {
+                                item(key = "vod_loading_more", span = { GridItemSpan(maxLineSpan) }) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(top = 4.dp).testTag("vod_search_loading_more"),
+                                    ) {
+                                        com.matflixtv.app.ui.Spinner(size = 13.dp)
+                                        Text(stringResource(R.string.vod_search_loading_more), fontSize = 12.sp, color = LocalTheme.current.colors.muted)
+                                    }
+                                }
                             }
                             if (showSeparateStremio) {
                                 item(key = "stremio_header", span = { GridItemSpan(maxLineSpan) }) {
