@@ -235,7 +235,7 @@ class SearchRepository(private val db: AppDatabase) {
     private suspend fun find(providerId: Long, kind: Kind, strip: List<String>, words: List<String>, categoryId: Long?): List<Long> {
         val entries = index(providerId, kind, strip)
         return withContext(Dispatchers.Default) {
-            val hits = ArrayList<Hit>()
+            val hits = ArrayList<Hit<Long>>()
             for (e in entries) {
                 if ((categoryId == null || e.categoryId == categoryId) && matchesAll(e.folded, words)) {
                     hits += Hit(e.id, e.folded, e.number)
