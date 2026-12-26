@@ -84,7 +84,7 @@ internal fun keptBitmapCount(): Int = synchronized(keptLock) { kept.size }
 private const val KEPT = 3 // a full-screen one is 8 MB
 
 /** Delay before showing the live preview loading overlay so fast channel switches stay seamless. */
-internal const val PREVIEW_LOADER_DELAY_MS = 2_000L
+internal const val PREVIEW_LOADER_DELAY_MS = 3_000L
 
 /**
  * Pure decision rule for whether a live preview window should dim the frozen previous frame and

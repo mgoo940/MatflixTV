@@ -119,7 +119,7 @@ class AppContainer(context: Context) {
             mergeOptions = { with(settings.settings.first()) { com.matflixtv.app.data.repo.MergeOptions(mergeChannels, mergeAcross, mergeBy == com.matflixtv.app.data.settings.MergeBy.RESOLUTION) } })
     }
     val catchUpLinker: com.matflixtv.app.data.repo.CatchUpLinker by lazy {
-        com.matflixtv.app.data.repo.CatchUpLinker(db)
+        com.matflixtv.app.data.repo.CatchUpLinker(db, prefs = prefs)
     }
     val providerRepository: ProviderRepository by lazy {
         // Logo matching runs after the sync result is shown, and one step failing doesn't skip the others.
@@ -211,6 +211,18 @@ class AppContainer(context: Context) {
         )
     }
     val vodPosterFallback: com.matflixtv.app.data.addons.VodPosterFallbackRepository by vodPosterFallbackLazy
+    private val vodTrailersLazy = lazy {
+        com.matflixtv.app.data.addons.VodTrailerRepository(
+            http = http,
+            json = json,
+            unifiedVodSources = unifiedVodSources,
+            tmdbClient = tmdbClient,
+            tmdbDao = db.tmdbDao(),
+            tmdbConfig = { settings.settings.first().let { it.tmdbOn to it.tmdbKey } },
+            extraMetaAddons = ::activeStremioMetaAddons,
+        )
+    }
+    val vodTrailers: com.matflixtv.app.data.addons.VodTrailerRepository by vodTrailersLazy
     // After [settings]: started any earlier, it could run before that field is set (a crash at app start).
     init { background.launch { settings.settings.collect { com.matflixtv.app.data.epg.guideWorkHigh = it.updateSpeed == com.matflixtv.app.data.settings.UpdateSpeed.HIGH } } }
     val parental by lazy { com.matflixtv.app.data.parental.ParentalGate(settings) }
@@ -261,6 +273,7 @@ class AppContainer(context: Context) {
         if (stremioSearchLazy.isInitialized()) stremioSearch.clearCache()
         if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.clear()
         if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.trimMemory(aggressive = true)
+        if (vodTrailersLazy.isInitialized()) vodTrailers.trimMemory(aggressive = true)
         if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive = true)
         if (betterPostersLazy.isInitialized()) {
             synchronized(betterPostersRefreshLock) {
@@ -281,6 +294,7 @@ class AppContainer(context: Context) {
         if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.trimMemory(aggressive)
         if (betterPostersLazy.isInitialized()) betterPosters.trimMemory(aggressive)
         if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.trimMemory(aggressive)
+        if (vodTrailersLazy.isInitialized()) vodTrailers.trimMemory(aggressive)
         if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive)
     }
 

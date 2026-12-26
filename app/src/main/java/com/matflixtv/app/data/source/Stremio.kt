@@ -354,8 +354,16 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
     override suspend fun movieDetail(id: String): MovieDetail {
         val m = meta("movie", id) ?: throw StremioException(404, "no details for $id")
         val mins = m.str("runtime")?.takeWhile { it.isDigit() }?.toIntOrNull()
-        return MovieDetail(movie(m, null), m.str("background"), m.str("description"), m.arr("genres").names(), m.arr("director").names(),
-            m.arr("cast").take(6).names(), mins?.times(60))
+        return MovieDetail(
+            movie = movie(m, null),
+            backdrop = m.str("background"),
+            plot = m.str("description"),
+            genre = m.arr("genres").names(),
+            director = m.arr("director").names(),
+            cast = m.arr("cast").take(6).names(),
+            durationSecs = mins?.times(60),
+            trailer = extractStremioMetaTrailer(m),
+        )
     }
 
     override suspend fun seriesDetail(id: String): SeriesDetail {
@@ -366,7 +374,14 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
             val number = (v["episode"] ?: v["number"])?.jsonPrimitive?.intOrNull ?: 0
             Episode(vid, season, number, v.str("name") ?: v.str("title").orEmpty(), v.str("overview") ?: v.str("description"), v.str("thumbnail"), null, "${STREMIO_PLAY}series/$vid")
         }.filter { it.season > 0 }.sortedWith(compareBy({ it.season }, { it.number })) // season 0: specials and trailers
-        return SeriesDetail(series(m, null), m.str("background"), m.str("description"), m.arr("genres").names(), eps)
+        return SeriesDetail(
+            series = series(m, null),
+            backdrop = m.str("background"),
+            plot = m.str("description"),
+            genre = m.arr("genres").names(),
+            episodes = eps,
+            trailer = extractStremioMetaTrailer(m),
+        )
     }
 
     /** The first direct link the account's stream add-ons give for [play] (a [STREMIO_PLAY] link), in add-on order; null if none. */
@@ -401,3 +416,40 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
 
     companion object { const val MAX = 500 }
 }
+
+/**
+ * Extracts the best trailer specifier (YouTube ID or direct URL) from a Stremio / Cinemeta `meta` JSON object.
+ * Prioritises official `trailers` of type `"Trailer"`, then `trailerStreams` (preferring official/trailer titles),
+ * then teaser/clip fallback entries, and finally any flat `trailer` string.
+ */
+internal fun extractStremioMetaTrailer(meta: JsonElement?): String? {
+    val obj = meta as? JsonObject ?: return null
+
+    // 1. Standard Stremio/Cinemeta `trailers`: [{ "source": "<ytId>", "type": "Trailer" }]
+    val trailers = obj.arr("trailers").mapNotNull { el ->
+        val tObj = el as? JsonObject ?: return@mapNotNull null
+        val src = tObj.str("source")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val type = tObj.str("type")?.trim().orEmpty()
+        src to type
+    }
+    trailers.firstOrNull { (_, type) -> type.equals("Trailer", ignoreCase = true) }?.first?.let { return it }
+
+    // 2. Cinemeta `trailerStreams`: [{ "title": "Official Trailer", "ytId": "<ytId>" }] or direct `url`
+    val streams = obj.arr("trailerStreams").mapNotNull { el ->
+        val sObj = el as? JsonObject ?: return@mapNotNull null
+        val ytId = sObj.str("ytId")?.trim()?.takeIf { it.isNotEmpty() }
+        val url = sObj.str("url")?.trim()?.takeIf { it.isNotEmpty() }
+        val spec = ytId ?: url ?: return@mapNotNull null
+        val title = sObj.str("title")?.trim().orEmpty().lowercase()
+        spec to title
+    }
+    streams.firstOrNull { (_, title) -> title.contains("official") && title.contains("trailer") }?.first?.let { return it }
+    streams.firstOrNull { (_, title) -> title.contains("trailer") }?.first?.let { return it }
+
+    // 3. Teaser or untyped trailer entry from `trailers`, then remaining `trailerStreams`, then flat `trailer` field
+    trailers.firstOrNull { (_, type) -> type.equals("Teaser", ignoreCase = true) }?.first?.let { return it }
+    trailers.firstOrNull()?.first?.let { return it }
+    streams.firstOrNull()?.first?.let { return it }
+    return obj.str("trailer")?.trim()?.takeIf { it.isNotEmpty() }
+}
+

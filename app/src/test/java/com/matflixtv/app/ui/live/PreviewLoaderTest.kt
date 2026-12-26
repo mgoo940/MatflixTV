@@ -9,8 +9,8 @@ import org.junit.Test
 class PreviewLoaderTest {
 
     @Test
-    fun loaderDelayMatchesTwoSecondRequirement() {
-        assertEquals(2_000L, PREVIEW_LOADER_DELAY_MS)
+    fun loaderDelayMatchesThreeSecondRequirement() {
+        assertEquals(3_000L, PREVIEW_LOADER_DELAY_MS)
     }
 
     @Test
@@ -24,10 +24,10 @@ class PreviewLoaderTest {
             failed = false,
         )
 
-        // Before 2 s delay -> hidden so fast switches feel seamless
+        // Before 3 s delay -> hidden so fast switches feel seamless
         assertFalse(shouldShowPreviewLoader(loading, delayElapsed = false, visible = true, heldForFullScreen = false, previewingUrl = "http://live/ch1.ts"))
 
-        // After 2 s delay while still waiting for first video frame -> shown
+        // After 3 s delay while still waiting for first video frame -> shown
         assertTrue(shouldShowPreviewLoader(loading, delayElapsed = true, visible = true, heldForFullScreen = false, previewingUrl = "http://live/ch1.ts"))
 
         // First video frame rendered -> clears immediately

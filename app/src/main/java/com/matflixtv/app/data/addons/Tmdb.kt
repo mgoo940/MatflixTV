@@ -10,7 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -78,6 +80,17 @@ data class TmdbMatch(val score: Double?, val id: Long?, val genres: List<Int> = 
 
 /** Conservative TMDB match carrying the TMDB id and optional landscape backdrop URL. */
 data class TmdbArtworkMatch(val tmdbId: Long, val backdropUrl: String?)
+
+/** Single TMDB video entry from `/3/{movie|tv}/{id}/videos`. */
+data class TmdbVideo(
+    val key: String,
+    val site: String,
+    val type: String,
+    val official: Boolean,
+    val language: String?,
+    val name: String,
+    val size: Int,
+)
 
 class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "https://api.themoviedb.org/".toHttpUrl()) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -180,6 +193,57 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
             o["poster_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") }
         } ?: return null
         return "$IMAGE_BASE_W342$posterPath"
+    }
+
+    /** Resolves a TMDB numeric ID directly from an IMDb ID using `/3/find/{imdb_id}`. */
+    suspend fun findTmdbIdByImdb(key: String, series: Boolean, imdbId: String): Long? {
+        val cleanId = TitleMatcher.extractImdbId(imdbId) ?: return null
+        val url = base.newBuilder()
+            .addPathSegments("3/find/$cleanId")
+            .addQueryParameter("external_source", "imdb_id")
+            .build()
+        val root = json.parseToJsonElement(get(key, url)).jsonObject
+        val results = root[if (series) "tv_results" else "movie_results"]?.jsonArray.orEmpty()
+            .mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+        return results.firstNotNullOfOrNull { it["id"]?.jsonPrimitive?.longOrNull }
+    }
+
+    /** Conservatively resolves a TMDB numeric ID by exact/article-stripped title and year. */
+    suspend fun searchTmdbId(key: String, series: Boolean, title: String, year: Int?): Long? =
+        searchBackdrop(key, series, title, year)?.tmdbId
+
+    /** Fetches trailer/video metadata from `/3/{movie|tv}/{id}/videos` with preferred-language and English inclusion. */
+    suspend fun videos(key: String, series: Boolean, tmdbId: Long, preferredLanguage: String? = null): List<TmdbVideo> {
+        if (tmdbId <= 0L) return emptyList()
+        val lang = preferredLanguage?.trim()?.lowercase()?.take(2)?.takeIf { it.length == 2 }
+        val includeLangs = listOfNotNull(lang, "en", "null").distinct().joinToString(",")
+        val url = base.newBuilder()
+            .addPathSegments(if (series) "3/tv/$tmdbId/videos" else "3/movie/$tmdbId/videos")
+            .apply {
+                if (lang != null) addQueryParameter("language", lang)
+                addQueryParameter("include_video_language", includeLangs)
+            }
+            .build()
+        val results = json.parseToJsonElement(get(key, url)).jsonObject["results"]?.jsonArray.orEmpty()
+            .mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+        return results.mapNotNull { o ->
+            val vKey = o["key"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val site = o["site"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val type = o["type"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val official = o["official"]?.jsonPrimitive?.booleanOrNull ?: false
+            val isoLang = o["iso_639_1"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+            val name = o["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val size = o["size"]?.jsonPrimitive?.intOrNull ?: 0
+            TmdbVideo(
+                key = vKey,
+                site = site,
+                type = type,
+                official = official,
+                language = isoLang,
+                name = name,
+                size = size,
+            )
+        }
     }
 
     /**

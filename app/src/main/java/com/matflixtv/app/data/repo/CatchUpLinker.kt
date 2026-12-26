@@ -1,17 +1,33 @@
 package com.matflixtv.app.data.repo
 
 import android.util.Log
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.CatchUpLinkEntity
+import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.ChannelEntity
+import com.matflixtv.app.data.db.ProgrammeEntity
 import com.matflixtv.app.data.db.SQL_CHUNK
 import com.matflixtv.app.data.model.Kind
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+/** Redacted numeric catch-up summary attached to Send Logs diagnostics. */
+data class CatchUpDiagnostics(
+    val nativeChannels: Int,
+    val linkedChannels: Int,
+    val sameCategoryLinks: Int,
+    val crossCategoryLinks: Int,
+    val ukSkyTvLinkedChannels: Int,
+)
 
 /**
  * Automatic Catch-up Source Linking.
@@ -21,13 +37,19 @@ import java.util.concurrent.ConcurrentHashMap
  * playback, category, logo, name, number, favourites, and parental controls strictly on the original channel.
  *
  * Matching is intentionally conservative:
+ * - Strips genuine leading EPG / Sky channel number prefixes (e.g. `101 BBC One FHD`, `401 Sky Sports Main Event HD`,
+ *   `203 ITV1 +1 HD`, `UK: 101 BBC One FHD`) for matching ONLY, without altering display names or channel numbers.
+ * - Preserves numerical identities that are part of channel names (`BBC One` vs `BBC Two`, `Channel 4` vs `Channel 5`,
+ *   `ITV1` vs `ITV1 +1`, `Sky Sports 1` vs `2`, `4Music`, `5Star`, `5USA`, `4Seven`, `24/7`, years).
  * - Never links across different providers/playlists.
  * - Never links channels with conflicting time-shift markers (`+1`, `+2`, `+24`).
- * - Never links channels with conflicting channel numbers (e.g. `BBC One` vs `BBC Two`, `Sky Sports 1` vs `2`).
  * - Never links channels with conflicting regional/local tags (e.g. `BBC One Scotland` vs `BBC One London` or generic `BBC One`).
  * - Never links channels with conflicting country codes (`UK` vs `US` / `IE`).
  * - Never links channels whose resolved EPG IDs or current/recent EPG schedules conflict.
- * - Prioritises donors in `UK | SKY TV` categories while supporting eligible catch-up donors across all categories.
+ * - Supports donors across all categories in the same playlist (including hidden categories), while never allowing
+ *   a parental-locked donor channel/category to serve catch-up to an unlocked channel.
+ * - Recognises main UK Sky TV category variations (`UK | SKY TV`, `UK | SKY UK`, etc.) without misclassifying
+ *   specialty categories such as `UK | SKY SPORTS` or `UK | SKY CINEMA`.
  */
 object CatchUpMatcher {
 
@@ -44,6 +66,9 @@ object CatchUpMatcher {
         val hidden: Boolean = false,
         val epgXmltvId: String? = null,
         val recentProgrammeTitles: Set<String> = emptySet(),
+        val channelNumber: Int? = null,
+        val categoryId: Long? = null,
+        val parentalLocked: Boolean = false,
     )
 
     data class MatchDecision(
@@ -66,14 +91,24 @@ object CatchUpMatcher {
         val qualityScore: Int,
     )
 
-    private val PREFIX_COUNTRY_RX = Regex("""^\s*[\[(|]?\s*(UK|GB|US|USA|IE|IRE|ROI|CA|CAN|AU|AUS|DE|FR|ES|IT|NL|PT|BE|SE|NO|DK|FI|PL|TR|IN|ZA|NZ)\s*[\])|:\-]+\s*""", RegexOption.IGNORE_CASE)
+    private val PREFIX_COUNTRY_RX = Regex(
+        """^\s*[\[(|]?\s*(UK|GB|US|USA|IE|IRE|ROI|CA|CAN|AU|AUS|DE|FR|ES|IT|NL|PT|BE|SE|NO|DK|FI|PL|TR|IN|ZA|NZ)\s*[\])|:\-]+\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+    // Bracketed / explicitly delimited leading channel number prefixes, e.g. "[101] BBC One", "101: BBC One",
+    // "101 - BBC One", "101 | BBC One", "101. BBC One", "01) BBC One".
+    private val EXPLICIT_LEADING_NUM_RX = Regex("""^\s*(?:\[(\d{1,4})\]|\((\d{1,4})\)|(\d{1,4})\s*[:|\-.)]+)\s+(.+)$""")
+    // Bare whitespace-separated 3-digit (Sky/EPG 100..999) or 4-digit non-year leading channel number prefixes,
+    // e.g. "101 BBC One FHD", "401 Sky Sports Main Event HD", "203 ITV1 +1 HD".
+    // Deliberately excludes single-digit (e.g. "4 Music", "5 Star") and 2-digit bare prefixes unless matched
+    // against explicit separator or candidate channelNumber, and excludes glued digits like "4Music" / "5Star" / "24/7".
+    private val BARE_LEADING_NUM_RX = Regex("""^\s*(\d{2,4})\s+(.+)$""")
     private val TIMESHIFT_RX = Regex("""(?:\+\s*(1|2|3|4|12|24)|plus\s*(1|2|24))\b""", RegexOption.IGNORE_CASE)
     private val QUALITY_TOKENS = setOf(
         "uhd", "4k", "fhd", "hd", "sd", "hevc", "h265", "265", "h264", "264", "raw",
         "50fps", "60fps", "30fps", "fps", "hdr", "hdr10", "dv", "dolby", "1080p", "720p", "2160p",
         "vip", "low", "lq", "hq", "backup", "bk", "bu", "s1", "s2", "s3", "multi", "audio",
-        "amz", "sky", "now", // NOTE: never strip sky/now globally! Removed below; keep only technical noise.
-    ) - setOf("amz", "sky", "now")
+    )
 
     // Multi-word regional markers checked before single-word markers.
     private val MULTI_WORD_REGIONS = listOf(
@@ -144,27 +179,109 @@ object CatchUpMatcher {
 
     private val NUMBER_TOKEN_RX = Regex("""\b(\d{1,3})\b""")
     private val NON_ALNUM_RX = Regex("""[^a-z0-9+]+""")
+    private val NON_ALNUM_UPPER_RX = Regex("""[^A-Z0-9]+""")
+    private val UK_WORD_RX = Regex("""\b(UK|GB|UNITED KINGDOM)\b""")
+    private val SKY_TV_WORD_RX = Regex("""\bSKY\s+TV\b""")
+    private val SKY_UK_WORD_RX = Regex("""\bSKY\s+UK\b""")
+    private val SKY_SPECIALTY_RX = Regex("""\b(SPORTS?|CINEMA|MOVIES?|BOX\s+OFFICE|PPV|KIDS|NEWS|MUSIC|DOCS?|DOCUMENTAR\w*)\b""")
     private val QUALITY_4K_RX = Regex("""(?i)\b(4k|uhd|2160p)\b""")
     private val QUALITY_FHD_RX = Regex("""(?i)\b(fhd|1080p)\b""")
     private val QUALITY_HD_RX = Regex("""(?i)\b(hd|720p)\b""")
     private val QUALITY_SD_RX = Regex("""(?i)\b(sd|480p)\b""")
 
-    private fun normaliseCountry(code: String?): String? = when (code?.trim()?.uppercase()) {
+    private fun normaliseCountry(code: String?): String? = when (code?.trim()?.uppercase(Locale.ROOT)) {
         "UK", "GB", "ENG", "GBR" -> "UK"
         "US", "USA" -> "US"
         "IE", "IRE", "ROI", "IRL" -> "IE"
         "CA", "CAN" -> "CA"
         "AU", "AUS" -> "AU"
         null, "" -> null
-        else -> code.trim().uppercase()
+        else -> code.trim().uppercase(Locale.ROOT)
     }
 
     private fun normaliseId(raw: String?): String? =
-        raw?.trim()?.lowercase()?.takeIf { it.length >= 3 && it != "none" && it != "n/a" && it != "null" }
+        raw?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.length >= 3 && it != "none" && it != "n/a" && it != "null" }
 
-    private fun isUkSkyTvCategory(categoryName: String?): Boolean {
-        val cat = categoryName?.trim()?.uppercase() ?: return false
-        return (cat.contains("UK") || cat.contains("GB")) && cat.contains("SKY TV")
+    /**
+     * Identifies main UK Sky TV category variations (`UK | SKY TV`, `UK | SKY UK`, `UK - Sky TV`, etc.)
+     * while excluding specialty Sky categories (`UK | SKY SPORTS`, `UK | SKY CINEMA`, `UK | SKY MOVIES`, etc.).
+     */
+    internal fun isUkSkyTvCategory(categoryName: String?): Boolean {
+        val norm = categoryName?.trim()?.uppercase(Locale.ROOT)
+            ?.let { NON_ALNUM_UPPER_RX.replace(it, " ").trim() }
+            ?: return false
+        if (norm.isEmpty()) return false
+        if (SKY_SPECIALTY_RX.containsMatchIn(norm)) return false
+        val hasUk = UK_WORD_RX.containsMatchIn(norm)
+        val hasSkyTv = SKY_TV_WORD_RX.containsMatchIn(norm)
+        val hasSkyUk = SKY_UK_WORD_RX.containsMatchIn(norm)
+        val isExactUkSky = norm == "UK SKY" || norm == "GB SKY"
+        return (hasUk && hasSkyTv) || hasSkyUk || isExactUkSky
+    }
+
+    /**
+     * Conservatively strips a genuine leading EPG / Sky channel number prefix (e.g. `101 BBC One FHD`,
+     * `401 Sky Sports Main Event HD`, `203 ITV1 +1 HD`, `101: BBC One HD`, `[104] Channel 4 HD`)
+     * for matching identity ONLY. Never alters numerical parts of channel names such as `4Music`,
+     * `5Star`, `5USA`, `4Seven`, `24/7`, `24 7`, years (`1900..2099`), or `Channel 4` / `BBC One`.
+     */
+    internal fun stripLeadingChannelNumberPrefix(
+        input: String,
+        channelNumber: Int? = null,
+    ): String {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return trimmed
+
+        // Never strip 24/7 or percentage-based channel names (e.g. "24/7 Comedy", "100% Hits").
+        if (trimmed.startsWith("24/7", ignoreCase = true) || trimmed.startsWith("24 7 ")) return trimmed
+
+        fun hasSubstantiveRemainder(rem: String): Boolean {
+            val cleaned = NON_ALNUM_RX.replace(rem.lowercase(Locale.ROOT), " ").trim()
+            val meaningful = cleaned.split(' ').filter { tok ->
+                tok.isNotEmpty() &&
+                    tok !in QUALITY_TOKENS &&
+                    tok != "uk" &&
+                    tok != "gb" &&
+                    tok.any { it in 'a'..'z' }
+            }
+            return meaningful.isNotEmpty() && meaningful.sumOf { it.count { ch -> ch in 'a'..'z' } } >= 2
+        }
+
+        // Case 1: Explicit bracketed or punctuated channel number prefix ("101: BBC One", "101 - BBC One", "[101] BBC One").
+        val explicitMatch = EXPLICIT_LEADING_NUM_RX.matchEntire(trimmed)
+        if (explicitMatch != null) {
+            val numStr = explicitMatch.groupValues[1]
+                .ifEmpty { explicitMatch.groupValues[2] }
+                .ifEmpty { explicitMatch.groupValues[3] }
+            val num = numStr.toIntOrNull()
+            val remainder = explicitMatch.groupValues[4].trim()
+            if (num != null && num !in 1900..2099 && !remainder.startsWith("/") && !remainder.startsWith("%")) {
+                if (hasSubstantiveRemainder(remainder)) return remainder
+            }
+        }
+
+        // Case 2: Bare whitespace-separated leading EPG number prefix ("101 BBC One FHD", "401 Sky Sports Main Event HD").
+        val bareMatch = BARE_LEADING_NUM_RX.matchEntire(trimmed)
+        if (bareMatch != null) {
+            val numStr = bareMatch.groupValues[1]
+            val num = numStr.toIntOrNull()
+            val remainder = bareMatch.groupValues[2].trim()
+            if (num != null && num !in 1900..2099 && !remainder.startsWith("/") && !remainder.startsWith("%")) {
+                // Standard Sky/EPG 3-digit (100..999) or 4-digit non-year (1000..1899) prefixes,
+                // or a 2-digit prefix only when it explicitly matches the channel's assigned number.
+                val looksLikeEpgPrefix = when {
+                    numStr.length == 3 && num in 100..999 -> true
+                    numStr.length == 4 && num in 1000..1899 -> true
+                    numStr.length == 2 && channelNumber != null && channelNumber == num && num != 24 -> true
+                    else -> false
+                }
+                if (looksLikeEpgPrefix && hasSubstantiveRemainder(remainder)) {
+                    return remainder
+                }
+            }
+        }
+
+        return trimmed
     }
 
     private fun qualityScore(name: String): Int = when {
@@ -178,10 +295,22 @@ object CatchUpMatcher {
     internal fun profileOf(c: Candidate): ChannelProfile {
         var working = c.name.trim()
         var prefixCountry: String? = null
-        val prefixMatch = PREFIX_COUNTRY_RX.find(working)
-        if (prefixMatch != null) {
-            prefixCountry = normaliseCountry(prefixMatch.groupValues[1])
-            working = working.substring(prefixMatch.range.last + 1).trim()
+
+        // Handle both "UK: 101 BBC One FHD" and "101 UK: BBC One FHD" / "101 BBC One FHD".
+        val prefixBefore = PREFIX_COUNTRY_RX.find(working)
+        if (prefixBefore != null) {
+            prefixCountry = normaliseCountry(prefixBefore.groupValues[1])
+            working = working.substring(prefixBefore.range.last + 1).trim()
+        }
+
+        working = stripLeadingChannelNumberPrefix(working, c.channelNumber)
+
+        if (prefixCountry == null) {
+            val prefixAfter = PREFIX_COUNTRY_RX.find(working)
+            if (prefixAfter != null) {
+                prefixCountry = normaliseCountry(prefixAfter.groupValues[1])
+                working = working.substring(prefixAfter.range.last + 1).trim()
+            }
         }
 
         val country = prefixCountry ?: normaliseCountry(c.categoryCountry)
@@ -196,12 +325,12 @@ object CatchUpMatcher {
             working = working.removeRange(tsMatch.range).trim()
         }
 
-        // Fold using shared EPG normaliser base plus explicit preservation of numbers and regions.
-        val lowered = working.lowercase()
+        // Fold punctuation while preserving numbers and regional identifiers.
+        val lowered = working.lowercase(Locale.ROOT)
             .replace('&', ' ')
             .replace('\'', ' ')
             .replace('.', ' ')
-        var cleaned = NON_ALNUM_RX.replace(lowered, " ").trim()
+        val cleaned = NON_ALNUM_RX.replace(lowered, " ").trim()
 
         // Strip trailing/inline technical quality tags only (never strip channel numbers or regions).
         val tokens = cleaned.split(' ').filter { it.isNotEmpty() }.mapNotNull { tok ->
@@ -266,7 +395,7 @@ object CatchUpMatcher {
 
     /**
      * Evaluates whether [donor] is a high-confidence catch-up source for [target].
-     * Returns confidence score (80..100) or `null` if rejected.
+     * Returns confidence score (82..100) or `null` if rejected.
      */
     internal fun matchConfidence(target: ChannelProfile, donor: ChannelProfile): Int? {
         if (target.candidate.id == donor.candidate.id) return null
@@ -274,6 +403,8 @@ object CatchUpMatcher {
         if (target.candidate.archiveDays != null && target.candidate.archiveDays > 0) return null
         if (donor.candidate.archiveDays == null || donor.candidate.archiveDays <= 0) return null
         if (donor.candidate.hidden || donor.candidate.streamUrl.isBlank()) return null
+        // Never bypass parental controls by linking a locked donor into an unlocked recipient.
+        if (donor.candidate.parentalLocked && !target.candidate.parentalLocked) return null
 
         // Hard structural guards — never mismatch time-shift, region, country, or channel numbers.
         if (target.timeshift != donor.timeshift) return null
@@ -418,7 +549,7 @@ object CatchUpMatcher {
         currentBest: ChannelProfile,
         currentBestConfidence: Int,
     ): Boolean {
-        // 1. Strongly prioritise UK | SKY TV donors whenever both are high-confidence matches.
+        // 1. Strongly prioritise main UK Sky TV donors whenever both are high-confidence matches.
         if (candidate.isUkSkyTvCategory != currentBest.isUkSkyTvCategory) {
             return candidate.isUkSkyTvCategory
         }
@@ -447,17 +578,27 @@ object CatchUpMatcher {
  *   playlist sync, EPG refresh, and manual toggles never pile up concurrently.
  * - Bails out immediately (zero EPG/programme queries) when a playlist has no eligible catch-up
  *   donors or no non-catch-up targets.
+ * - Tracks [MATCHER_VERSION] per provider in DataStore so matching upgrades automatically invalidate
+ *   and recalculate stale cached links on upgrade without requiring manual user action or DB migrations.
  * - Skips redundant recomputation when the structural channel + EPG-link fingerprint is unchanged.
  * - Queries `programmeDao().window(...)` ONLY for channels that actually participate in a
  *   candidate `(target, donor)` match rather than scanning the entire playlist's EPG history.
  */
 class CatchUpLinker(
     private val db: AppDatabase,
+    private val prefs: DataStore<Preferences>? = null,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val workMutex = Mutex()
     private val checkedProviders = ConcurrentHashMap.newKeySet<Long>()
     private val lastFingerprints = ConcurrentHashMap<Long, Long>()
+
+    private fun versionKey(providerId: Long) = intPreferencesKey("catchup_linker_v_$providerId")
+
+    private suspend fun recordMatcherVersion(providerId: Long) {
+        val store = prefs ?: return
+        runCatching { store.edit { it[versionKey(providerId)] = MATCHER_VERSION } }
+    }
 
     /** Recomputes and caches catch-up donor links for [providerId]. */
     suspend fun relink(providerId: Long, force: Boolean = false): Int = withContext(Dispatchers.Default) {
@@ -470,18 +611,22 @@ class CatchUpLinker(
                     db.catchUpLinkDao().replaceForProvider(providerId, emptyList())
                 }
                 lastFingerprints[providerId] = 0L
+                recordMatcherVersion(providerId)
                 checkedProviders.add(providerId)
                 return@withLock 0
             }
 
+            // Includes ALL categories in the same playlist (including hidden categories) so cross-category
+            // catch-up donors work seamlessly while parental lock flags remain enforced.
             val categoriesById = db.categoryDao().all(providerId, Kind.LIVE).associateBy { it.id }
             val linksByChannel = channels.map { it.id }.chunked(SQL_CHUNK)
                 .flatMap { db.epgDao().linksFor(it) }
                 .filter { !it.isNoGuide }
                 .associateBy { it.channelId }
 
-            val fingerprint = computeInputFingerprint(channels, linksByChannel)
+            val fingerprint = computeInputFingerprint(channels, categoriesById, linksByChannel)
             if (!force && lastFingerprints[providerId] == fingerprint) {
+                recordMatcherVersion(providerId)
                 checkedProviders.add(providerId)
                 return@withLock db.catchUpLinkDao().countForProvider(providerId)
             }
@@ -502,6 +647,9 @@ class CatchUpLinker(
                     streamUrl = ch.streamUrl,
                     hidden = ch.hidden,
                     epgXmltvId = epgLink?.xmltvId,
+                    channelNumber = ch.number,
+                    categoryId = ch.categoryId,
+                    parentalLocked = ch.parentalLock || (cat?.parentalLock == true),
                 )
             }
 
@@ -511,7 +659,7 @@ class CatchUpLinker(
             val titlesByEpgKey = HashMap<String, MutableSet<String>>()
             if (scheduleCheckIds.isNotEmpty()) {
                 val epgKeys = scheduleCheckIds.mapNotNull { chId ->
-                    linksByChannel[chId]?.let { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }
+                    linksByChannel[chId]?.let { ProgrammeEntity.key(it.sourceId, it.xmltvId) }
                 }.distinct()
                 if (epgKeys.isNotEmpty()) {
                     val currentMs = now()
@@ -533,7 +681,7 @@ class CatchUpLinker(
             } else {
                 baseCandidates.map { cand ->
                     val epgLink = linksByChannel[cand.id]
-                    val epgKey = epgLink?.let { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }
+                    val epgKey = epgLink?.let { ProgrammeEntity.key(it.sourceId, it.xmltvId) }
                     val titles = epgKey?.let(titlesByEpgKey::get)
                     if (titles.isNullOrEmpty()) cand else cand.copy(recentProgrammeTitles = titles)
                 }
@@ -553,24 +701,29 @@ class CatchUpLinker(
             }
             db.catchUpLinkDao().replaceForProvider(providerId, entities)
             lastFingerprints[providerId] = fingerprint
+            recordMatcherVersion(providerId)
             checkedProviders.add(providerId)
-            runCatching { Log.i("CatchUpLinker", "Linked ${entities.size} catch-up sources for provider=$providerId") }
+            runCatching { Log.i("CatchUpLinker", "Linked ${entities.size} catch-up sources for provider=$providerId (v$MATCHER_VERSION)") }
             entities.size
         }
     }
 
     /**
-     * Ensures an existing installation has computed catch-up links at least once for [providerId]
-     * without repeating work on every launch once populated.
+     * Ensures an existing installation has computed catch-up links using the current [MATCHER_VERSION]
+     * for [providerId] without repeating work on subsequent launches once up to date.
      */
     suspend fun ensureLinked(providerId: Long) {
         if (providerId in checkedProviders) return
+        val storedVersion = prefs?.let { store ->
+            runCatching { store.data.first()[versionKey(providerId)] ?: 0 }.getOrDefault(0)
+        } ?: MATCHER_VERSION
+        val versionCurrent = storedVersion >= MATCHER_VERSION
         val existingCount = withContext(Dispatchers.IO) { db.catchUpLinkDao().countForProvider(providerId) }
-        if (existingCount > 0) {
+        if (existingCount > 0 && versionCurrent) {
             checkedProviders.add(providerId)
             return
         }
-        relink(providerId)
+        relink(providerId, force = !versionCurrent)
     }
 
     /** Resolves a validated catch-up donor channel for [ch], prioritising native catch-up first. */
@@ -579,13 +732,20 @@ class CatchUpLinker(
         if (!autoLinkEnabled) return null
         val donorId = withContext(Dispatchers.IO) { db.catchUpLinkDao().donorIdFor(ch.id) } ?: return null
         val donor = withContext(Dispatchers.IO) { db.channelDao().get(donorId) }
+        val donorLocked = donor != null && (
+            donor.parentalLock ||
+                (donor.categoryId != null && withContext(Dispatchers.IO) { db.categoryDao().get(donor.categoryId)?.parentalLock == true })
+            )
+        val recipientLocked = ch.parentalLock ||
+            (ch.categoryId != null && withContext(Dispatchers.IO) { db.categoryDao().get(ch.categoryId)?.parentalLock == true })
         val valid = donor != null &&
             donor.providerId == ch.providerId &&
             !donor.hidden &&
             (donor.archiveDays ?: 0) > 0 &&
-            donor.streamUrl.isNotBlank()
+            donor.streamUrl.isNotBlank() &&
+            (!donorLocked || recipientLocked)
         if (!valid) {
-            // Donor disappeared or lost catch-up: invalidate stale link immediately.
+            // Donor disappeared, lost catch-up, or became parental-locked: invalidate stale link immediately.
             withContext(Dispatchers.IO) { db.catchUpLinkDao().deleteForChannel(ch.id) }
             lastFingerprints.remove(ch.providerId)
             return null
@@ -593,17 +753,64 @@ class CatchUpLinker(
         return donor
     }
 
+    /** Lightweight redacted catch-up counts for Send Logs diagnostics (no channel names or URLs). */
+    suspend fun diagnosticsSummary(providerId: Long? = null): CatchUpDiagnostics = withContext(Dispatchers.IO) {
+        val providers = if (providerId != null) {
+            listOf(providerId)
+        } else {
+            db.providerDao().all().filter { !it.type.mediaServer && it.enabled }.map { it.id }
+        }
+        if (providers.isEmpty()) return@withContext CatchUpDiagnostics(0, 0, 0, 0, 0)
+        var native = 0
+        var linked = 0
+        var sameCat = 0
+        var crossCat = 0
+        var ukSkyTv = 0
+        for (pid in providers) {
+            val channels = db.channelDao().byProvider(pid)
+            if (channels.isEmpty()) continue
+            val byId = channels.associateBy { it.id }
+            val catsById = db.categoryDao().all(pid, Kind.LIVE).associateBy { it.id }
+            native += channels.count { !it.hidden && (it.archiveDays ?: 0) > 0 }
+            val links = db.catchUpLinkDao().byProvider(pid)
+            for (link in links) {
+                val target = byId[link.channelId] ?: continue
+                val donor = byId[link.donorChannelId] ?: continue
+                linked++
+                if (target.categoryId != null && target.categoryId == donor.categoryId) sameCat++ else crossCat++
+                val targetCatName = target.categoryId?.let(catsById::get)?.name
+                if (CatchUpMatcher.isUkSkyTvCategory(targetCatName)) ukSkyTv++
+            }
+        }
+        CatchUpDiagnostics(
+            nativeChannels = native,
+            linkedChannels = linked,
+            sameCategoryLinks = sameCat,
+            crossCategoryLinks = crossCat,
+            ukSkyTvLinkedChannels = ukSkyTv,
+        )
+    }
+
     private fun computeInputFingerprint(
         channels: List<ChannelEntity>,
+        categoriesById: Map<Long, CategoryEntity>,
         linksByChannel: Map<Long, com.matflixtv.app.data.db.EpgLinkEntity>,
     ): Long {
         var h = 1125899906842597L
+        h = h * 31L + MATCHER_VERSION
         for (ch in channels) {
             h = h * 31L + ch.id
             h = h * 31L + ch.name.hashCode()
+            h = h * 31L + (ch.number ?: -1)
             h = h * 31L + (ch.archiveDays ?: -1)
             h = h * 31L + if (ch.hidden) 1 else 0
+            h = h * 31L + if (ch.parentalLock) 1 else 0
             h = h * 31L + (ch.categoryId ?: -1L)
+            val cat = ch.categoryId?.let(categoriesById::get)
+            if (cat != null) {
+                h = h * 31L + cat.name.hashCode()
+                h = h * 31L + if (cat.parentalLock) 1 else 0
+            }
             h = h * 31L + (ch.tvgId?.hashCode() ?: 0)
             val link = linksByChannel[ch.id]
             if (link != null) {
@@ -612,5 +819,10 @@ class CatchUpLinker(
             }
         }
         return h
+    }
+
+    companion object {
+        /** Bump whenever catch-up matching rules change so upgraded installs refresh cached links automatically. */
+        const val MATCHER_VERSION = 2
     }
 }

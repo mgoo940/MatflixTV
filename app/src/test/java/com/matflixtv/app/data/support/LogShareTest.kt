@@ -93,6 +93,13 @@ class LogShareTest {
                 bufferSeconds = 0,
                 shiftDirBytes = 40L * 1024L * 1024L,
             ),
+            catchUp = com.matflixtv.app.data.repo.CatchUpDiagnostics(
+                nativeChannels = 45,
+                linkedChannels = 32,
+                sameCategoryLinks = 8,
+                crossCategoryLinks = 24,
+                ukSkyTvLinkedChannels = 19,
+            ),
         )
         val formatted = formatPerformanceDiagnostics(snap)
         assertTrue(formatted.contains("Memory: heap 64/256 MB"))
@@ -102,6 +109,7 @@ class LogShareTest {
         assertTrue(formatted.contains("previewBitmaps=2"))
         assertTrue(formatted.contains("vDec=OMX.MTK.VIDEO.DECODER.AVC"))
         assertTrue(formatted.contains("tsDirMb=40"))
+        assertTrue(formatted.contains("Catch-up: native=45, linked=32 (sameCat=8, crossCat=24, ukSkyTv=19)"))
     }
 }
 

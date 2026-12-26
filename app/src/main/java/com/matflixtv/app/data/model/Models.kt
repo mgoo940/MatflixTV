@@ -63,6 +63,7 @@ data class SeriesDetail(
     val plot: String?,
     val genre: String?,
     val episodes: List<Episode>,
+    val trailer: String? = null,
 )
 
 data class MovieDetail(
@@ -75,4 +76,5 @@ data class MovieDetail(
     val durationSecs: Int?,
     /** Picture height from the provider's info, when it gives one. */
     val height: Int? = null,
+    val trailer: String? = null,
 )

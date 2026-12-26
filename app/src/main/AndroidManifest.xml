@@ -23,12 +23,23 @@
     <!-- One-click updates from GitHub Releases (Settings › About › Version). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Browse files…: see which file manager apps can pick a .zip or an image. -->
+    <!-- Browse files… and external trailer playback (YouTube / browser). -->
     <queries>
         <intent>
             <action android:name="android.intent.action.GET_CONTENT" />
             <data android:mimeType="*/*" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="vnd.youtube" />
+        </intent>
+        <package android:name="com.google.android.youtube.tv" />
+        <package android:name="com.amazon.firetv.youtube" />
+        <package android:name="com.google.android.youtube" />
     </queries>
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />

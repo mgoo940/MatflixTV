@@ -98,6 +98,8 @@
     <string name="vod_source_stremio_browse">Stremio ›</string>
     <string name="vod_source_stremio_stream">Stremio · %1$s</string>
     <string name="vod_source_loading">Loading sources…</string>
+    <string name="vod_btn_watch_trailer">"▶  Watch Trailer"</string>
+    <string name="vod_trailer_no_app">No compatible app found to play this trailer.</string>
     <string name="vod_btn_favourited">"★  Favourited"</string>
     <string name="vod_btn_favourite">"☆  Favourite"</string>
     <string name="vod_btn_watched">"✓  Watched"</string>

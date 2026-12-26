@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import com.matflixtv.app.AppContainer
 import com.matflixtv.app.IptvApp
+import com.matflixtv.app.data.repo.CatchUpDiagnostics
 import com.matflixtv.app.player.PlayerDiagnostics
 import com.matflixtv.app.ui.live.keptBitmapCount
 import com.matflixtv.app.work.CatalogueSyncWorker
@@ -44,6 +45,7 @@ data class PerformanceSnapshot(
     val epgRefreshBusy: Boolean,
     val invalidatedStremioAccounts: Int,
     val player: PlayerDiagnostics?,
+    val catchUp: CatchUpDiagnostics? = null,
 )
 
 /** Formats [snapshot] into a compact, redacted diagnostics section for Send Logs. */
@@ -91,10 +93,23 @@ fun formatPerformanceDiagnostics(snapshot: PerformanceSnapshot): String = buildS
             ),
         )
     }
+    snapshot.catchUp?.let { cu ->
+        append(
+            String.format(
+                Locale.ROOT,
+                "  Catch-up: native=%d, linked=%d (sameCat=%d, crossCat=%d, ukSkyTv=%d)\n",
+                cu.nativeChannels,
+                cu.linkedChannels,
+                cu.sameCategoryLinks,
+                cu.crossCategoryLinks,
+                cu.ukSkyTvLinkedChannels,
+            ),
+        )
+    }
 }
 
 /** Collects a single on-demand [PerformanceSnapshot] off the main thread when Send Logs is opened. */
-fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): PerformanceSnapshot {
+suspend fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): PerformanceSnapshot {
     val rt = Runtime.getRuntime()
     val heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / MB
     val heapMaxMb = rt.maxMemory() / MB
@@ -115,6 +130,7 @@ fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): Performan
 
     val caches = container.cacheDiagnostics()
     val playerDiag = container.playerDiagnostics()
+    val catchUpDiag = runCatching { container.catchUpLinker.diagnosticsSummary() }.getOrNull()
 
     return PerformanceSnapshot(
         heapUsedMb = heapUsedMb,
@@ -144,6 +160,7 @@ fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): Performan
         epgRefreshBusy = EpgRefreshWorker.isBusy(),
         invalidatedStremioAccounts = container.stremioSession.invalidatedCount(),
         player = playerDiag,
+        catchUp = catchUpDiag,
     )
 }
 

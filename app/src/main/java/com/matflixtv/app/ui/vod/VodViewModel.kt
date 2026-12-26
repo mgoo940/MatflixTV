@@ -79,6 +79,7 @@ val VodItem.detailKey get() = kind to id
 data class VodDetail(
     val backdrop: String?, val plot: String?, val genre: String?, val director: String?, val cast: String?,
     val durationSecs: Int?, val episodes: List<Episode> = emptyList(), val height: Int? = null,
+    val trailer: String? = null, val trailerFromStremio: Boolean = false,
 )
 
 fun MovieEntity.item() = VodItem(id, Kind.MOVIE, remoteId, name, poster, year, rating, categoryId, streamUrl, providerId)
@@ -869,10 +870,17 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             // M3U has no movie details, and asking would download and hold the whole playlist; Stalker has no detail call.
             if (item.kind == Kind.MOVIE && p.type != ProviderType.XTREAM && !p.type.mediaServer) return@launch
             val primaryDetail = details.value[item.detailKey] ?: runCatching {
+                val isStremio = p.type == ProviderType.STREMIO
                 if (item.kind == Kind.MOVIE) source(p).movieDetail(item.remoteId).let {
-                    VodDetail(it.backdrop, it.plot, it.genre, it.director, it.cast, it.durationSecs, height = it.height)
+                    VodDetail(
+                        it.backdrop, it.plot, it.genre, it.director, it.cast, it.durationSecs,
+                        height = it.height, trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
+                    )
                 } else source(p).seriesDetail(item.remoteId).let {
-                    VodDetail(it.backdrop, it.plot, it.genre, null, null, null, it.episodes)
+                    VodDetail(
+                        it.backdrop, it.plot, it.genre, null, null, null, it.episodes,
+                        trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
+                    )
                 }
             }.onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }.getOrNull()
 
@@ -884,6 +892,21 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 mergeUnifiedSeriesDetail(item, group, primaryDetail)
             }
         }
+    }
+
+    /** Resolves a trailer on demand for the currently opened detail page (never called during browsing or search). */
+    suspend fun resolveTrailer(
+        item: VodItem,
+        detail: VodDetail?,
+    ): com.matflixtv.app.data.addons.TrailerTarget? {
+        val isStremio = detail?.trailerFromStremio == true ||
+            item.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true ||
+            providerOf(item)?.type == ProviderType.STREMIO
+        return c.vodTrailers.resolve(
+            item = item,
+            detailTrailer = detail?.trailer,
+            isStremioItem = isStremio,
+        )
     }
 
     private fun storeDetail(item: VodItem, detail: VodDetail) {
@@ -930,6 +953,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
 
         val merged = com.matflixtv.app.data.search.mergeSeriesEpisodes(iptvEpisodeSets, stremioPair)
+        val stremioTrailer = stremioMeta?.trailer?.takeIf { it.isNotBlank() }
         val base = primaryDetail ?: VodDetail(
             backdrop = stremioMeta?.backdrop,
             plot = stremioMeta?.plot,
@@ -938,12 +962,16 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             cast = null,
             durationSecs = null,
             episodes = emptyList(),
+            trailer = stremioTrailer,
+            trailerFromStremio = stremioTrailer != null,
         )
         val enriched = base.copy(
             backdrop = base.backdrop?.takeIf { it.isNotBlank() } ?: stremioMeta?.backdrop,
             plot = base.plot?.takeIf { it.isNotBlank() } ?: stremioMeta?.plot,
             genre = base.genre?.takeIf { it.isNotBlank() } ?: stremioMeta?.genre,
             episodes = if (merged.episodes.isNotEmpty()) merged.episodes else base.episodes,
+            trailer = stremioTrailer ?: base.trailer,
+            trailerFromStremio = stremioTrailer != null || base.trailerFromStremio,
         )
         storeDetail(item, enriched)
         val resolved = resolvedIds.value[item.detailKey]

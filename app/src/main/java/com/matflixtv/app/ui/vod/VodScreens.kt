@@ -717,7 +717,7 @@ internal fun Btn(text: String, modifier: Modifier = Modifier, onClick: () -> Uni
 
 /** Movie detail (mockup 02 screen 3) and series detail with season tabs and episode cards (screen 2). */
 @Composable
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 fun VodDetailScreen(
     vm: VodViewModel,
     item: VodItem,
@@ -739,6 +739,10 @@ fun VodDetailScreen(
     LaunchedEffect(item.detailKey) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
     // Reload clean detail if unified merged series details were evicted on settings/provider invalidation.
     LaunchedEffect(item.detailKey, unifiedVersion) { vm.loadDetail(item) }
+    var trailer by remember(item.detailKey) { mutableStateOf<com.matflixtv.app.data.addons.TrailerTarget?>(null) }
+    LaunchedEffect(item.detailKey, d?.trailer, d?.trailerFromStremio, unifiedVersion) {
+        trailer = vm.resolveTrailer(item, d)
+    }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
     // #41 Stremio + unified Choose Source menu; dismissed immediately on source invalidation.
     var sources by remember { mutableStateOf<SourcePick?>(null) }
@@ -807,18 +811,29 @@ fun VodDetailScreen(
             markBetterPostersFailure = detailBackdrop == null && detailPoster != null && detailPoster != item.poster,
         )
         if (item.kind == Kind.MOVIE) {
-            Column(Modifier.padding(start = 50.dp, top = 55.dp).width(430.dp)) {
-                Hero(item, d, Modifier, resolution = resolution, tmdb = tmdb)
+            Column(Modifier.padding(start = 50.dp, top = 55.dp, end = 50.dp)) {
+                Hero(item, d, Modifier.width(430.dp), resolution = resolution, tmdb = tmdb)
                 listOfNotNull(d?.director?.let { stringResource(R.string.vod_director, it) }, d?.cast?.let { stringResource(R.string.vod_cast, it) }).takeIf { it.isNotEmpty() }?.let {
-                    Text(it.joinToString("  ·  "), fontSize = 10.5.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
+                    Text(it.joinToString("  ·  "), fontSize = 10.5.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(430.dp).padding(top = 9.dp))
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 16.dp).wrapContentWidth(Alignment.Start, unbounded = true)) { // four buttons may run past the column
+                androidx.compose.foundation.layout.FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 16.dp),
+                ) {
                     val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
                     val at = resumeAt(row)
                     PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
                         onFromStart = if (at > 0) ({ item.streamUrl?.let { onPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { onPlay(it, shownTitle, "", at, null, item) } }
                     if (hasUnifiedMovieSources || stremio) {
                         Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
+                    }
+                    trailer?.let { target ->
+                        Btn(stringResource(R.string.vod_btn_watch_trailer), Modifier.testTag("vod_watch_trailer_btn")) {
+                            if (!com.matflixtv.app.player.TrailerLauncher.launch(context, target)) {
+                                android.widget.Toast.makeText(context, R.string.vod_trailer_no_app, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
                     Btn(stringResource(if (row?.completed == true) R.string.vod_btn_watched else R.string.vod_btn_mark_watched)) { vm.setWatched(item, row?.completed != true) }
@@ -852,9 +867,13 @@ fun VodDetailScreen(
                 val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number) ?: return null
                 return epSrc.iptvChoices.firstOrNull()?.sourceItem ?: epSrc.stremioChoice?.sourceItem
             }
-            Column(Modifier.padding(start = 50.dp, top = 55.dp).width(430.dp)) {
-                Hero(item, d, Modifier, extra = seasons.size.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.vod_seasons, it, it) }, resolution = resolution, tmdb = tmdb)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 16.dp).wrapContentWidth(Alignment.Start, unbounded = true)) { // four buttons may run past the column
+            Column(Modifier.padding(start = 50.dp, top = 55.dp, end = 50.dp)) {
+                Hero(item, d, Modifier.width(430.dp), extra = seasons.size.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.vod_seasons, it, it) }, resolution = resolution, tmdb = tmdb)
+                androidx.compose.foundation.layout.FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 16.dp),
+                ) {
                     val ne = next?.episode
                     val ntitle = ne?.let { episodeTitle(it) }
                     val neStart = if (ne != null && next.resume) next.startMs else 0L
@@ -877,6 +896,13 @@ fun VodDetailScreen(
                             Modifier.testTag("vod_choose_source_btn"),
                         ) {
                             chooseEpisodeSource(activeSourceEp, episodeTitle(activeSourceEp), resumeAt(activeSourceRow))
+                        }
+                    }
+                    trailer?.let { target ->
+                        Btn(stringResource(R.string.vod_btn_watch_trailer), Modifier.testTag("vod_watch_trailer_btn")) {
+                            if (!com.matflixtv.app.player.TrailerLauncher.launch(context, target)) {
+                                android.widget.Toast.makeText(context, R.string.vod_trailer_no_app, android.widget.Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }

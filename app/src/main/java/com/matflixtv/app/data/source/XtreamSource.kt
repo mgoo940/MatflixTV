@@ -768,6 +768,8 @@ class XtreamSource(
             cast = info?.cast ?: info?.actors,
             durationSecs = info?.durationSecs,
             height = videoHeight(info?.video),
+            trailer = info?.youtubeTrailer?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.trailer?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -936,7 +938,15 @@ class XtreamSource(
             rating = info?.rating,
         )
         // Providers sometimes repeat an episode id; duplicate list keys crash the detail screen.
-        return SeriesDetail(series, firstUrl(info?.backdropPath), info?.plot, info?.genre, episodes.distinctBy { it.remoteId })
+        return SeriesDetail(
+            series = series,
+            backdrop = firstUrl(info?.backdropPath),
+            plot = info?.plot,
+            genre = info?.genre,
+            episodes = episodes.distinctBy { it.remoteId },
+            trailer = info?.youtubeTrailer?.trim()?.takeIf { it.isNotEmpty() }
+                ?: info?.trailer?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }
 
     override fun epgUrls() = listOf(
