@@ -14,14 +14,21 @@ private val XTREAM_PATH = Regex("(?i)/(live|movie|series|timeshift)/[^/\\s]+/[^/
 private val QUERY = Regex("(?i)([?&][\\w.-]*(?:user|pass|token|key|auth|mac)[\\w.-]*)=[^&\\s\"'#]*")
 private val MAC = Regex("(?i)\\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\\1){4}[0-9a-f]{2}\\b")
 private val HEADER = Regex("(?im)\\b((?:proxy-)?authorization|cookie|set-cookie)\\s*:.*$")
+private val AUTH_JSON = Regex("(?i)(\"(?:authKey|auth_key|access_token|password|token)\"\\s*:\\s*\")[^\"]*(\")")
+private val ADDON_CONFIG_PATH = Regex("(?i)(https?://[^/\\s]+/)([^/\\s]{16,}|[^/\\s]*(?:=|%3d|api[_-]?key|realdebrid|alldebrid|torbox|premiumize|debrid|token)[^/\\s]*)(/(?:manifest\\.json|catalog|meta|stream|subtitles)\\b)")
 
-/** Removes secrets from log [text]: the stored logins in [literals] (and their URL-encoded form), then URL/header patterns. */
+/** Removes secrets from log [text]: the stored logins in [literals] (and their URL-encoded form), then URL/header/token patterns. */
 fun scrubLog(text: String, literals: Collection<String>): String {
     var s = text
     literals.filter { it.length >= 3 }.flatMap { listOf(it, java.net.URLEncoder.encode(it, "UTF-8")) }.distinct()
         .sortedByDescending { it.length }.forEach { s = s.replace(it, "***") }
-    return s.replace(USERINFO, "$1***:***@").replace(XTREAM_PATH, "/$1/***/***/").replace(QUERY, "$1=***")
-        .replace(MAC, "***").replace(HEADER, "$1: ***")
+    return s.replace(USERINFO, "$1***:***@")
+        .replace(XTREAM_PATH, "/$1/***/***/")
+        .replace(ADDON_CONFIG_PATH, "$1***$3")
+        .replace(QUERY, "$1=***")
+        .replace(AUTH_JSON, "$1***$2")
+        .replace(MAC, "***")
+        .replace(HEADER, "$1: ***")
 }
 
 /** The request line is exactly `GET /<token>/matflix-tv-log.txt HTTP/1.x` (no query string). */

@@ -389,6 +389,23 @@ data class CustomGroupChannelEntity(
     val sortOrder: Int,
 )
 
+@Entity(
+    tableName = "catchup_link",
+    foreignKeys = [
+        ForeignKey(entity = ChannelEntity::class, parentColumns = ["id"], childColumns = ["channelId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = ChannelEntity::class, parentColumns = ["id"], childColumns = ["donorChannelId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("providerId"), Index("donorChannelId")],
+)
+data class CatchUpLinkEntity(
+    @PrimaryKey val channelId: Long,
+    val providerId: Long,
+    val donorChannelId: Long,
+    val donorArchiveDays: Int,
+    val confidence: Int,
+    val updatedAt: Long,
+)
+
 /** The Xtream login, for filling the placeholders in saved links; null for M3U or a playlist without one. */
 fun ProviderEntity.login(): com.matflixtv.app.data.security.Login? =
     if (type == ProviderType.XTREAM && username != null && password != null) com.matflixtv.app.data.security.Login(username, password)

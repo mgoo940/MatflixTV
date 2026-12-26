@@ -263,4 +263,162 @@ class SubscriptionManagerTest {
             scope.coroutineContext[Job]?.cancelAndJoin()
         }
     }
+
+    @Test
+    fun usernameChangeResetsBaselineWithoutFalseExtensionAndEvaluatesNewExpiry() = runBlocking {
+        val clock = AtomicLong(epochMs(2026, 3, 10))
+        val (repo, scope) = newRepo(clock = clock)
+        val pAlice = provider(1L, username = "alice")
+        val pBob = provider(1L, username = "bob")
+        try {
+            // Account A expires soon (in 2 days)
+            val expAlice = epochMs(2026, 3, 12)
+            repo.recordServerAccount(
+                1L, pAlice.name, pAlice.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (expAlice / 1000).toString()), json)!!,
+                serverUrl = pAlice.url,
+            )
+
+            // Switch to Account B with a much later expiry -> must NOT fire a false extension notice
+            val gen = repo.beginAccountEdit(1L, newUsername = "bob", newServerUrl = pBob.url)
+            val expBob = epochMs(2026, 9, 10)
+            val renewal = repo.recordServerAccount(
+                1L, pBob.name, pBob.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "bob", expDateRaw = (expBob / 1000).toString()), json)!!,
+                serverUrl = pBob.url,
+                expectedGeneration = gen,
+            )
+            assertNull("Switching username must not trigger a false extension notice", renewal)
+            assertNull(repo.nextPrompt(listOf(pBob)))
+            assertEquals("bob", repo.accounts.first()[1L]?.username)
+            assertEquals(expBob, repo.accounts.first()[1L]?.expiryEpochMs)
+
+            // Subsequent renewal on Account B itself DOES trigger extension
+            val expBobRenewed = epochMs(2026, 12, 10)
+            val genuineRenewal = repo.recordServerAccount(
+                1L, pBob.name, pBob.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "bob", expDateRaw = (expBobRenewed / 1000).toString()), json)!!,
+                serverUrl = pBob.url,
+            )
+            assertNotNull(genuineRenewal)
+            assertEquals("+3 months", genuineRenewal!!.extensionLabel)
+            assertTrue(repo.nextPrompt(listOf(pBob)) is SubscriptionPrompt.Renewed)
+
+            // Switch to Account C that is already expiring in 5 days -> no extension, but expiry warning works
+            val pCarol = provider(1L, username = "carol")
+            val genCarol = repo.beginAccountEdit(1L, newUsername = "carol", newServerUrl = pCarol.url)
+            val expCarol = epochMs(2026, 3, 15)
+            val carolRenewal = repo.recordServerAccount(
+                1L, pCarol.name, pCarol.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "carol", expDateRaw = (expCarol / 1000).toString()), json)!!,
+                serverUrl = pCarol.url,
+                expectedGeneration = genCarol,
+            )
+            assertNull(carolRenewal)
+            val prompt = repo.nextPrompt(listOf(pCarol))
+            assertTrue("New account nearing expiry should still show ExpiringSoon", prompt is SubscriptionPrompt.ExpiringSoon)
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun caseSensitiveUsernameAndServerChangeResetBaselineWhilePasswordOnlyPreservesContinuity() = runBlocking {
+        val clock = AtomicLong(epochMs(2026, 3, 10))
+        val (repo, scope) = newRepo(clock = clock)
+        val pLower = provider(1L, url = "https://matflixtv.xyz/", username = "alice")
+        val pUpper = provider(1L, url = "https://matflixtv.xyz", username = "Alice")
+        try {
+            val exp1 = epochMs(2026, 4, 10)
+            repo.recordServerAccount(
+                1L, pLower.name, pLower.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (exp1 / 1000).toString()), json)!!,
+                serverUrl = pLower.url,
+            )
+
+            // Password-only edit on same username & equivalent server URL preserves continuity
+            val genSame = repo.beginAccountEdit(1L, newUsername = "alice", newServerUrl = "https://matflixtv.xyz")
+            val exp2 = epochMs(2026, 7, 10)
+            val renewedSame = repo.recordServerAccount(
+                1L, pLower.name, pLower.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (exp2 / 1000).toString()), json)!!,
+                serverUrl = "https://matflixtv.xyz",
+                expectedGeneration = genSame,
+            )
+            assertNotNull("Same username + equivalent server must detect genuine extension", renewedSame)
+            assertEquals("+3 months", renewedSame!!.extensionLabel)
+            repo.acknowledgePrompt(repo.nextPrompt(listOf(pLower)) as SubscriptionPrompt.Renewed)
+
+            // Case-sensitive username difference ("alice" -> "Alice") resets baseline
+            val genCase = repo.beginAccountEdit(1L, newUsername = "Alice", newServerUrl = pUpper.url)
+            val exp3 = epochMs(2026, 10, 10)
+            val caseSwitch = repo.recordServerAccount(
+                1L, pUpper.name, pUpper.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "Alice", expDateRaw = (exp3 / 1000).toString()), json)!!,
+                serverUrl = pUpper.url,
+                expectedGeneration = genCase,
+            )
+            assertNull("Case-sensitive username change must not produce false extension", caseSwitch)
+
+            // Server change with same username also resets baseline
+            val genServer = repo.beginAccountEdit(1L, newUsername = "Alice", newServerUrl = "https://other.example.com")
+            val exp4 = epochMs(2027, 4, 10)
+            val serverSwitch = repo.recordServerAccount(
+                1L, pUpper.name, pUpper.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "Alice", expDateRaw = (exp4 / 1000).toString()), json)!!,
+                serverUrl = "https://other.example.com",
+                expectedGeneration = genServer,
+            )
+            assertNull("Server URL change must not produce false extension", serverSwitch)
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun rollbackAccountEditRestoresPreviousBaselineAndStaleGenerationIsIgnored() = runBlocking {
+        val clock = AtomicLong(epochMs(2026, 3, 10))
+        val (repo, scope) = newRepo(clock = clock)
+        val p = provider(1L, username = "alice")
+        try {
+            val exp1 = epochMs(2026, 5, 10)
+            repo.recordServerAccount(
+                1L, p.name, p.username,
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (exp1 / 1000).toString()), json)!!,
+                serverUrl = p.url,
+            )
+            val oldGen = repo.currentAccountGeneration(1L)
+
+            // User starts editing to "bob", clearing baseline, then validation fails -> rollback
+            val editGen = repo.beginAccountEdit(1L, newUsername = "bob", newServerUrl = p.url)
+            assertTrue(editGen > oldGen)
+            assertNull(repo.accounts.first()[1L])
+
+            // Stale in-flight response from oldGen must be ignored
+            val staleRes = repo.recordServerAccount(
+                1L, p.name, "alice",
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (epochMs(2026, 8, 10) / 1000).toString()), json)!!,
+                serverUrl = p.url,
+                expectedGeneration = oldGen,
+            )
+            assertNull(staleRes)
+            assertNull(repo.accounts.first()[1L])
+
+            // Rollback restores Alice's previous baseline so future renewals still work
+            repo.rollbackAccountEdit(1L, restoredUsername = "alice", restoredServerUrl = p.url)
+            assertEquals("alice", repo.accounts.first()[1L]?.username)
+            assertEquals(exp1, repo.accounts.first()[1L]?.expiryEpochMs)
+
+            val genuine = repo.recordServerAccount(
+                1L, p.name, "alice",
+                parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (epochMs(2026, 8, 10) / 1000).toString()), json)!!,
+                serverUrl = p.url,
+            )
+            assertNotNull(genuine)
+            assertEquals("+3 months", genuine!!.extensionLabel)
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
 }
+

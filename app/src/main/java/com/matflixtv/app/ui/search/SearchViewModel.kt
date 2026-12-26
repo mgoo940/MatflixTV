@@ -266,7 +266,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         val s = c.settings.settings.first()
         if (p == null || !s.catchUpOn) return@searchFlow Section(emptyList(), 0)
         val strip = com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(p)?.nameStrip, s.removeNameSymbols, s.capitaliseNames)
-        c.search.past(p, strip, q, System.currentTimeMillis()).let { Section(it.take(50), it.size) }
+        c.search.past(p, strip, q, System.currentTimeMillis(), includeLinkedCatchUp = s.autoLinkCatchUp).let { Section(it.take(50), it.size) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val logoSource: StateFlow<List<LogoKind>> = c.settings.settings.map { it.logoOrder }.distinctUntilChanged()

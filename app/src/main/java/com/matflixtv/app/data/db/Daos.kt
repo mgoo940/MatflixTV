@@ -25,6 +25,16 @@ private const val CATCH_UP_FROM = """FROM channel ch LEFT JOIN channel h ON h.id
                 AND (coalesce(c.hidden, 0) = 0 OR coalesce(h.id, ch.id) IN (SELECT channelId FROM custom_group_channel)
                      OR coalesce(h.id, ch.id) IN (SELECT itemId FROM favourite WHERE providerId = :providerId AND kind = 'LIVE'))"""
 
+/** The Catch-up tab's channels including high-confidence linked catch-up donors. */
+private const val CATCH_UP_LINKED_FROM = """FROM channel ch LEFT JOIN channel h ON h.id = ch.mergedInto
+              LEFT JOIN category c ON c.id = coalesce(h.categoryId, ch.categoryId)
+              LEFT JOIN catchup_link cl ON cl.channelId = ch.id
+              LEFT JOIN catchup_link hl ON hl.channelId = h.id
+              WHERE ch.providerId = :providerId AND (ch.archiveDays IS NOT NULL OR cl.channelId IS NOT NULL) AND ch.hidden = 0
+                AND (ch.mergedInto IS NULL OR (h.archiveDays IS NULL AND hl.channelId IS NULL) AND h.hidden = 0 AND h.mergedInto IS NULL)
+                AND (coalesce(c.hidden, 0) = 0 OR coalesce(h.id, ch.id) IN (SELECT channelId FROM custom_group_channel)
+                     OR coalesce(h.id, ch.id) IN (SELECT itemId FROM favourite WHERE providerId = :providerId AND kind = 'LIVE'))"""
+
 data class CategoryCount(val categoryId: Long?, val n: Int)
 data class GroupCount(val groupId: Long, val n: Int)
 data class RemoteRow(val id: Long, val remoteId: String)
@@ -180,10 +190,15 @@ abstract class ChannelDao {
     @Query("SELECT ch.* " + CATCH_UP_FROM + """
               ORDER BY ch.sortOrder IS NULL, ch.sortOrder, coalesce(ch.customNumber, ch.number) IS NULL, coalesce(ch.customNumber, ch.number), coalesce(ch.customName, ch.name)""")
     abstract fun observeCatchUp(providerId: Long): Flow<List<ChannelEntity>>
+    @Query("SELECT ch.* " + CATCH_UP_LINKED_FROM + """
+              ORDER BY ch.sortOrder IS NULL, ch.sortOrder, coalesce(ch.customNumber, ch.number) IS NULL, coalesce(ch.customNumber, ch.number), coalesce(ch.customName, ch.name)""")
+    abstract fun observeCatchUpWithLinked(providerId: Long): Flow<List<ChannelEntity>>
     @Query("SELECT * FROM channel WHERE providerId = :providerId AND archiveDays IS NOT NULL AND hidden = 0 AND mergedInto IS NULL")
     abstract suspend fun withArchive(providerId: Long): List<ChannelEntity>
     @Query("SELECT count(*) " + CATCH_UP_FROM)
     abstract fun observeCatchUpCount(providerId: Long): Flow<Int>
+    @Query("SELECT count(*) " + CATCH_UP_LINKED_FROM)
+    abstract fun observeCatchUpCountWithLinked(providerId: Long): Flow<Int>
 
     @Query("SELECT categoryId, count(*) AS n FROM channel WHERE providerId = :providerId AND hidden = 0 AND mergedInto IS NULL GROUP BY categoryId")
     abstract suspend fun counts(providerId: Long): List<CategoryCount>
@@ -730,3 +745,33 @@ abstract class ReminderDao {
 
 /** Automatic library: what it needs of a movie or series. */
 data class TitleRow(val id: Long, val providerId: Long, val name: String, val year: Int?, val addedAt: Long)
+
+@Dao
+abstract class CatchUpLinkDao {
+    @Query("SELECT * FROM catchup_link WHERE providerId = :providerId")
+    abstract fun observeByProvider(providerId: Long): Flow<List<CatchUpLinkEntity>>
+
+    @Query("SELECT * FROM catchup_link WHERE providerId = :providerId")
+    abstract suspend fun byProvider(providerId: Long): List<CatchUpLinkEntity>
+
+    @Query("SELECT donorChannelId FROM catchup_link WHERE channelId = :channelId")
+    abstract suspend fun donorIdFor(channelId: Long): Long?
+
+    @Query("SELECT COUNT(*) FROM catchup_link WHERE providerId = :providerId")
+    abstract suspend fun countForProvider(providerId: Long): Int
+
+    @Query("DELETE FROM catchup_link WHERE providerId = :providerId")
+    abstract suspend fun deleteForProvider(providerId: Long)
+
+    @Query("DELETE FROM catchup_link WHERE channelId = :channelId")
+    abstract suspend fun deleteForChannel(channelId: Long)
+
+    @Upsert
+    abstract suspend fun upsertAll(links: List<CatchUpLinkEntity>)
+
+    @Transaction
+    open suspend fun replaceForProvider(providerId: Long, links: List<CatchUpLinkEntity>) {
+        deleteForProvider(providerId)
+        if (links.isNotEmpty()) upsertAll(links)
+    }
+}

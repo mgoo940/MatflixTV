@@ -8,7 +8,7 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 
 @Database(
-    version = 35,
+    version = 36,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6), AutoMigration(from = 6, to = 7), AutoMigration(from = 7, to = 8), AutoMigration(from = 8, to = 9), AutoMigration(from = 9, to = 10), AutoMigration(from = 10, to = 11), AutoMigration(from = 11, to = 12), AutoMigration(from = 12, to = 13), AutoMigration(from = 13, to = 14), AutoMigration(from = 14, to = 15), AutoMigration(from = 15, to = 16), AutoMigration(from = 16, to = 17), AutoMigration(from = 17, to = 18), AutoMigration(from = 18, to = 19), AutoMigration(from = 19, to = 20, spec = AppDatabase.MergeSettingsGlobal::class), AutoMigration(from = 20, to = 21), AutoMigration(from = 21, to = 22), AutoMigration(from = 22, to = 23), AutoMigration(from = 23, to = 24, spec = AppDatabase.SortByColumn::class), AutoMigration(from = 24, to = 25), AutoMigration(from = 25, to = 26), AutoMigration(from = 26, to = 27), AutoMigration(from = 27, to = 28), AutoMigration(from = 28, to = 29), AutoMigration(from = 29, to = 30), AutoMigration(from = 30, to = 31), AutoMigration(from = 31, to = 32), AutoMigration(from = 32, to = 33), AutoMigration(from = 33, to = 34), AutoMigration(from = 34, to = 35)] /* 13 (a programme index) was never released: 11 -> 14 skips it, see MIGRATION_11_14 */, // 4: (providerId, categoryId) on movie/series for fast category counts
     entities = [
@@ -16,7 +16,8 @@ import androidx.room.TypeConverters
         SeriesEntity::class, EpisodeEntity::class, EpgSourceEntity::class, EpgChannelEntity::class,
         ProgrammeEntity::class, EpgLinkEntity::class, NameRuleEntity::class, HideRuleEntity::class,
         FavouriteEntity::class, ProgressEntity::class, RecentChannelEntity::class, ReminderEntity::class,
-        CustomGroupEntity::class, CustomGroupChannelEntity::class, com.matflixtv.app.recording.RecordingEntity::class,
+        CustomGroupEntity::class, CustomGroupChannelEntity::class, CatchUpLinkEntity::class,
+        com.matflixtv.app.recording.RecordingEntity::class,
         com.matflixtv.app.recording.RecordRuleEntity::class, com.matflixtv.app.recording.RecordSeenEntity::class,
         com.matflixtv.app.data.addons.TmdbScoreEntity::class, com.matflixtv.app.data.addons.TmdbTitleEntity::class,
     ],
@@ -57,6 +58,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun customGroupDao(): CustomGroupDao
     abstract fun recentDao(): RecentDao
     abstract fun reminderDao(): ReminderDao
+    abstract fun catchUpLinkDao(): CatchUpLinkDao
     abstract fun recordingDao(): com.matflixtv.app.recording.RecordingDao
     abstract fun recordRuleDao(): com.matflixtv.app.recording.RecordRuleDao
     abstract fun tmdbDao(): com.matflixtv.app.data.addons.TmdbDao
@@ -64,13 +66,36 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         fun create(context: Context): AppDatabase =
-            Room.databaseBuilder(context, AppDatabase::class.java, "iptv.db").addMigrations(MIGRATION_11_14).build()
+            Room.databaseBuilder(context, AppDatabase::class.java, "iptv.db")
+                .addMigrations(MIGRATION_11_14, MIGRATION_35_36)
+                .build()
 
         /** 0.5.0 -> 0.5.1: only the playlist's contentOff. Room takes this longest step, so released installs never
          *  build v13's programme index (a minute and a half of black screen on a big guide). */
         val MIGRATION_11_14 = object : androidx.room.migration.Migration(11, 14) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) =
                 db.execSQL("ALTER TABLE `provider` ADD COLUMN `contentOff` TEXT NOT NULL DEFAULT ''")
+        }
+
+        /** 35 -> 36: adds the `catchup_link` cache table for automatic same-playlist catch-up source linking. */
+        val MIGRATION_35_36 = object : androidx.room.migration.Migration(35, 36) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `catchup_link` (
+                        `channelId` INTEGER NOT NULL,
+                        `providerId` INTEGER NOT NULL,
+                        `donorChannelId` INTEGER NOT NULL,
+                        `donorArchiveDays` INTEGER NOT NULL,
+                        `confidence` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`channelId`),
+                        FOREIGN KEY(`channelId`) REFERENCES `channel`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`donorChannelId`) REFERENCES `channel`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_link_providerId` ON `catchup_link` (`providerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_link_donorChannelId` ON `catchup_link` (`donorChannelId`)")
+            }
         }
     }
 }

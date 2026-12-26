@@ -117,7 +117,7 @@ abstract class ServerAddFlow(protected val c: AppContainer, private val scope: C
         }
     }
 
-    fun cancel() { job?.cancel(); step.value = null }
+    open fun cancel() { job?.cancel(); step.value = null }
 }
 
 /** Link code (plex.tv/link) → server → libraries. */
@@ -286,8 +286,21 @@ class StremioAddFlow(
     override val addressStart = "https://"
     private val addons = LinkedHashMap<String, com.matflixtv.app.data.source.StremioAddon>()
 
+    private var reconnectProviderId: Long? = null
+
     /** #42 Add-ons by address, no account. */
-    fun startAddons() { addons.clear(); step.value = ServerStep.Address }
+    fun startAddons() { reconnectProviderId = null; addons.clear(); step.value = ServerStep.Address }
+
+    /** Reconnects an existing Stremio account in place, preserving its catalogues, favourites, history, and progress. */
+    fun startReconnect(providerId: Long) {
+        reconnectProviderId = providerId
+        start()
+    }
+
+    override fun cancel() {
+        reconnectProviderId = null
+        super.cancel()
+    }
 
     override fun connect(typed: String) = launchStep {
         val names = addons.values.map { it.name }
@@ -313,7 +326,7 @@ class StremioAddFlow(
             step.value = ServerStep.Code(l.code, R.string.set_b_stremio_code_expl, l.url.takeIf { it.isNotBlank() })
             repeat(300) { if (key == null) { delay(2_000); key = auth.readLink(l.code) } }
         }
-        signedIn(key!!)
+        signedIn(key!!, emailHint = null)
     }
 
     override fun usePassword() = launchStep { step.value = ServerStep.SignIn("Stremio") }
@@ -324,19 +337,59 @@ class StremioAddFlow(
         val s = step.value as? ServerStep.SignIn ?: return
         launchStep {
             step.value = ServerStep.Working(R.string.set_b_jf_connecting)
-            val key = try { auth.withPassword(s.user.trim(), s.password) } catch (e: com.matflixtv.app.data.source.StremioException) {
+            val email = s.user.trim()
+            val key = try { auth.withPassword(email, s.password) } catch (e: com.matflixtv.app.data.source.StremioException) {
                 step.value = s.copy(error = e.uiText(c.appContext) ?: e.text); return@launchStep // try again, email kept
             }
-            signedIn(key)
+            signedIn(key, emailHint = email.takeIf { it.isNotEmpty() }?.lowercase(java.util.Locale.ROOT))
         }
     }
 
-    private suspend fun signedIn(key: String) {
+    private suspend fun signedIn(key: String, emailHint: String?) {
         step.value = ServerStep.Working(R.string.set_b_jf_connecting)
-        val cats = auth.catalogs(auth.addons(key))
+        // Verify the newly issued authKey works before touching any stored credentials.
+        val verifiedAddons = auth.addons(key)
+        val resolvedIdentity = runCatching { auth.userIdentity(key) }.getOrNull() ?: emailHint
+        val targetReconnectId = reconnectProviderId
+        if (targetReconnectId != null) {
+            val existing = c.db.providerDao().get(targetReconnectId)
+            if (existing != null && existing.type == ProviderType.STREMIO) {
+                val previousIdentity = existing.username?.trim()?.takeIf { it.isNotEmpty() }
+                if (!stremioAccountsCompatibleForReconnect(previousIdentity, resolvedIdentity)) {
+                    step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_different_account))
+                    return
+                }
+                val updated = existing.copy(
+                    password = key,
+                    username = previousIdentity ?: resolvedIdentity.orEmpty(),
+                )
+                c.db.providerDao().update(updated)
+                reconnectProviderId = null
+                c.stremioSession.onReconnected(existing.id)
+                c.clearStremioCaches()
+                step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
+                runCatching { c.providerRepository.syncNow(existing.id) }
+                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                step.value = ServerStep.Done(c.appContext.getString(R.string.stremio_reconnected))
+                return
+            }
+            reconnectProviderId = null
+        }
+        val cats = auth.catalogs(verifiedAddons)
         if (cats.isEmpty()) { step.value = ServerStep.Failed(c.appContext.getString(R.string.set_b_stremio_no_catalogs)); return }
-        libraries("Stremio", cats, ProviderType.STREMIO, "https://api.strem.io", "", key)
+        libraries("Stremio", cats, ProviderType.STREMIO, "https://api.strem.io", resolvedIdentity.orEmpty(), key)
     }
+}
+
+/**
+ * Returns `true` if reconnecting with [newIdentity] is safe to update [existingIdentity]'s provider record
+ * in place without transferring favourites/history across different Stremio accounts.
+ * Legacy records without a stored identity (`existingIdentity == null`) remain reconnectable.
+ */
+internal fun stremioAccountsCompatibleForReconnect(existingIdentity: String?, newIdentity: String?): Boolean {
+    val prev = existingIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+    val next = newIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+    return prev.equals(next, ignoreCase = true)
 }
 
 /** The add-on playlist's address (its add-ons are kept with the sign-ins). shortcut: one such playlist; more add-ons join it. */

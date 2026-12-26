@@ -49,9 +49,21 @@ interface PlaylistSource {
     /** Media servers (#71): where episode [id]'s intro is, in ms; null = the server has none marked. */
     suspend fun intro(id: String): LongRange? = null
 
+    /**
+     * Media servers: genuine intro and end-credits timestamps for episode [id], in ms.
+     * Sources without genuine credits metadata leave [EpisodeMarkers.creditsStartMs] null.
+     */
+    suspend fun episodeMarkers(id: String): EpisodeMarkers = EpisodeMarkers(intro = intro(id), creditsStartMs = null)
+
     /** Media servers: subtitle files kept beside movie/episode [id] (not inside the video), for the player to side-load. */
     suspend fun subtitles(id: String): List<SideSubtitle> = emptyList()
 }
+
+/** Genuine media-server episode markers in milliseconds. */
+data class EpisodeMarkers(
+    val intro: LongRange? = null,
+    val creditsStartMs: Long? = null,
+)
 
 /**
  * Result of fetching a kind's items from a [PlaylistSource].

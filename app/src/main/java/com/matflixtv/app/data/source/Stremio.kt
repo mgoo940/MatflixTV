@@ -39,6 +39,44 @@ class StremioException(val code: Int, val text: String) : java.io.IOException("S
     override val args: List<Any> get() = if (code == 3) emptyList() else listOf(text)
 }
 
+private val STREMIO_SESSION_EXPIRED_PHRASES = listOf(
+    "session does not exist",
+    "user does not exist",
+    "invalid session",
+    "session expired",
+    "session has expired",
+    "invalid authkey",
+    "invalid auth key",
+    "authkey does not exist",
+    "auth key does not exist",
+    "not authenticated",
+    "unauthenticated",
+)
+
+/**
+ * Returns `true` ONLY when [error] (or its cause chain) is an explicit Stremio invalid/expired session
+ * error: Stremio API error code `1` whose message confirms that the session/user/authKey is invalid or
+ * no longer exists.
+ *
+ * Generic code 1 errors, network timeouts, HTTP 5xx/404 responses, add-on errors, and empty/torrent-only
+ * stream responses return `false`.
+ */
+fun isStremioSessionExpiredError(error: Throwable?): Boolean {
+    var cur = error
+    var depth = 0
+    while (cur != null && depth < 6) {
+        if (cur is StremioException) {
+            if (cur.code != 1) return false
+            val msg = cur.text.trim().lowercase(java.util.Locale.ROOT)
+            if (msg.isEmpty()) return false
+            return STREMIO_SESSION_EXPIRED_PHRASES.any { phrase -> msg.contains(phrase) }
+        }
+        cur = cur.cause
+        depth++
+    }
+    return false
+}
+
 /** Saved instead of a stream link: the stream is looked up when it plays (add-ons answer per title). "stremio:movie/tt123". */
 const val STREMIO_PLAY = "stremio:"
 
@@ -95,6 +133,19 @@ class StremioAuth(private val http: OkHttpClient, private val json: Json, privat
             val url = a.str("transportUrl") ?: return@mapNotNull null
             StremioAddon.of(url, (a as JsonObject)["manifest"] ?: return@mapNotNull null)
         }
+
+    /**
+     * Fetches the normalized Stremio account identifier (email or user ID) for [authKey] during sign-in/reconnect
+     * so reconnecting can verify same-account continuity without transferring data across different accounts.
+     */
+    suspend fun userIdentity(authKey: String): String? {
+        if (addonUrls(authKey) != null || authKey.isBlank()) return null
+        val res = call(post("getUser", "type" to "GetUser", "authKey" to authKey))
+        val userObj = (res as? JsonObject)?.get("user") as? JsonObject ?: res as? JsonObject
+        val email = userObj?.str("email")?.trim()?.takeIf { it.isNotEmpty() }
+        if (email != null) return email.lowercase(java.util.Locale.ROOT)
+        return userObj?.str("_id")?.trim()?.takeIf { it.isNotEmpty() }
+    }
 
     /**
      * The account's Continue watching, from its library: as Stremio's own rule, an item with a position that's still in the

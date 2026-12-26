@@ -204,4 +204,6 @@
     <string name="live_reminder_switching">Switches to it at %1$s</string>
     <string name="live_4k_timeshift_unavailable">Live pause and rewind are unavailable on 4K channels.</string>
     <string name="live_4k_recording_unavailable">Recording is unavailable on 4K channels.</string>
+    <string name="live_preview_loading">Loading channel…</string>
+    <string name="live_timeshift_low_storage">Live pause is unavailable because device storage is low.</string>
 </resources>

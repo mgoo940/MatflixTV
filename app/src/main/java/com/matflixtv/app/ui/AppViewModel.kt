@@ -625,10 +625,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val guide = settings.value.epgUpdateOnPlaylistChange
+        val accountChanged = old.type == ProviderType.XTREAM && new.type == ProviderType.XTREAM &&
+            com.matflixtv.app.data.subscription.classifyAccountContinuity(
+                previousUsername = old.username,
+                previousServerKey = old.url,
+                newUsername = new.username,
+                newServerKey = new.url,
+            ) == com.matflixtv.app.data.subscription.AccountContinuity.ACCOUNT_CHANGED
         startImport(FormState(busy = true, load = LoadState.of(), job = FormJob.EDIT, name = new.name, m3u = new.type == ProviderType.M3U, matflix = new.type == ProviderType.XTREAM || MatflixConfig.isMatflixServer(new.url), guide = guide)) { show ->
+            if (accountChanged) {
+                c.subscriptions.beginAccountEdit(new.id, new.username, new.url)
+            }
             c.providerRepository.update(new)
             try {
                 val r = c.providerRepository.syncNow(new.id, onStage = { s -> show { it.copy(load = it.load?.after(s, System.currentTimeMillis())) } })
+                if (accountChanged && subscriptionPrompt.value?.providerId == new.id) {
+                    subscriptionPrompt.value = null
+                    subscriptionDialogStatus.value = null
+                }
                 show { it.copy(busy = false, load = null, result = r) }
                 // Not waited for (seconds on a big playlist, with every line ticked), and its failure isn't the edit's.
                 viewModelScope.launch {
@@ -636,7 +650,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (guide) EpgRefreshWorker.runNow(getApplication())
                 }
             } catch (e: Exception) {
-                withContext(NonCancellable) { c.providerRepository.update(old) }
+                withContext(NonCancellable) {
+                    if (accountChanged) {
+                        c.subscriptions.rollbackAccountEdit(old.id, old.username, old.url)
+                    }
+                    c.providerRepository.update(old)
+                }
                 android.util.Log.w("AppViewModel", "Edit ${new.type.name} playlist failed", e)
                 show { FormState(error = loadError(e) + str(R.string.set_b_not_saved), job = FormJob.EDIT) }
             }
@@ -658,6 +677,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             c.providerRepository.remove(id)
             c.settings.update { s -> if (id in s.lastGuideCategories) s.copy(lastGuideCategories = s.lastGuideCategories - id) else s }
             c.subscriptions.removeProvider(id)
+            c.stremioSession.onProviderRemoved(id)
+            c.stremioSearch.clearCache()
             if (subscriptionPrompt.value?.providerId == id) {
                 subscriptionPrompt.value = null
                 subscriptionDialogStatus.value = null

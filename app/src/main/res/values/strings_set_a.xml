@@ -461,4 +461,7 @@
     <string name="set_a_poster_status_not_installed">BetterPosters not installed</string>
     <string name="set_a_poster_status_not_connected">Stremio account not connected</string>
     <string name="set_a_poster_status_checking">Checking Stremio add-ons…</string>
+    <!-- Automatic catch-up source linking -->
+    <string name="set_a_auto_link_catchup">Automatically link catch-up sources</string>
+    <string name="set_a_auto_link_catchup_expl">Use an equivalent catch-up channel from the same playlist when a live channel has no catch-up of its own. Live playback stays on the original channel.</string>
 </resources>

@@ -163,6 +163,7 @@ class StremioSearchRepository(
     private val resultCacheTtlMs: Long = 2 * 60_000L,
     private val addonCacheTtlMs: Long = 5 * 60_000L,
     maxConcurrentRequests: Int = 4,
+    private val sessionManager: com.matflixtv.app.data.source.StremioSessionManager? = null,
 ) {
     private val searchHttp: OkHttpClient = http.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -181,13 +182,24 @@ class StremioSearchRepository(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedResult>?): Boolean = size > 32
     }
 
-    /** Clears all in-memory search and add-on manifest caches (e.g. when a Stremio account is disconnected). */
+    /** Clears all in-memory search and add-on manifest caches (e.g. when a Stremio account is disconnected or reconnected). */
     fun clearCache() {
         synchronized(cacheLock) {
             addonCache.clear()
             resultCache.clear()
         }
     }
+
+    /** Releases memory under system memory pressure. */
+    fun trimMemory(aggressive: Boolean = false) {
+        synchronized(cacheLock) {
+            resultCache.clear()
+            if (aggressive) addonCache.clear()
+        }
+    }
+
+    /** Redacted cache entry counts for diagnostics. */
+    fun cacheStats(): Pair<Int, Int> = synchronized(cacheLock) { addonCache.size to resultCache.size }
 
     /**
      * Queries Cinemeta and compatible installed search add-ons for every active linked Stremio provider.
@@ -258,11 +270,12 @@ class StremioSearchRepository(
         kinds: Set<Kind>,
     ): List<StremioSearchHit> {
         val authKey = provider.password?.takeIf { it.isNotBlank() } ?: return emptyList()
+        if (sessionManager?.isInvalidated(provider.id, authKey) == true) return emptyList()
         val wantMovie = Kind.MOVIE in kinds && provider.loads(Kind.MOVIE)
         val wantSeries = Kind.SERIES in kinds && provider.loads(Kind.SERIES)
         if (!wantMovie && !wantSeries) return emptyList()
 
-        val addons = loadSearchAddons(authKey)
+        val addons = loadSearchAddons(provider, authKey)
         if (addons.isEmpty()) return emptyList()
 
         val targets = buildSearchTargets(addons, wantMovie, wantSeries)
@@ -279,7 +292,8 @@ class StremioSearchRepository(
         }
     }
 
-    private suspend fun loadSearchAddons(authKey: String): List<StremioAddon> {
+    private suspend fun loadSearchAddons(provider: ProviderEntity, authKey: String): List<StremioAddon> {
+        if (sessionManager?.isInvalidated(provider.id, authKey) == true) return emptyList()
         val tNow = now()
         synchronized(cacheLock) {
             addonCache[authKey]?.takeIf { tNow - it.fetchedAt <= addonCacheTtlMs }?.let { return it.addons }
@@ -289,7 +303,11 @@ class StremioSearchRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to load Stremio add-ons for search: ${e.message}")
+            if (sessionManager?.reportError(provider.id, provider.name, authKey, e, userInitiated = false) == true) {
+                synchronized(cacheLock) { addonCache.remove(authKey) }
+                return emptyList()
+            }
+            Log.w(TAG, "Failed to load Stremio add-ons for search (${e.javaClass.simpleName})")
             emptyList()
         }
         val withCinemeta = ensureCinemetaSearchAddon(installed)

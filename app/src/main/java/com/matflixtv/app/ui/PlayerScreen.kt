@@ -101,17 +101,24 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         inIntro = false
         if (intro != null) while (true) { inIntro = player.player.currentPosition.let { it >= intro.first && it < intro.last - 1_000 }; delay(500) }
     }
-    // Read while drawing only: the shade moves ten times a second.
+    // Read while drawing only: the shade moves ten times a second when autoplay countdown is active.
     var shade by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var nextShown by remember { mutableStateOf(false) }
     var stayed by remember(next?.url) { mutableStateOf(false) }
-    LaunchedEffect(next?.url) {
+    LaunchedEffect(next?.url, next?.creditsStartMs, next?.fallbackThresholdMs, next?.countdown) {
         nextShown = false
+        shade = 0f
         if (next != null) while (true) {
-            val at = com.matflixtv.app.player.nextShade(player.player.currentPosition, player.player.duration)
-            shade = at ?: 0f
-            nextShown = at != null
-            delay(if (at == null) 500 else 100)
+            val state = com.matflixtv.app.player.evaluateNextEpisodePrompt(
+                positionMs = player.player.currentPosition,
+                durationMs = player.player.duration,
+                creditsStartMs = next.creditsStartMs,
+                fallbackThresholdMs = next.fallbackThresholdMs,
+                autoplay = next.countdown,
+            )
+            shade = state.shade
+            nextShown = state.visible
+            delay(if (!state.visible) 500 else if (next.countdown) 100 else 300)
         }
     }
     val offerNext = next != null && nextShown && !stayed && error == null
@@ -121,13 +128,14 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
     // Live pause (#79): the remote's media keys; without them, the overlay's buttons.
     val shifting = player.shifting.collectAsState().value && live
     val live4kRestricted = live && !shifting && player.timeshiftMinutes > 0 && player.live4kRestricted.collectAsState().value
+    val lowStorageTimeshift = live && !shifting && !live4kRestricted && player.timeshiftMinutes > 0 && player.timeshiftLowStorage.collectAsState().value
     val held = remember { ScanHold() }
-    fun blocked4kMediaKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
+    fun blockedTimeshiftMediaKey(e: androidx.compose.ui.input.key.KeyEvent, messageRes: Int): Boolean {
         val restrictedKey = e.key == Key.MediaPause || e.key == Key.MediaPlayPause ||
             e.key == Key.MediaPlay || e.key == Key.MediaRewind || e.key == Key.MediaFastForward
         if (!restrictedKey) return false
         if (e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0) {
-            android.widget.Toast.makeText(context, R.string.live_4k_timeshift_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(context, messageRes, android.widget.Toast.LENGTH_SHORT).show()
         }
         return true
     }
@@ -159,7 +167,14 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
 
     Box(
         Modifier.fillMaxSize().background(Color.Black)
-            .onPreviewKeyEvent { lastKey = System.nanoTime(); (live4kRestricted && blocked4kMediaKey(it)) || (shifting || live && player.timeshiftMinutes > 0 && it.key == Key.MediaRewind) && mediaKey(it) || !live && vodSkip(it) || liveVm?.numberKey(it, true) == true },
+            .onPreviewKeyEvent {
+                lastKey = System.nanoTime()
+                (live4kRestricted && blockedTimeshiftMediaKey(it, R.string.live_4k_timeshift_unavailable)) ||
+                    (lowStorageTimeshift && blockedTimeshiftMediaKey(it, R.string.live_timeshift_low_storage)) ||
+                    (shifting || live && player.timeshiftMinutes > 0 && it.key == Key.MediaRewind) && mediaKey(it) ||
+                    !live && vodSkip(it) ||
+                    liveVm?.numberKey(it, true) == true
+            },
     ) {
         // 16:9 / 4:3: the view is boxed to that shape and the picture stretched to fill it; Fill zooms and crops.
         val box = when (aspect) { VideoAspect.WIDE -> 16f / 9; VideoAspect.STANDARD -> 4f / 3; else -> null }
@@ -184,14 +199,55 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         if (inIntro && intro != null) Text(androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.vod_skip_intro), fontSize = 15.sp, color = Color.Black,
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 110.dp).background(Color.White, RoundedCornerShape(8.dp))
                 .onTouchTap { skip.value?.invoke() }.padding(horizontal = 18.dp, vertical = 9.dp))
-        // A lighter shade sweeps across as the last seconds run out; with Auto-play off there's nothing to count down to.
-        else if (offerNext) Text(androidx.compose.ui.res.stringResource(R.string.vod_next_episode), fontSize = 15.sp, color = Color.Black,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 110.dp).clip(RoundedCornerShape(8.dp))
-                .drawBehind {
-                    drawRect(if (next!!.countdown) Color(0xFFA6ACB8) else Color.White)
-                    if (next.countdown) drawRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * shade, size.height))
+        // Play Next Episode prompt near bottom-right during end credits: sweeps when Auto-Play Next Episode is on,
+        // or offers a clearly visible manual button when off. OK plays next; Back dismisses to watch credits.
+        else if (offerNext) {
+            val nextInfo = next!!
+            androidx.compose.foundation.layout.Column(
+                horizontalAlignment = Alignment.End,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 110.dp),
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .drawBehind {
+                            drawRect(if (nextInfo.countdown) Color(0xFFBAC0CC) else Color.White)
+                            if (nextInfo.countdown) {
+                                drawRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * shade, size.height))
+                            }
+                        }
+                        .onTouchTap { skip.value?.invoke() }
+                        .padding(horizontal = 20.dp, vertical = 11.dp),
+                ) {
+                    Text(
+                        text = androidx.compose.ui.res.stringResource(R.string.vod_play_next_episode),
+                        fontSize = 15.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        color = Color.Black,
+                    )
+                    if (!nextInfo.episodeLabel.isNullOrBlank()) {
+                        Text(
+                            text = " · ${nextInfo.episodeLabel}",
+                            fontSize = 14.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                            color = Color(0xCC000000),
+                        )
+                    }
                 }
-                .onTouchTap { skip.value?.invoke() }.padding(horizontal = 18.dp, vertical = 9.dp))
+                Text(
+                    text = androidx.compose.ui.res.stringResource(R.string.vod_next_episode_dismiss_hint),
+                    fontSize = 11.sp,
+                    color = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0x99000000))
+                        .onTouchTap { stayed = true; nextInfo.onStay() }
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                )
+            }
+        }
         if (liveVm != null) {
             // Key target while the overlay is closed. OK opens on key-up, so the same press can't also click the TV guide card.
             // An arrow's action (#21): zaps repeat while held; the others act once, on the first press.
@@ -303,8 +359,16 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
     }
 }
 
-/** The next episode: [url] is the one playing. [countdown]: it starts by itself at the end. */
-class NextUp(val url: String, val countdown: Boolean, val onPlay: () -> Unit, val onStay: () -> Unit)
+/** The next episode: [url] is the one playing. [countdown]: starts automatically at the end when Auto-Play is on. */
+class NextUp(
+    val url: String,
+    val countdown: Boolean,
+    val onPlay: () -> Unit,
+    val onStay: () -> Unit,
+    val episodeLabel: String? = null,
+    val creditsStartMs: Long? = null,
+    val fallbackThresholdMs: Long = com.matflixtv.app.player.DEFAULT_NEXT_EPISODE_THRESHOLD_MS,
+)
 
 /** One press of rewind or fast forward on live TV. */
 /**

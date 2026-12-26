@@ -49,9 +49,25 @@ sealed interface RailEntry {
 
 data class RailItem(val entry: RailEntry, val count: Int)
 
-class RailRepository(private val db: AppDatabase, /** #190 Favourites per playlist. */ private val ownFavourites: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false)) {
+class RailRepository(
+    private val db: AppDatabase,
+    /** #190 Favourites per playlist. */
+    private val ownFavourites: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false),
+    /** Channels › Automatically link catch-up sources. */
+    private val autoLinkCatchUp: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true),
+) {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private fun favourites(providerId: Long) = ownFavourites.flatMapLatest { db.channelDao().observeFavourites(providerId, it) }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun catchUpCount(providerId: Long) = autoLinkCatchUp.distinctUntilChanged().flatMapLatest { linked ->
+        if (linked) db.channelDao().observeCatchUpCountWithLinked(providerId) else db.channelDao().observeCatchUpCount(providerId)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun catchUpChannels(providerId: Long) = autoLinkCatchUp.distinctUntilChanged().flatMapLatest { linked ->
+        if (linked) db.channelDao().observeCatchUpWithLinked(providerId) else db.channelDao().observeCatchUp(providerId)
+    }
     /**
      * Top user categories, Favourites, Recently watched, Catch-up, normal user categories, visible provider categories, bottom
      * user categories (each set in sortOrder, then name); empty entries are left out.
@@ -68,7 +84,7 @@ class RailRepository(private val db: AppDatabase, /** #190 Favourites per playli
     }
 
     private fun railRaw(providerId: Long, globalGroups: Boolean): Flow<List<RailItem>> = combine(
-        combine(favourites(providerId), db.recentDao().observe(providerId), db.channelDao().observeCatchUpCount(providerId).distinctUntilChanged(), ::Triple),
+        combine(favourites(providerId), db.recentDao().observe(providerId), catchUpCount(providerId).distinctUntilChanged(), ::Triple),
         if (globalGroups) db.customGroupDao().observeGlobal(providerId) else db.customGroupDao().observe(providerId),
         if (globalGroups) db.customGroupDao().observeCountsAll() else db.customGroupDao().observeCounts(providerId),
         db.categoryDao().observeVisible(providerId, Kind.LIVE),
@@ -101,7 +117,7 @@ class RailRepository(private val db: AppDatabase, /** #190 Favourites per playli
     fun channels(providerId: Long, entry: RailEntry): Flow<List<ChannelEntity>> = when (entry) {
         RailEntry.Favourites -> favourites(providerId)
         RailEntry.Recent -> db.recentDao().observe(providerId)
-        RailEntry.CatchUp -> db.channelDao().observeCatchUp(providerId)
+        RailEntry.CatchUp -> catchUpChannels(providerId)
         is RailEntry.Custom -> db.customGroupDao().observeChannels(entry.group.id)
         is RailEntry.Provider -> db.channelDao().observeByCategory(entry.category.id)
         is RailEntry.Genres -> if (entry.channelIds != null) inOrder(entry.channelIds)

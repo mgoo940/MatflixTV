@@ -130,6 +130,9 @@ private fun ChannelsPageRows(vm: SettingsViewModel, first: FocusRequester, opene
             val opts = ChannelPage.MERGE_OPTIONS
             SettingRow(stringResource(opts.titleRes), stringResource(opts.explanationRes), "›", Modifier.focusRequester(openers.getValue(opts))) { onOpen(opts) }
         }
+        SwitchRow(stringResource(R.string.set_a_auto_link_catchup), stringResource(R.string.set_a_auto_link_catchup_expl), s.autoLinkCatchUp) { on ->
+            vm.setAutoLinkCatchUp(on)
+        }
         SettingsHeading(R.string.set_h_logos_names)
         SettingRow(stringResource(logos.titleRes), stringResource(logos.explanationRes), s.logoOrder.map { it.short() }.joinToString(" → ") + "  ›",
             Modifier.focusRequester(openers.getValue(logos)), matching) { onOpen(logos) }

@@ -130,26 +130,51 @@ class SearchRepository(private val db: AppDatabase) {
         }.filter { it.p.stop > now }.sortedBy { it.p.start }.take(cap)
     }
 
-    /** Catch-up (#75): programmes that are over, still in their channel's archive, whose title has every word; newest first. */
-    suspend fun past(providerId: Long, strip: List<String>, query: String, now: Long, cap: Int = 300): List<GuideHit> = withContext(Dispatchers.Default) {
+    /** Catch-up (#75): programmes that are over, still in their channel's archive (native or linked when enabled), whose title has every word; newest first. */
+    suspend fun past(providerId: Long, strip: List<String>, query: String, now: Long, cap: Int = 300, includeLinkedCatchUp: Boolean = true): List<GuideHit> = withContext(Dispatchers.Default) {
         val words = queryWords(query)
         if (words.isEmpty()) return@withContext emptyList()
         val visible = index(providerId, Kind.LIVE, strip).mapTo(HashSet()) { it.id }
-        val channels = db.channelDao().withArchive(providerId).filter { it.id in visible }.associateBy { it.id }
+        val nativeChannels = db.channelDao().withArchive(providerId).filter { it.id in visible }
+        val daysById = HashMap<Long, Int>(nativeChannels.size)
+        val channels = HashMap<Long, ChannelEntity>(nativeChannels.size)
+        for (ch in nativeChannels) {
+            val d = ch.archiveDays?.takeIf { it > 0 } ?: continue
+            channels[ch.id] = ch
+            daysById[ch.id] = d
+        }
+        if (includeLinkedCatchUp) {
+            val linkedRows = db.catchUpLinkDao().byProvider(providerId)
+                .filter { it.channelId in visible && it.channelId !in channels && it.donorArchiveDays > 0 }
+            if (linkedRows.isNotEmpty()) {
+                val linkedMap = linkedRows.associate { it.channelId to it.donorArchiveDays }
+                val fetched = linkedRows.map { it.channelId }.chunked(SQL_CHUNK).flatMap { db.channelDao().byIds(it) }
+                for (ch in fetched) {
+                    if (!ch.hidden && ch.mergedInto == null) {
+                        val d = linkedMap[ch.id] ?: continue
+                        channels[ch.id] = ch
+                        daysById[ch.id] = d
+                    }
+                }
+            }
+        }
+        if (channels.isEmpty()) return@withContext emptyList()
         val byKey = channels.keys.chunked(SQL_CHUNK).flatMap { db.epgDao().linksFor(it) }.filter { !it.isNoGuide }.groupBy { ProgrammeEntity.key(it.sourceId, it.xmltvId) }
         if (byKey.isEmpty()) return@withContext emptyList()
         val sources = db.epgDao().sources(providerId).associateBy { it.id }
         val pattern = "%" + words.maxBy { it.length }.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" // as in guide()
         val slack = maxOf(db.channelDao().maxEpgOffset(providerId), sources.values.maxOfOrNull { kotlin.math.abs(it.offsetMinutes) } ?: 0) * 60_000L
-        val from = now - channels.values.maxOf { it.archiveDays ?: 0 } * 86_400_000L
+        val maxDays = daysById.values.maxOrNull() ?: 0
+        if (maxDays <= 0) return@withContext emptyList()
+        val from = now - maxDays * 86_400_000L
         byKey.keys.chunked(SQL_CHUNK).flatMap { db.programmeDao().searchPast(it, from - slack, now + slack, pattern, cap) }
             .filter { matchesAll(foldForSearch(it.title), words) }
             .mapNotNull { r ->
                 // One result per programme: the channel (HD, SD…) keeping it longest.
-                val ch = byKey[r.epgChannelKey].orEmpty().mapNotNull { channels[it.channelId] }.maxByOrNull { it.archiveDays ?: 0 } ?: return@mapNotNull null
+                val ch = byKey[r.epgChannelKey].orEmpty().mapNotNull { channels[it.channelId] }.maxByOrNull { daysById[it.id] ?: 0 } ?: return@mapNotNull null
                 val off = sources[r.sourceId]?.let { effectiveOffsetMinutes(ch, it) * 60_000L } ?: 0L
                 GuideHit(ch, com.matflixtv.app.data.repo.GuideProgramme(r.title, r.desc, r.episodeNum, r.start + off, r.stop + off, r.ageRating, icon = r.icon))
-            }.filter { it.p.stop <= now && it.p.start >= now - (it.ch.archiveDays ?: 0) * 86_400_000L }.sortedByDescending { it.p.start }.take(cap)
+            }.filter { it.p.stop <= now && it.p.start >= now - (daysById[it.ch.id] ?: 0) * 86_400_000L }.sortedByDescending { it.p.start }.take(cap)
     }
 
     /** [categoryId] null = every visible item of [kind]. No cap. */
@@ -281,6 +306,15 @@ class SearchRepository(private val db: AppDatabase) {
         val byId = fetch(ids)
         return ids.mapNotNull { byId[it] }
     }
+
+    /** Releases cached VOD query results, and on [aggressive] trims folded search indexes (rebuilt lazily off-UI). */
+    fun trimMemory(aggressive: Boolean = false) {
+        vodQueryCache.clear()
+        if (aggressive) cache.clear()
+    }
+
+    /** Redacted cache counts for diagnostics: (indexedEntries, cachedVodQueries). */
+    fun cacheStats(): Pair<Int, Int> = cache.values.sumOf { it.entries.size } to vodQueryCache.size
 
     companion object {
         const val DEFAULT_VOD_PAGE_SIZE = 50

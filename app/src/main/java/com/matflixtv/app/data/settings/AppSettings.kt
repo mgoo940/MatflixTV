@@ -399,6 +399,10 @@ data class AppSettings(
     val lockSettings: Boolean = false,
     /** Playback › Catch-up: off hides every catch-up control, even on channels that have it. */
     val catchUpOn: Boolean = true,
+    /** Channels › Automatically link catch-up sources: use equivalent same-playlist catch-up donor when native catch-up is unavailable. */
+    val autoLinkCatchUp: Boolean = true,
+    /** Movies & Series › Estimated seconds before episode end to show Play Next Episode when verified credits timestamps are unavailable. */
+    val nextEpisodeThresholdSec: Int = 60,
     val headerSize: HeaderSize = HeaderSize.LARGE,
     val previewFade: Boolean = true,
     /** Other themes' [look]s by theme name, so a glass theme's colour/header/rows don't carry to another theme. */
@@ -541,8 +545,12 @@ data class AppSettings(
         startEarlyMin = startEarlyMin.takeIf { it in START_EARLY } ?: 2,
         endLateMin = endLateMin.takeIf { it in END_LATE } ?: 5,
         guideRows = guideRows.coerceIn(GUIDE_ROWS.first(), 15),
+        nextEpisodeThresholdSec = nextEpisodeThresholdSec.takeIf { it in NEXT_EPISODE_THRESHOLDS } ?: 60,
     )
 }
+
+/** Supported estimated end-of-episode thresholds (in seconds) when verified credits timestamps are unavailable. */
+val NEXT_EPISODE_THRESHOLDS = listOf(30, 45, 60, 90, 120)
 
 /** Channels in guide choices with the Large header. */
 val GUIDE_ROWS = listOf(5, 6, 7, 8, 9)

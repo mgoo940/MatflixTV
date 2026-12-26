@@ -103,6 +103,7 @@ class BetterPostersRepository(
     private val now: () -> Long = System::currentTimeMillis,
     private val discoveryRefreshMs: Long = DISCOVERY_TTL_MS,
     private val discoveryRetryMs: Long = DISCOVERY_RETRY_MS,
+    private val sessionManager: com.matflixtv.app.data.source.StremioSessionManager? = null,
 ) {
     private val cacheFile = File(cacheDir, CACHE_FILE_NAME)
     private val cacheLoaded = CompletableDeferred<Unit>()
@@ -507,15 +508,24 @@ class BetterPostersRepository(
 
             var found: StremioAddon? = null
             var anySucceeded = false
+            var allInvalidated = true
             for (provider in stremioProviders) {
                 val authKey = provider.password.orEmpty()
                 if (authKey.isBlank()) continue
+                if (sessionManager?.isInvalidated(provider.id, authKey) == true) {
+                    continue
+                }
+                allInvalidated = false
                 val addons = try {
                     stremioAuth.addons(authKey)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    warn("BetterPosters: Stremio add-on discovery failed (${e.javaClass.simpleName})")
+                    if (sessionManager?.reportError(provider.id, provider.name, authKey, e, userInitiated = false) == true) {
+                        warn("BetterPosters: Stremio session expired for provider=${provider.id}; pausing discovery retries")
+                    } else {
+                        warn("BetterPosters: Stremio add-on discovery failed (${e.javaClass.simpleName})")
+                    }
                     null
                 }
                 if (addons != null) {
@@ -529,6 +539,10 @@ class BetterPostersRepository(
             }
 
             lastDiscoveryAt = now()
+            val allStillInvalid = stremioProviders.all { p ->
+                val k = p.password.orEmpty()
+                k.isBlank() || sessionManager?.isInvalidated(p.id, k) == true
+            }
             when {
                 found != null -> {
                     lastDiscoveryFailed = false
@@ -537,6 +551,14 @@ class BetterPostersRepository(
                 anySucceeded -> {
                     lastDiscoveryFailed = false
                     applyDiscoveredAddon(null, BetterPostersStatus.NOT_INSTALLED)
+                }
+                allInvalidated || allStillInvalid -> {
+                    // All Stremio sessions are invalidated: clear active add-on and stop retrying until reconnect.
+                    lastDiscoveryFailed = false
+                    applyDiscoveredAddon(null, BetterPostersStatus.NOT_CONNECTED)
+                    periodicDiscoveryJob?.cancel()
+                    periodicDiscoveryJob = null
+                    return
                 }
                 else -> {
                     // Network error while checking Stremio: preserve last known good add-on if we had one, else NOT_INSTALLED.
@@ -549,6 +571,19 @@ class BetterPostersRepository(
             updatePeriodicDiscovery(providers, _state.value.source)
         }
     }
+
+    /** Releases transient and excess in-memory poster entries under system memory pressure. */
+    fun trimMemory(aggressive: Boolean = false) {
+        transientMisses.clear()
+        failedImageUrls.clear()
+        if (aggressive) {
+            if (posterCache.size > 200) posterCache.clear()
+            if (imdbCache.size > 200) imdbCache.clear()
+        }
+    }
+
+    /** Redacted cache counts for diagnostics: (imdbEntries, posterEntries, transientMisses). */
+    fun cacheStats(): Triple<Int, Int, Int> = Triple(imdbCache.size, posterCache.size, transientMisses.size)
 
     private fun applyDiscoveredAddon(addon: StremioAddon?, status: BetterPostersStatus) {
         val newFp = addon?.let(::fingerprintOf)

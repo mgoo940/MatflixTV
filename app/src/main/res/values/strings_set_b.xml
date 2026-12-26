@@ -614,4 +614,14 @@
     <string name="set_b_backup_include_creds_expl">Include playlist usernames and passwords in this manual backup file. Warning: login details are stored in plain text inside the backup file — only enable if you keep the file private. Never included in automatic backups.</string>
     <string name="set_b_media_server_update_start">Update Media Servers on App Start</string>
     <string name="set_b_media_server_update_start_expl">Refresh Plex, Jellyfin, Emby, Stremio and SMB libraries automatically when the app opens</string>
+    <string name="set_b_next_episode_timing">Play Next Episode Timing</string>
+    <string name="set_b_next_episode_timing_expl">Estimated time before an episode ends when the Play Next Episode button appears (used when a source does not provide exact end-credits markers)</string>
+    <string name="set_b_next_episode_timing_s">%1$d s before end</string>
+
+    <!-- Stremio expired session handling -->
+    <string name="stremio_session_expired_title">Stremio session expired</string>
+    <string name="stremio_session_expired_body">Your Stremio account needs to be reconnected. Please sign in again to restore access to your Stremio content.</string>
+    <string name="stremio_session_reconnect">Reconnect account</string>
+    <string name="stremio_reconnected">Your Stremio account has been reconnected.</string>
+    <string name="stremio_reconnect_different_account">Signed in to a different Stremio account. Sign in to the original account to keep your history and favourites, or add the new account separately.</string>
 </resources>

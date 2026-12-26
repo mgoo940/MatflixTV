@@ -39,9 +39,54 @@ fun nextEpisode(episodes: List<Episode>, rows: List<ProgressEntity>): NextEpisod
     else NextEpisode(eps.getOrNull(i + 1) ?: first, 0, false)
 }
 
-/** The Next episode button shows this long before the end; nothing under [NEXT_MIN_MS] long gets one. */
+/** Legacy default window; kept for backwards compatibility with existing callers/tests. */
 const val NEXT_MS = 25_000L // user, 2 Dec
+/** Default estimated end-of-episode threshold when genuine credits metadata is unavailable (60 s). */
+const val DEFAULT_NEXT_EPISODE_THRESHOLD_MS = 60_000L
 private const val NEXT_MIN_MS = 120_000L
+private const val MIN_CREDITS_MARKER_MS = 30_000L
+
+/** Visibility and countdown progress for the in-player Play Next Episode button. */
+data class NextEpisodePromptState(
+    val visible: Boolean,
+    val shade: Float,
+    val usingCreditsMarker: Boolean,
+)
+
+/**
+ * Determines when the Play Next Episode button should appear during end credits.
+ *
+ * Uses [creditsStartMs] when genuine credits/outro metadata is available and sensible for [durationMs].
+ * Otherwise falls back to the user-configured estimated threshold ([fallbackThresholdMs] before the end).
+ * [shade] runs 0..1 only when [autoplay] is enabled; when [autoplay] is false, the button remains
+ * manually selectable with no countdown progress.
+ */
+fun evaluateNextEpisodePrompt(
+    positionMs: Long,
+    durationMs: Long,
+    creditsStartMs: Long? = null,
+    fallbackThresholdMs: Long = DEFAULT_NEXT_EPISODE_THRESHOLD_MS,
+    autoplay: Boolean = true,
+): NextEpisodePromptState {
+    if (durationMs <= 0L || positionMs < 0L) return NextEpisodePromptState(false, 0f, false)
+    val validCredits = creditsStartMs?.takeIf { it >= MIN_CREDITS_MARKER_MS && it < durationMs - 1_000L }
+    val triggerStartMs: Long
+    val usingMarker: Boolean
+    if (validCredits != null) {
+        triggerStartMs = validCredits
+        usingMarker = true
+    } else {
+        val thresholdMs = fallbackThresholdMs.coerceIn(15_000L, 180_000L)
+        val minDurationMs = maxOf(NEXT_MIN_MS, thresholdMs + 15_000L)
+        if (durationMs < minDurationMs) return NextEpisodePromptState(false, 0f, false)
+        triggerStartMs = durationMs - thresholdMs
+        usingMarker = false
+    }
+    if (positionMs < triggerStartMs) return NextEpisodePromptState(false, 0f, usingMarker)
+    val windowMs = (durationMs - triggerStartMs).coerceAtLeast(1_000L)
+    val shade = if (autoplay) ((positionMs - triggerStartMs).toFloat() / windowMs).coerceIn(0f, 1f) else 0f
+    return NextEpisodePromptState(visible = true, shade = shade, usingCreditsMarker = usingMarker)
+}
 
 /** How far across the Next episode button its shade is (0–1); null = not in the last [NEXT_MS]. Follows the position: a pause holds it, a seek back hides it. */
 fun nextShade(positionMs: Long, durationMs: Long): Float? =
@@ -66,7 +111,7 @@ class WatchProgress(private val player: PlayerManager, private val dao: Progress
     var saved: Job? = null
         private set
 
-    init { player.beforeStop = ::save }
+    init { player.beforeStop = { save() } }
 
     /** Call right after starting [url] (main thread). [episode]: the episode's remoteId, "" for a movie. */
     fun start(providerId: Long, kind: Kind, itemId: Long, episode: String, url: String) {
@@ -75,15 +120,15 @@ class WatchProgress(private val player: PlayerManager, private val dao: Progress
         ticker = scope.launch(Dispatchers.Main) { while (true) { delay(30_000); save() } }
     }
 
-    /** Main thread (reads the player). */
-    fun save() {
+    /** Main thread (reads the player). [forceCompleted] marks the episode watched when advancing via Play Next Episode. */
+    fun save(forceCompleted: Boolean = false) {
         val w = watching ?: return
         val now = player.playingUrl.value ?: return // stopped or in the background: nothing playing to read
         if (now != w.url) { watching = null; ticker?.cancel(); return } // something else plays now
         val p = player.player
         val pos = p.currentPosition
         val dur = p.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
-        val done = p.playbackState == Player.STATE_ENDED || isWatched(pos, dur)
+        val done = forceCompleted || p.playbackState == Player.STATE_ENDED || isWatched(pos, dur)
         if (!done && pos < MIN_PROGRESS_MS) return
         val row = ProgressEntity(w.providerId, w.kind, w.itemId, if (done) 0 else pos, dur, System.currentTimeMillis(), done, w.episode)
         saved = scope.launch { dao.upsert(row); report(row) }

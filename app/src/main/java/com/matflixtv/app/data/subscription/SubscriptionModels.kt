@@ -21,6 +21,56 @@ data class XtreamAccountSnapshot(
     val expiryEpochMs: Long?,
 )
 
+/** Normalises an Xtream server URL into a stable host[:port][/path] identity key for account continuity. */
+fun normalizeSubscriptionServerKey(serverUrl: String?): String? {
+    val raw = serverUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val withScheme = if (raw.contains("://")) raw else "http://$raw"
+    val parsed = runCatching { java.net.URI(withScheme) }.getOrNull()
+    val host = parsed?.host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    if (host != null) {
+        val port = parsed.port.takeIf { it > 0 && it != 80 && it != 443 }
+        val path = parsed.path?.trimEnd('/')?.lowercase().orEmpty()
+        return buildString {
+            append(host)
+            if (port != null) append(':').append(port)
+            if (path.isNotEmpty() && path != "/player_api.php") append(path)
+        }
+    }
+    return raw.lowercase().trimEnd('/')
+}
+
+/** Whether two Xtream subscription snapshots represent the same underlying subscriber account. */
+enum class AccountContinuity {
+    SAME_ACCOUNT,
+    ACCOUNT_CHANGED,
+    LEGACY_UNKNOWN,
+}
+
+/**
+ * Classifies account continuity between a previously cached subscription and a newly verified response.
+ * - Usernames are compared case-sensitively after trimming surrounding whitespace.
+ * - Server identities are compared via [normalizeSubscriptionServerKey].
+ * - Missing username on either side returns [AccountContinuity.LEGACY_UNKNOWN] so legacy records never
+ *   produce false extension or reactivation notifications.
+ */
+fun classifyAccountContinuity(
+    previousUsername: String?,
+    previousServerKey: String?,
+    newUsername: String?,
+    newServerKey: String?,
+): AccountContinuity {
+    val prevUser = previousUsername?.trim()?.takeIf { it.isNotEmpty() }
+    val currUser = newUsername?.trim()?.takeIf { it.isNotEmpty() }
+    if (prevUser == null || currUser == null) return AccountContinuity.LEGACY_UNKNOWN
+    if (prevUser != currUser) return AccountContinuity.ACCOUNT_CHANGED
+    val prevServer = normalizeSubscriptionServerKey(previousServerKey)
+    val currServer = normalizeSubscriptionServerKey(newServerKey)
+    if (prevServer != null && currServer != null && prevServer != currServer) {
+        return AccountContinuity.ACCOUNT_CHANGED
+    }
+    return AccountContinuity.SAME_ACCOUNT
+}
+
 /**
  * Locally cached non-sensitive Xtream subscription details for a single playlist.
  * Passwords and auth tokens are never stored here.
@@ -30,6 +80,7 @@ data class CachedSubscription(
     val providerId: Long,
     val playlistName: String,
     val username: String? = null,
+    val serverKey: String? = null,
     val rawStatus: String? = null,
     val auth: Int? = null,
     val expiryKind: ExpiryKind = ExpiryKind.UNKNOWN,
@@ -108,11 +159,13 @@ data class SubscriptionEvaluation(
     val reminderBucketKey: String? = null,
 )
 
-/** Reminder history persisted per playlist and tied to a specific expiry timestamp. */
+/** Reminder history persisted per playlist and tied to a specific expiry timestamp and account identity. */
 @Serializable
 data class ReminderHistory(
     val expiryEpochMs: Long,
     val shownBuckets: Set<String> = emptySet(),
+    val username: String? = null,
+    val serverKey: String? = null,
 )
 
 @Serializable
@@ -133,6 +186,8 @@ data class PendingRenewalNotification(
     val newExpiryEpochMs: Long? = null,
     val extensionLabel: String? = null,
     val dedupeKey: String,
+    val username: String? = null,
+    val serverKey: String? = null,
 )
 
 @Serializable

@@ -241,6 +241,20 @@ class UnifiedVodSourceRegistry {
         }
     }
 
+    /** Releases cached unified source entries under aggressive memory pressure. */
+    fun trimMemory(aggressive: Boolean = false) {
+        if (!aggressive) return
+        synchronized(lock) {
+            if (byDetailKey.isNotEmpty() || byRemoteKey.isNotEmpty()) {
+                byDetailKey.clear()
+                byRemoteKey.clear()
+            }
+        }
+    }
+
+    /** Redacted count of cached unified source groups for diagnostics. */
+    fun cacheStats(): Int = byDetailKey.size
+
     private fun remoteKey(item: VodItem): String = "${item.providerId}:${item.kind}:${item.remoteId}"
 
     private companion object {

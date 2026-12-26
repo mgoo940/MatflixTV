@@ -188,4 +188,25 @@ class MigrationTest {
             db.query("SELECT score FROM tmdb_score").use { c -> c.moveToFirst(); assertEquals(8.3, c.getDouble(0), 0.0) }
         }
     }
+
+    @Test fun v35ToV36AddsCatchUpLinkTable() {
+        helper.createDatabase(DB, 35).use { db ->
+            db.execSQL("INSERT INTO provider (id,name,type,url,username,password,streamFormat,epgOverrideUrls) VALUES (1,'p','XTREAM','http://x','u','pw','TS','')")
+            db.execSQL("INSERT INTO channel (id,providerId,categoryId,remoteId,name,hidden,streamUrl,archiveDays) VALUES (1,1,NULL,'r1','BBC One',0,'http://s/1',NULL)")
+            db.execSQL("INSERT INTO channel (id,providerId,categoryId,remoteId,name,hidden,streamUrl,archiveDays) VALUES (2,1,NULL,'r2','BBC One HD',0,'http://s/2',7)")
+        }
+        helper.runMigrationsAndValidate(DB, 36, true, AppDatabase.MIGRATION_35_36).use { db ->
+            db.execSQL("INSERT INTO catchup_link (channelId,providerId,donorChannelId,donorArchiveDays,confidence,updatedAt) VALUES (1,1,2,7,180,1000)")
+            db.query("SELECT donorChannelId, donorArchiveDays, confidence FROM catchup_link WHERE channelId = 1").use { c ->
+                c.moveToFirst()
+                assertEquals(2L, c.getLong(0))
+                assertEquals(7, c.getInt(1))
+                assertEquals(180, c.getInt(2))
+            }
+            db.query("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('index_catchup_link_providerId','index_catchup_link_donorChannelId')").use { c ->
+                assertEquals(2, c.count)
+            }
+        }
+    }
 }
+

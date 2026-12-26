@@ -6,6 +6,7 @@ import androidx.compose.ui.composed
 import com.matflixtv.app.ui.onSwipe
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import com.matflixtv.app.ui.effectiveArchiveDays
 import com.matflixtv.app.ui.hasCatchUp
 import androidx.compose.ui.res.stringResource
 import com.matflixtv.app.R
@@ -284,7 +285,7 @@ fun GuideGrid(
                                             scope.launch { state.list.scrollToItem(0); state.refocus() }
                                         }
                                         e.type == KeyEventType.KeyUp -> {
-                                            if (rightHold[0] == 1) vm.moveCursor(programmes[ch.id].orEmpty(), 1, style.windowMin, ch.archiveDays)
+                                            if (rightHold[0] == 1) vm.moveCursor(programmes[ch.id].orEmpty(), 1, style.windowMin, ch.effectiveArchiveDays)
                                             rightHold[0] = 0
                                         }
                                     }
@@ -318,8 +319,8 @@ fun GuideGrid(
                                 if (state.railOpen || merging != null) return@onSwipe
                                 state.focusIndex = i; vm.focused.value = ch
                                 val progs = programmes[ch.id].orEmpty()
-                                if (dx < 0) vm.moveCursor(progs, 1, style.windowMin, ch.archiveDays)
-                                else if (!vm.moveCursor(progs, -1, style.windowMin, ch.archiveDays)) {
+                                if (dx < 0) vm.moveCursor(progs, 1, style.windowMin, ch.effectiveArchiveDays)
+                                else if (!vm.moveCursor(progs, -1, style.windowMin, ch.effectiveArchiveDays)) {
                                     if (ch.hasCatchUp && !vm.inPast.value) vm.enterPast(ch, style.windowMin) else onLeftAtStart()
                                 }
                             })
@@ -376,7 +377,7 @@ private fun leftKey(e: androidx.compose.ui.input.key.KeyEvent, hold: IntArray, c
         e.type == KeyEventType.KeyDown && !repeat -> hold[0] = 1
         e.type == KeyEventType.KeyDown -> if (hold[0] == 1) { hold[0] = 2; if (swap) vm.enterPast(ch, windowMin) else onHold() }
         e.type == KeyEventType.KeyUp -> {
-            if (hold[0] == 1 && !vm.moveCursor(progs, -1, windowMin, ch.archiveDays)) {
+            if (hold[0] == 1 && !vm.moveCursor(progs, -1, windowMin, ch.effectiveArchiveDays)) {
                 if (ch.hasCatchUp && !vm.inPast.value && !swap) vm.enterPast(ch, windowMin) else openRail()
             }
             hold[0] = 0

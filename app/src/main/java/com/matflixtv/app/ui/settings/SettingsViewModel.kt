@@ -148,6 +148,8 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The playlist page Edit was opened from; Settings reopens it when it comes back. */
     var playlistToReopen: Long? = null
+    /** Set when the user clicks Reconnect account on an expired Stremio session dialog. */
+    var stremioReconnectProviderId: Long? = null
 
     /** Progress, then the result line, of "Update playlist now", per playlist. */
     val playlistUpdate = MutableStateFlow<Map<Long, String>>(emptyMap())
@@ -264,7 +266,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     val providerId: StateFlow<Long?> = c.providerRepository.activeProviderId
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private fun <T> perProvider(empty: T, f: (Long) -> Flow<T>): StateFlow<T> =
-        providerId.flatMapLatest { it?.let(f) ?: flowOf(empty) }.stateIn(viewModelScope, SharingStarted.Eagerly, empty)
+        providerId.flatMapLatest { it?.let(f) ?: flowOf(empty) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), empty)
     private fun launchFor(block: suspend (Long) -> Unit) {
         viewModelScope.launch { block(providerId.filterNotNull().first()) }
     }
@@ -419,6 +421,16 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun setMergeChannels(on: Boolean) = remergeAfter { it.copy(mergeChannels = on) }
     fun setMergeAcross(on: Boolean) = remergeAfter { it.copy(mergeAcross = on) }
     fun setMergeBy(by: com.matflixtv.app.data.settings.MergeBy) = remergeAfter { it.copy(mergeBy = by) } // decides which row is kept
+    fun setAutoLinkCatchUp(on: Boolean) = viewModelScope.launch {
+        c.settings.update { it.copy(autoLinkCatchUp = on) }
+        if (on) {
+            c.background.launch {
+                c.db.providerDao().liveIds().forEach { id ->
+                    runCatching { c.catchUpLinker.relink(id) }
+                }
+            }
+        }
+    }
     /** Merge options › Playlists: one playlist's own switch. */
     fun setPlaylistMerge(id: Long, on: Boolean) = viewModelScope.launch {
         c.db.providerDao().setMergeOn(id, on)

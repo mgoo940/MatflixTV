@@ -333,18 +333,24 @@ fun SendLogsPage(extraSecrets: List<String> = emptyList(), onClose: () -> Unit) 
         val s = withContext(Dispatchers.IO) {
             runCatching {
                 val addr = lanAddress() ?: return@runCatching null
-                val c = app?.container ?: return@runCatching null
+                val a = app ?: return@runCatching null
+                val c = a.container
                 val providers = c.db.providerDao().all()
                 val (prev, cur) = LogCollector.read(ctx)
                 val versionInfo = readAppVersionInfo(ctx)
+                val diagText = runCatching {
+                    com.matflixtv.app.data.support.formatPerformanceDiagnostics(
+                        com.matflixtv.app.data.support.collectPerformanceSnapshot(a, c),
+                    )
+                }.getOrDefault("")
                 val header = "Matflix TV ${versionInfo.versionName} (${versionInfo.versionCode})\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n" +
                     // Guide layout reports (multi-line names, email 11 Dec) depend on these.
                     ctx.resources.configuration.let { "Screen: ${it.screenWidthDp}x${it.screenHeightDp} dp, ${it.densityDpi} dpi, font ${it.fontScale}\n" } +
                     "Theme: ${c.settings.settings.first().theme}\nPlaylists: ${providers.size} ${providers.map { it.type }}\n" +
-                    installHistory(ctx) + "\n"
+                    installHistory(ctx) + diagText + "\n"
                 // Stalker passwords hold "serial\ndeviceId": each line is a secret.
                 val secrets = (providers.flatMap { listOfNotNull(it.username, it.password) } + extraSecrets).flatMap { it.lines() }
-                LogServer(addr, (header + scrubLog(prev + cur, secrets)).toByteArray()).also {
+                LogServer(addr, scrubLog(header + prev + cur, secrets).toByteArray()).also {
                     server = it // set at once so closing the page mid-build still stops it
                     qr = qrImage(it.url)
                 }

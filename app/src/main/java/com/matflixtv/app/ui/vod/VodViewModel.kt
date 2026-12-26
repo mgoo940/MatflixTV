@@ -1065,33 +1065,65 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private var learn: kotlinx.coroutines.Job? = null
     /** #71: the link playing and where its intro is. */
     val intro = MutableStateFlow<Pair<String, LongRange>?>(null)
+    /** Genuine credits/outro start timestamp in ms for the currently playing episode (Plex/Jellyfin/Emby). */
+    val creditsStart = MutableStateFlow<Pair<String, Long>?>(null)
     private var introJob: kotlinx.coroutines.Job? = null
-    /** The episode started last: its link, series and remoteId. */
-    private var playing: Triple<String, VodItem, String>? = null
+    /** Active series episode playback metadata, including selected source for source-preserving Next Episode transitions. */
+    private data class PlayingEpisode(
+        val url: String,
+        val item: VodItem,
+        val episodeRemoteId: String,
+        val preferredProviderId: Long?,
+        val preferredSourceItemId: Long?,
+        val preferredIsStremio: Boolean,
+    )
+    private var playing: PlayingEpisode? = null
+    /** Prevents duplicate transitions if the user presses Play Next Episode right as STATE_ENDED fires. */
+    private var transitionedFromUrl: String? = null
 
-    /** #71: the episode at [url] ended: starts the one after it and returns (series, episode); null = off, the last one, or not an episode. */
-    /** [pressed]: the Next episode button, which works with Auto-play off too. */
+    /**
+     * Starts the next episode after [url] (including across seasons) and returns `(series, nextEpisode)`.
+     * Preserves the user's selected playback source where the next episode is available, falling back cleanly
+     * when that source does not have the next episode. Always uses the next episode's own stream URL and
+     * runs full parental-control checks via [play].
+     */
     fun playNext(url: String, pressed: Boolean = false): Pair<VodItem, com.matflixtv.app.data.model.Episode>? {
+        if (transitionedFromUrl == url) return null
         if (!pressed && (!autoplayNext.value || url == stayedOn)) return null
-        val (_, item, id) = playing?.takeIf { it.first == url } ?: return null
+        val current = playing?.takeIf { it.url == url } ?: return null
         val next = nextAfter(url) ?: return null
+        transitionedFromUrl = url
         stayedOn = null
-        c.watchProgress.save() // the one that ended counts as watched before the player moves on
-        val nextEpSrc = activeEpisodeSourcesFor(item, next)
-        val nextSourceItem = nextEpSrc?.iptvChoices?.firstOrNull()?.sourceItem ?: nextEpSrc?.stremioChoice?.sourceItem
-        play(next.streamUrl, item, next.remoteId, sourceProviderId = nextSourceItem?.providerId, sourceItem = nextSourceItem)
-        return item to next
+        // Mark the finished episode watched immediately so Continue Watching advances cleanly to the next episode.
+        c.watchProgress.save(forceCompleted = pressed)
+        val selection = selectNextEpisodePlayback(
+            nextEpisode = next,
+            availableSources = activeEpisodeSourcesFor(current.item, next),
+            preferredProviderId = current.preferredProviderId,
+            preferredSourceItemId = current.preferredSourceItemId,
+            preferredIsStremio = current.preferredIsStremio,
+        )
+        play(
+            url = selection.streamUrl,
+            item = current.item,
+            episode = next.remoteId,
+            sourceProviderId = selection.sourceProviderId,
+            sourceItem = selection.sourceItem,
+        )
+        return current.item to next
     }
 
     /** The episode after the one playing from [url]; null = the last one, or not an episode. */
-    fun nextAfter(url: String?): com.matflixtv.app.data.model.Episode? = playing?.takeIf { it.first == url }
-        ?.let { (_, item, id) -> com.matflixtv.app.player.episodeAfter(details.value[item.detailKey]?.episodes.orEmpty(), id) }
+    fun nextAfter(url: String?): com.matflixtv.app.data.model.Episode? = playing?.takeIf { it.url == url }
+        ?.let { cur -> com.matflixtv.app.player.episodeAfter(details.value[cur.item.detailKey]?.episodes.orEmpty(), cur.episodeRemoteId) }
 
-    /** Back on the Next episode button: this episode ends without starting the next. */
+    /** Back on the Play Next Episode button: dismisses the prompt and prevents auto-advance for this episode. */
     fun stayOn(url: String) { stayedOn = url }
     private var stayedOn: String? = null
 
     val autoplayNext = c.settings.settings.map { it.autoplayNext }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val nextEpisodeThresholdSec = c.settings.settings.map { it.nextEpisodeThresholdSec }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.matflixtv.app.data.settings.AppSettings().nextEpisodeThresholdSec)
 
     /**
      * Plays [url] from [startMs]; for [item] (the movie, or the series [episode] belongs to: its remoteId) remembers
@@ -1139,8 +1171,24 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (!c.parental.allow(true, unlockKey, Long.MAX_VALUE, ask = true)) return@launch
             }
             val real = if (isStremioUrl && p != null) {
-                runCatching { (source(p) as? com.matflixtv.app.data.source.StremioSource)?.stream(url) }.getOrNull()
-                    ?: return@launch run { android.widget.Toast.makeText(app, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show() }
+                val authKey = p.password.orEmpty()
+                if (c.stremioSession.isInvalidated(p.id, authKey)) {
+                    c.stremioSession.notifyAlreadyInvalidated(p.id, p.name, authKey, userInitiated = true)
+                    return@launch
+                }
+                val resolved = try {
+                    (source(p) as? com.matflixtv.app.data.source.StremioSource)?.stream(url)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (c.stremioSession.reportError(p.id, p.name, authKey, e, userInitiated = true)) {
+                        return@launch
+                    }
+                    null
+                }
+                resolved ?: return@launch run {
+                    android.widget.Toast.makeText(app, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show()
+                }
             } else url
             if (external != null) {
                 val link = if (com.matflixtv.app.data.source.isStalkerLink(real)) runCatching { c.stalkerLinks.resolve(real) }.getOrNull() else real
@@ -1155,7 +1203,17 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             val subs = if (p?.type == com.matflixtv.app.data.db.ProviderType.PLEX && subTarget != null)
                 runCatching { source(p).subtitles(sourceEpisodeId.ifEmpty { subTarget.remoteId }) }.getOrDefault(emptyList()) else emptyList()
             val persistedItem = item?.let { ensurePersisted(it) }
-            startPlay(p, real, persistedItem, episode, startMs, subs + onlineSubs(persistedItem, episode), sourceEpisodeRemoteId = sourceEpisodeId)
+            startPlay(
+                p = p,
+                url = real,
+                item = persistedItem,
+                episode = episode,
+                startMs = startMs,
+                subs = subs + onlineSubs(persistedItem, episode),
+                sourceEpisodeRemoteId = sourceEpisodeId,
+                selectedSourceItem = effectiveSourceItem,
+                wasStremio = isStremioUrl || p?.type == ProviderType.STREMIO,
+            )
         }
     }
 
@@ -1239,7 +1297,19 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             ?: providerOf(item)
             ?: provider.value
             ?: return emptyList()
-        return runCatching { (source(p) as? com.matflixtv.app.data.source.StremioSource)?.streams(url) }.getOrNull().orEmpty()
+        val authKey = p.password.orEmpty()
+        if (c.stremioSession.isInvalidated(p.id, authKey)) {
+            c.stremioSession.notifyAlreadyInvalidated(p.id, p.name, authKey, userInitiated = true)
+            return emptyList()
+        }
+        return try {
+            (source(p) as? com.matflixtv.app.data.source.StremioSource)?.streams(url).orEmpty()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            c.stremioSession.reportError(p.id, p.name, authKey, e, userInitiated = true)
+            emptyList()
+        }
     }
 
     val parentalOn: StateFlow<Boolean> = c.settings.settings.map { it.parentalOn }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -1251,20 +1321,45 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { if (on || c.parental.askPin()) c.db.categoryDao().setParentalLock(cat.id, on) }
     }
 
-    private fun startPlay(p: ProviderEntity?, url: String, item: VodItem?, episode: String, startMs: Long,
-                          subs: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(),
-                          sourceEpisodeRemoteId: String = episode) {
+    private fun startPlay(
+        p: ProviderEntity?,
+        url: String,
+        item: VodItem?,
+        episode: String,
+        startMs: Long,
+        subs: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(),
+        sourceEpisodeRemoteId: String = episode,
+        selectedSourceItem: VodItem? = null,
+        wasStremio: Boolean = false,
+    ) {
         player.play(url, p?.userAgent, p?.login(), vod = true, startMs = startMs, subtitles = subs,
             parallel = p?.type == com.matflixtv.app.data.db.ProviderType.PLEX || p?.type == com.matflixtv.app.data.db.ProviderType.JELLYFIN || p?.type == com.matflixtv.app.data.db.ProviderType.EMBY)
         learn?.cancel()
         introJob?.cancel()
         intro.value = null
-        val introId = sourceEpisodeRemoteId.ifEmpty { episode }
-        if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && introId.isNotEmpty()) introJob = viewModelScope.launch {
-            runCatching { source(p).intro(introId) }.onFailure { Log.i("MatflixVod", "No intro markers: $it") }.getOrNull()?.let { intro.value = url to it }
+        creditsStart.value = null
+        val markerId = sourceEpisodeRemoteId.ifEmpty { episode }
+        if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && markerId.isNotEmpty()) introJob = viewModelScope.launch {
+            runCatching { source(p).episodeMarkers(markerId) }
+                .onFailure { Log.i("MatflixVod", "No episode markers: $it") }
+                .getOrNull()
+                ?.let { markers ->
+                    markers.intro?.let { intro.value = url to it }
+                    markers.creditsStartMs?.let { creditsStart.value = url to it }
+                }
         }
         stayedOn = null
-        playing = item?.takeIf { it.kind == Kind.SERIES }?.let { Triple(url, it, episode) }
+        transitionedFromUrl = null
+        playing = item?.takeIf { it.kind == Kind.SERIES && episode.isNotEmpty() }?.let {
+            PlayingEpisode(
+                url = url,
+                item = it,
+                episodeRemoteId = episode,
+                preferredProviderId = p?.id ?: selectedSourceItem?.providerId,
+                preferredSourceItemId = selectedSourceItem?.id,
+                preferredIsStremio = wasStremio,
+            )
+        }
         if (item == null) return
         // Anchor Watch Progress and Continue Watching to the primary unified item so switching sources stays unified.
         val progressProviderId = item.providerId.takeIf { it > 0L } ?: p?.id
@@ -1288,5 +1383,56 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         const val TRENDING_ID = -4L
         /** Automatic library: genre g is the pseudo-category GENRE_BASE - g. */
         const val GENRE_BASE = -100L
+    }
+}
+
+/** Resolved playback target for transitioning to the next episode while preserving source preference. */
+internal data class NextEpisodeSelection(
+    val streamUrl: String,
+    val sourceProviderId: Long?,
+    val sourceItem: VodItem?,
+)
+
+/**
+ * Selects the playback source for [nextEpisode], preserving the user's currently selected source
+ * (Stremio account, specific IPTV quality variant, or media server) when that source offers
+ * [nextEpisode], and falling back cleanly when it does not.
+ */
+internal fun selectNextEpisodePlayback(
+    nextEpisode: com.matflixtv.app.data.model.Episode,
+    availableSources: com.matflixtv.app.data.search.UnifiedEpisodeSources?,
+    preferredProviderId: Long?,
+    preferredSourceItemId: Long?,
+    preferredIsStremio: Boolean,
+): NextEpisodeSelection {
+    if (availableSources == null) {
+        return NextEpisodeSelection(
+            streamUrl = nextEpisode.streamUrl,
+            sourceProviderId = preferredProviderId,
+            sourceItem = null,
+        )
+    }
+    val chosen = if (preferredIsStremio) {
+        availableSources.stremioChoice?.takeIf { preferredProviderId == null || it.sourceItem.providerId == preferredProviderId }
+            ?: availableSources.stremioChoice
+            ?: availableSources.iptvChoices.firstOrNull()
+    } else {
+        availableSources.iptvChoices.firstOrNull { preferredSourceItemId != null && it.sourceItem.id == preferredSourceItemId }
+            ?: availableSources.iptvChoices.firstOrNull { preferredProviderId != null && it.sourceItem.providerId == preferredProviderId }
+            ?: availableSources.iptvChoices.firstOrNull()
+            ?: availableSources.stremioChoice
+    }
+    return if (chosen != null) {
+        NextEpisodeSelection(
+            streamUrl = chosen.episode.streamUrl,
+            sourceProviderId = chosen.sourceItem.providerId,
+            sourceItem = chosen.sourceItem,
+        )
+    } else {
+        NextEpisodeSelection(
+            streamUrl = nextEpisode.streamUrl,
+            sourceProviderId = preferredProviderId,
+            sourceItem = null,
+        )
     }
 }

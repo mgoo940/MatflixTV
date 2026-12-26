@@ -678,6 +678,28 @@ class HomeEpgArtworkRepository(
         return fresh
     }
 
+    /** Trims in-memory artwork lookup caches under memory pressure. */
+    fun trimMemory(aggressive: Boolean = false) {
+        synchronized(jsonCacheLock) { jsonCache.clear() }
+        failedImageUrls.clear()
+        rejectedLandscapeUrls.clear()
+        if (aggressive) {
+            synchronized(cacheLock) { resolutionCache.clear() }
+            aspectCache.clear()
+            synchronized(addonsLock) {
+                cachedExtraAddons = null
+                extraAddonsFetchedAt = 0L
+            }
+        }
+    }
+
+    /** Redacted cache entry counts for diagnostics: (resolutions, jsonEntries, aspectEntries). */
+    fun cacheStats(): Triple<Int, Int, Int> {
+        val resCount = synchronized(cacheLock) { resolutionCache.size }
+        val jsonCount = synchronized(jsonCacheLock) { jsonCache.size }
+        return Triple(resCount, jsonCount, aspectCache.size)
+    }
+
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
 

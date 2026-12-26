@@ -102,6 +102,10 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
             stage(GuideStage.MATCHING, "", 0, 0, started)
             val m = c.epgMatcher.rematch(p.id, mode)
             Log.i(EpgImporter.TAG, "Provider ${p.id}: ${m.matched} matched (${m.borrowed} borrowed), ${m.unmatched} unmatched in ${System.currentTimeMillis() - t} ms")
+            if (settings.autoLinkCatchUp) {
+                runCatching { c.catchUpLinker.relink(p.id) }
+                    .onFailure { if (it is CancellationException) throw it; Log.w(EpgImporter.TAG, "Catch-up relink failed for provider ${p.id}", it) }
+            }
         }
         runCatching { c.recordRules.apply() }.onFailure { if (it is CancellationException) throw it; Log.w(EpgImporter.TAG, "recording rules failed", it) }
         val again = if (overdueOnly) retryOverdue(failed, runAttemptCount) else shouldRetry(attempted, failed)
@@ -132,6 +136,8 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
 
         private val running = kotlinx.coroutines.sync.Mutex()
         private var lastDays: Pair<Int, Int>? = null // under [running]
+
+        internal fun isBusy(): Boolean = running.isLocked
 
         /** A dead feed among good ones waits for the next period instead of re-importing every source. */
         fun shouldRetry(attempted: Int, failed: Int) = attempted > 0 && failed == attempted

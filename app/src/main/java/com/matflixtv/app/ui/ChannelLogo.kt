@@ -61,7 +61,12 @@ val LocalLogoScale = androidx.compose.runtime.staticCompositionLocalOf { 1f }
 
 /** Playback › Catch-up; off hides every catch-up control (clock icons, past programmes, Restart, held Left). */
 var catchUpOn by androidx.compose.runtime.mutableStateOf(true)
-val com.matflixtv.app.data.db.ChannelEntity.hasCatchUp get() = catchUpOn && archiveDays != null
+/** Channels › Automatically link catch-up sources: cached map of channelId -> linked donor archiveDays (empty when off). */
+var linkedCatchUpDays by androidx.compose.runtime.mutableStateOf<Map<Long, Int>>(emptyMap())
+/** Native provider archive days when available, else linked donor archive days when automatic linking is enabled. */
+val com.matflixtv.app.data.db.ChannelEntity.effectiveArchiveDays: Int?
+    get() = archiveDays?.takeIf { it > 0 } ?: linkedCatchUpDays[id]?.takeIf { it > 0 }
+val com.matflixtv.app.data.db.ChannelEntity.hasCatchUp get() = catchUpOn && effectiveArchiveDays != null
 
 /** A header's logo, [width] x [height] at the Medium size; [maxScale]: how much bigger its header has room for. */
 @Composable

@@ -90,10 +90,18 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
     val s by vm.settings.collectAsState()
     // Back from Edit playlist (Settings left composition meanwhile): reopen that playlist's page.
     val editedPlaylist = remember { vm.playlistToReopen.also { vm.playlistToReopen = null } }
+    // Reconnect account from an expired Stremio session dialog: open Media Servers -> Stremio directly.
+    val stremioReconnectId = remember { vm.stremioReconnectProviderId.also { vm.stremioReconnectProviderId = null } }
     // A media server's playlist is edited from (and reopens under) its Media servers page; it isn't listed in Playlists.
-    val editedServer = remember { vm.providers.value.firstOrNull { it.id == editedPlaylist }?.type?.takeIf { it in SERVER_TYPES } }
+    val editedServer = remember {
+        if (stremioReconnectId != null) com.matflixtv.app.data.db.ProviderType.STREMIO
+        else vm.providers.value.firstOrNull { it.id == editedPlaylist }?.type?.takeIf { it in SERVER_TYPES }
+    }
+    LaunchedEffect(stremioReconnectId) {
+        if (stremioReconnectId != null) vm.stremio.startReconnect(stremioReconnectId)
+    }
     val visibleGroups = remember(s.theme.hasHome) { settingsGroups(s.theme.hasHome) }
-    var group by remember { mutableStateOf(if (editedPlaylist != null) SettingsGroup.PLAYLISTS else initialGroup) }
+    var group by remember { mutableStateOf(if (editedPlaylist != null || stremioReconnectId != null) SettingsGroup.PLAYLISTS else initialGroup) }
     val activeGroup = if (group in visibleGroups) group else SettingsGroup.PLAYLISTS
     LaunchedEffect(s.theme.hasHome) {
         if (!s.theme.hasHome && group == SettingsGroup.HOME) group = SettingsGroup.PLAYLISTS
@@ -384,6 +392,14 @@ fun SettingsScreen(vm: SettingsViewModel, onAddPlaylist: () -> Unit, onEditPlayl
                         if (s.vodAutoLibrary) SwitchRow(stringResource(R.string.set_b_auto_library_all), stringResource(R.string.set_b_auto_library_all_expl), s.vodAutoLibraryAll) { on -> vm.update { it.copy(vodAutoLibraryAll = on) } }
                         SettingsHeading(R.string.set_h_vod_playing)
                         SwitchRow(stringResource(R.string.set_b_autoplay_next), stringResource(R.string.set_b_autoplay_next_expl), s.autoplayNext) { on -> vm.update { it.copy(autoplayNext = on) } }
+                        ChoiceRow(
+                            stringResource(R.string.set_b_next_episode_timing),
+                            stringResource(R.string.set_b_next_episode_timing_expl),
+                            com.matflixtv.app.data.settings.NEXT_EPISODE_THRESHOLDS,
+                            s.nextEpisodeThresholdSec,
+                            { stringResource(R.string.set_b_next_episode_timing_s, it) },
+                            default = AppSettings().nextEpisodeThresholdSec,
+                        ) { sec -> vm.update { it.copy(nextEpisodeThresholdSec = sec) } }
                         SwitchRow(stringResource(R.string.set_b_external_player), stringResource(R.string.set_b_external_player_expl), s.externalPlayer) { on -> vm.update { it.copy(externalPlayer = on) } }
                         // User, 21 Dec: TMDB is a page of Movies & Series, not a group of its own.
                         SettingsHeading(R.string.set_h_vod_tmdb)

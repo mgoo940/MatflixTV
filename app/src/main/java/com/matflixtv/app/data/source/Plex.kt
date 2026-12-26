@@ -224,12 +224,20 @@ class PlexSource(
         }
     }
 
-    /** Plex's own intro marker, else the file's chapter named as one (a shared server often has no markers). */
-    override suspend fun intro(id: String): LongRange? {
-        val item = get(url("/library/metadata/$id", "includeMarkers" to "1", "includeChapters" to "1")).items.firstOrNull() ?: return null
+    /** Plex's own intro and credits markers, falling back to an intro chapter when no intro marker exists. */
+    override suspend fun episodeMarkers(id: String): EpisodeMarkers {
+        val item = get(url("/library/metadata/$id", "includeMarkers" to "1", "includeChapters" to "1")).items.firstOrNull()
+            ?: return EpisodeMarkers()
         Log.i("MatflixVod", "Plex markers: ${item.markers.map { it.type }}, chapters: ${item.chapters.map { it.tag }}")
-        return item.markers.firstOrNull { it.type == "intro" && it.end > it.start }?.let { it.start..it.end } ?: chapterIntro(item.chapters)
+        val intro = item.markers.firstOrNull { it.type == "intro" && it.end > it.start }?.let { it.start..it.end }
+            ?: chapterIntro(item.chapters)
+        val creditsStart = item.markers
+            .firstOrNull { it.type.equals("credits", ignoreCase = true) && it.start > 0L }
+            ?.start
+        return EpisodeMarkers(intro = intro, creditsStartMs = creditsStart)
     }
+
+    override suspend fun intro(id: String): LongRange? = episodeMarkers(id).intro
 
     /** #47: Plex lists a sidecar .srt/.ass/.vtt as a subtitle stream (type 3) with its own key; embedded ones have none. */
     override suspend fun subtitles(id: String) = get(url("/library/metadata/$id")).items.firstOrNull()?.media?.firstOrNull()?.parts?.firstOrNull()

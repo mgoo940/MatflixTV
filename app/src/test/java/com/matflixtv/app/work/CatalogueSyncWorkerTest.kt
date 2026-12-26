@@ -1,12 +1,34 @@
 package com.matflixtv.app.work
 
+import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.db.ProviderType
+import com.matflixtv.app.data.model.StreamFormat
 import com.matflixtv.app.data.settings.AppSettings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CatalogueSyncWorkerTest {
+    private fun provider(
+        id: Long,
+        type: ProviderType,
+        enabled: Boolean = true,
+        lastSync: Long? = null,
+    ) = ProviderEntity(
+        id = id,
+        name = "P$id",
+        type = type,
+        url = "https://example.com/$id",
+        username = null,
+        password = null,
+        userAgent = null,
+        streamFormat = StreamFormat.TS,
+        epgOverrideUrls = emptyList(),
+        lastSync = lastSync,
+        enabled = enabled,
+    )
+
     @Test fun mediaServerRefreshOnStartDefaultsOffAndAppliesOnlyToMediaServersOnLaunch() {
         assertFalse(AppSettings().mediaServerUpdateOnStart)
 
@@ -27,4 +49,49 @@ class CatalogueSyncWorkerTest {
             assertFalse("$type should not be a media server", type.mediaServer)
         }
     }
+
+    @Test fun providersDueForSyncReturnsEmptyWhenNothingDueSoNoForegroundServiceStarts() {
+        val now = 1_000_000_000L
+        val recent = now - 60_000L // synced 1 minute ago
+        val providers = listOf(
+            provider(1L, ProviderType.XTREAM, enabled = true, lastSync = recent),
+            provider(2L, ProviderType.STREMIO, enabled = true, lastSync = recent),
+            provider(3L, ProviderType.PLEX, enabled = false, lastSync = null),
+        )
+        val due = CatalogueSyncWorker.providersDueForSync(
+            providers = providers,
+            isLaunch = false,
+            mediaServerUpdateOnStart = false,
+            playlistUpdateHours = 24,
+            serverUpdateHours = 24,
+            nowMs = now,
+            isSyncing = { false },
+        )
+        assertTrue("No providers due -> worker must skip setForeground", due.isEmpty())
+    }
+
+    @Test fun providersDueForSyncSkipsSyncingAndAuthInvalidatedProvidersAndIncludesStaleOrLaunchForced() {
+        val now = 1_000_000_000L
+        val recent = now - 60_000L
+        val stale = now - 25 * 3_600_000L
+        val xtreamStale = provider(1L, ProviderType.XTREAM, lastSync = stale)
+        val xtreamSyncing = provider(2L, ProviderType.XTREAM, lastSync = stale)
+        val stremioExpired = provider(3L, ProviderType.STREMIO, lastSync = stale)
+        val plexRecent = provider(4L, ProviderType.PLEX, lastSync = recent)
+
+        val due = CatalogueSyncWorker.providersDueForSync(
+            providers = listOf(xtreamStale, xtreamSyncing, stremioExpired, plexRecent),
+            isLaunch = true,
+            mediaServerUpdateOnStart = true,
+            playlistUpdateHours = 24,
+            serverUpdateHours = 24,
+            nowMs = now,
+            isSyncing = { it == 2L },
+            isAuthInvalidated = { it.id == 3L },
+        )
+        assertEquals(listOf(1L, 4L), due.map { it.provider.id })
+        assertFalse(due.first { it.provider.id == 1L }.forceOnLaunch)
+        assertTrue(due.first { it.provider.id == 4L }.forceOnLaunch)
+    }
 }
+

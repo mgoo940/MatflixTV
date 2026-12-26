@@ -18,15 +18,38 @@ internal class MovableSurface {
     private val control = SurfaceControl.Builder().setName("matflixtv video").setBufferSize(0, 0).build()
     val surface = Surface(control)
     private var target: SurfaceView? = null
+    private var activeCallback: SurfaceHolder.Callback? = null
 
     fun moveTo(view: SurfaceView) {
+        if (target === view && activeCallback != null) {
+            if (view.holder.surface?.isValid == true) place(view, view.holder.surfaceFrame.width(), view.holder.surfaceFrame.height())
+            return
+        }
+        detachCallback()
         target = view
-        view.holder.addCallback(object : SurfaceHolder.Callback {
+        val cb = object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) { if (target === view) place(view, width, height) }
-            override fun surfaceDestroyed(holder: SurfaceHolder) { if (target === view) place(null, 0, 0) else holder.removeCallback(this) }
-        })
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                if (target === view) place(null, 0, 0)
+                else {
+                    holder.removeCallback(this)
+                    if (activeCallback === this) activeCallback = null
+                }
+            }
+        }
+        activeCallback = cb
+        view.holder.addCallback(cb)
         if (view.holder.surface?.isValid == true) place(view, view.holder.surfaceFrame.width(), view.holder.surfaceFrame.height())
+    }
+
+    private fun detachCallback() {
+        val prevView = target
+        val prevCb = activeCallback
+        if (prevView != null && prevCb != null) {
+            runCatching { prevView.holder.removeCallback(prevCb) }
+        }
+        activeCallback = null
     }
 
     private fun place(view: SurfaceView?, width: Int, height: Int) {
@@ -34,7 +57,7 @@ internal class MovableSurface {
         SurfaceControl.Transaction().use { it.reparent(control, view?.surfaceControl).setBufferSize(control, width, height).setVisibility(control, view != null).apply() }
     }
 
-    fun release() { target = null; surface.release(); control.release() }
+    fun release() { detachCallback(); target = null; surface.release(); control.release() }
 
     companion object {
         val needed: Boolean by lazy {

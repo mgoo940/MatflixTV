@@ -2,6 +2,7 @@ package com.matflixtv.app.ui.live
 
 import java.util.Locale
 import com.matflixtv.app.data.repo.RailEntry
+import com.matflixtv.app.ui.effectiveArchiveDays
 
 private val NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
 private val QUALITY_TOKENS = setOf("hd", "fhd", "uhd", "4k", "sd", "hevc", "raw")
@@ -215,8 +216,8 @@ internal fun resolveChannelGuideEntry(
     if (isRecent) {
         entries.firstOrNull { it == RailEntry.Recent }?.let { return it }
     }
-    // Fallback 5: Catch-up if the channel has catch-up archive and Catch-up is visible.
-    if (channel.archiveDays != null) {
+    // Fallback 5: Catch-up if the channel has catch-up archive (native or linked) and Catch-up is visible.
+    if (channel.effectiveArchiveDays != null) {
         entries.firstOrNull { it == RailEntry.CatchUp }?.let { return it }
     }
     return null

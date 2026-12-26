@@ -394,6 +394,16 @@ class VodPosterFallbackRepository(
         failedImageUrls.clear()
     }
 
+    /** Trims transient caches under memory pressure; clears resolved cache when [aggressive] is true. */
+    fun trimMemory(aggressive: Boolean = false) {
+        transientMisses.clear()
+        failedImageUrls.clear()
+        if (aggressive) cache.clear()
+    }
+
+    /** Redacted cache entry counts for diagnostics: (resolved, transientMisses, failedUrls). */
+    fun cacheStats(): Triple<Int, Int, Int> = Triple(cache.size, transientMisses.size, failedImageUrls.size)
+
     companion object {
         private const val TAG = "VodPosterFallback"
         private const val MAX_CONCURRENT_REQUESTS = 4

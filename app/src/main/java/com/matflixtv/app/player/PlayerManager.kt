@@ -51,6 +51,37 @@ internal fun delayedPositionUs(positionUs: Long, delayMs: Int): Long =
     if (positionUs == androidx.media3.exoplayer.audio.AudioSink.CURRENT_POSITION_NOT_SET) positionUs else positionUs + delayMs * 1000L
 
 /**
+ * Live preview loading state keyed by playback [generation] so delayed loading overlays in
+ * Home and TV Guide preview windows clear instantaneously on first video frame, audio-only radio
+ * detection, terminal stream error, stop, or rapid channel switches without flashing during
+ * preview-to-fullscreen transitions.
+ */
+data class PreviewLoadState(
+    val generation: Long = 0L,
+    val url: String? = null,
+    val active: Boolean = false,
+    val firstFrameRendered: Boolean = false,
+    val isRadio: Boolean = false,
+    val failed: Boolean = false,
+)
+
+/** Redacted runtime diagnostics snapshot for the shared player (never contains URLs or credentials). */
+data class PlayerDiagnostics(
+    val active: Boolean,
+    val vod: Boolean,
+    val playbackState: String,
+    val videoDecoder: String?,
+    val audioDecoder: String?,
+    val movableSurface: Boolean,
+    val shifting: Boolean,
+    val timeshiftMinutes: Int,
+    val timeshiftLowStorage: Boolean,
+    val live4kRestricted: Boolean,
+    val bufferSeconds: Int,
+    val shiftDirBytes: Long,
+)
+
+/**
  * #53 Buffer before playing, in seconds: (start, after a stall) in ms. Default (0): 1 s before the first picture, as newer
  * Media3 has it (its old 2.5 s made every zap and guide preview wait about a second more), and 2 s after a stall: live TV takes
  * as long as that to send it, and full screen's fresh decoder (#169) counts as a stall, so the old 5 s kept the picture still.
@@ -206,6 +237,10 @@ class PlayerManager(private val context: Context) {
     /** Loading (a new stream starting or a rebuffer): full screen shows a spinner instead of a bare black screen. */
     val buffering: StateFlow<Boolean> = _buffering
 
+    private val _previewLoadState = MutableStateFlow(PreviewLoadState())
+    /** Live preview load lifecycle keyed by [loadGen]; untouched across preview <-> fullscreen surface moves. */
+    val previewLoadState: StateFlow<PreviewLoadState> = _previewLoadState
+
     private val _formats = MutableStateFlow(StreamFormats.UNKNOWN)
     /** The selected video/audio formats of the stream playing now; all-null after [play] of a new URL and [stop]. */
     val formats: StateFlow<StreamFormats> = _formats
@@ -215,6 +250,7 @@ class PlayerManager(private val context: Context) {
             ?.let { g -> (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let { g.getTrackFormat(it) } }
         val v = selected(C.TRACK_TYPE_VIDEO)
         val a = selected(C.TRACK_TYPE_AUDIO)
+        val hasAnyVideoTrack = player.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
         val sizeH = player.videoSize.height.takeIf { it > 0 && v != null } // the old stream's size lingers until the new one decodes
         val sizeW = player.videoSize.width.takeIf { it > 0 && v != null }
         val f = StreamFormats(
@@ -224,6 +260,14 @@ class PlayerManager(private val context: Context) {
             measuredFrameRate = measuredFps.takeIf { v != null },
             width = sizeW ?: v?.width?.takeIf { it != Format.NO_VALUE },
         )
+        // Only treat a stream as audio-only radio when it declares no video track at all and has audio;
+        // video channels whose audio starts before the first video frame must keep waiting for onRenderedFirstFrame().
+        if (!vod && !hasAnyVideoTrack && a != null) {
+            val cur = _previewLoadState.value
+            if (cur.active && cur.generation == loadGen && !cur.isRadio) {
+                _previewLoadState.value = cur.copy(isRadio = true)
+            }
+        }
         // Every track the stream offers and whether this box can decode it: shows why a stream starts audio-only.
         if (f != _formats.value) Log.i(TAG, "formats $f ${a?.sampleMimeType} stream par ${v?.pixelWidthHeightRatio} ${tail(url)} tracks " +
             player.currentTracks.groups.filter { it.type != C.TRACK_TYPE_TEXT }.joinToString { g -> g.getTrackFormat(0).let {
@@ -314,6 +358,10 @@ class PlayerManager(private val context: Context) {
                 firstFrameRendered = true
                 firstFrameClock.reset()
                 startupDecoderClock.reset()
+                val cur = _previewLoadState.value
+                if (cur.active && cur.generation == loadGen && (!cur.firstFrameRendered || cur.failed)) {
+                    _previewLoadState.value = cur.copy(firstFrameRendered = true, failed = false)
+                }
                 if (attachedAt > 0) Log.i(TAG, "first frame ${android.os.SystemClock.elapsedRealtime() - attachedAt} ms after attach")
                 attachedAt = 0
             }
@@ -440,7 +488,13 @@ class PlayerManager(private val context: Context) {
         if (waiting) { if (waitForConnection(error)) return; waiting = false } // connected again but refused: the usual retries
         // #234: a dead source won't come back on a retry; a merged channel moves on at once.
         if (causes.any { it is RepeatingStreamException } && giveUp?.invoke() == true) { retries = 0; return }
-        if (!scheduleRetry() && giveUp?.invoke() != true && !waitForConnection(error)) _errors.tryEmit(error)
+        if (!scheduleRetry() && giveUp?.invoke() != true && !waitForConnection(error)) {
+            val cur = _previewLoadState.value
+            if (cur.active && cur.generation == loadGen) {
+                _previewLoadState.value = cur.copy(failed = true)
+            }
+            _errors.tryEmit(error)
+        }
     }
 
     /** How a .ts link whose server sends no TS is played instead. */
@@ -635,6 +689,12 @@ class PlayerManager(private val context: Context) {
         if (guarded && guard?.invoke { play(url, userAgent, login, vod, drm, guarded = false, startMs) } == true) return
         loadGen++
         live4kNotified = false
+        _timeshiftLowStorage.value = false
+        _previewLoadState.value = if (!vod) {
+            PreviewLoadState(generation = loadGen, url = url, active = true, firstFrameRendered = false, isRadio = false, failed = false)
+        } else {
+            PreviewLoadState(generation = loadGen, url = null, active = false)
+        }
         resetCatchUpSession(clearConfig = vod)
         startAt = startMs
         handler.removeCallbacks(retry)
@@ -858,7 +918,12 @@ class PlayerManager(private val context: Context) {
         val allowLocalTimeshift = !vod && !localTimeshiftDisabled && !providerCatchUpMode && (shiftTs || liveHls) && timeshiftMinutes > 0 && !shiftBroken
         val keepBytes = if (allowLocalTimeshift) shiftRoom() else 0L
         if (!vod && localTimeshiftDisabled && !providerCatchUpMode && timeshiftMinutes > 0) Log.i(TAG, "live pause: disabled on 4K live channel ${tail(url)}")
-        if (allowLocalTimeshift && keepBytes == 0L) Log.i(TAG, "live pause: not enough free storage")
+        if (allowLocalTimeshift && keepBytes == 0L) {
+            Log.i(TAG, "live pause: not enough free storage")
+            _timeshiftLowStorage.value = true
+        } else if (keepBytes > 0L) {
+            _timeshiftLowStorage.value = false
+        }
         val upstream = when {
             keepBytes > 0 && liveHls -> {
                 val meter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(context)
@@ -937,6 +1002,9 @@ class PlayerManager(private val context: Context) {
     internal val inProviderCatchUpPlayback: Boolean get() = catchUpActive
     /** Storage failed while saving this stream: it plays without a buffer until another one is asked for. */
     private var shiftBroken = false
+    private val _timeshiftLowStorage = MutableStateFlow(false)
+    /** True when live pause is enabled for this non-4K channel but low free storage prevented local timeshift buffering. */
+    val timeshiftLowStorage: StateFlow<Boolean> = _timeshiftLowStorage
     /** Local timeshift is disabled for the current 4K live channel without mutating [timeshiftMinutes]. */
     private var localTimeshiftDisabled = false
     private var live4kNotified = false
@@ -978,7 +1046,44 @@ class PlayerManager(private val context: Context) {
 
     private fun newShiftFiles(): ShiftFiles = when (val p = shiftPlace) {
         is ShiftPlace.Smb -> SmbShiftFiles(p.settings, p.box, "${System.nanoTime()}")
-        else -> LocalShiftFiles(java.io.File(localShiftDir(), "${System.nanoTime()}"))
+        else -> {
+            val base = localShiftDir()
+            val dir = java.io.File(base, "${System.nanoTime()}")
+            pruneStaleTimeshiftDirs(base, activeDirName = dir.name)
+            LocalShiftFiles(dir)
+        }
+    }
+
+    /** Deletes orphaned sibling directories inside the dedicated `timeshift/` cache folder; never touches recordings. */
+    private fun pruneStaleTimeshiftDirs(base: java.io.File, activeDirName: String) {
+        val cutoff = System.currentTimeMillis() - STALE_TIMESHIFT_DIR_AGE_MS
+        val candidates = base.listFiles()?.filter { it.name != activeDirName && it.lastModified() < cutoff }.orEmpty()
+        if (candidates.isEmpty()) return
+        Thread({ candidates.forEach { runCatching { it.deleteRecursively() } } }, "timeshift-prune").apply { isDaemon = true; start() }
+    }
+
+    /** Redacted player diagnostics snapshot (safe to call from diagnostics builder on IO thread). */
+    fun diagnosticsSummary(): PlayerDiagnostics {
+        val dirBytes = runCatching {
+            localShiftDir().takeIf { it.exists() }?.walkBottomUp()?.sumOf { it.takeIf(java.io.File::isFile)?.length() ?: 0L } ?: 0L
+        }.getOrDefault(0L)
+        val stateName = runCatching {
+            arrayOf("?", "IDLE", "BUFFERING", "READY", "ENDED").getOrElse(player.playbackState) { "?" }
+        }.getOrDefault("?")
+        return PlayerDiagnostics(
+            active = url != null,
+            vod = vod,
+            playbackState = stateName,
+            videoDecoder = videoDecoderName,
+            audioDecoder = audioDecoderName,
+            movableSurface = moving != null,
+            shifting = _shifting.value,
+            timeshiftMinutes = timeshiftMinutes,
+            timeshiftLowStorage = _timeshiftLowStorage.value,
+            live4kRestricted = _live4kRestricted.value,
+            bufferSeconds = bufferSeconds,
+            shiftDirBytes = dirBytes,
+        )
     }
 
     /** The live .ts connection the player reads without live pause. */
@@ -990,7 +1095,14 @@ class PlayerManager(private val context: Context) {
 
     private fun closeShift() {
         stopScan()
-        shift?.let { if (it.broken) { Log.w(TAG, "live pause: can't be kept, playing without it"); shiftBroken = true }; closing = it.close() }
+        shift?.let {
+            if (it.broken) {
+                Log.w(TAG, "live pause: can't be kept, playing without it")
+                shiftBroken = true
+                _timeshiftLowStorage.value = true
+            }
+            closing = it.close()
+        }
         shift = null; shiftSource = null; shiftBase = null; shiftFrom = 0
     }
 
@@ -1544,6 +1656,7 @@ class PlayerManager(private val context: Context) {
     /** Ends the start of the current stream with [message] shown to the user (see [StreamProblem]). */
     private fun fail(message: String, cause: Throwable?, code: Int) {
         url = null
+        _previewLoadState.value = PreviewLoadState(generation = loadGen, url = null, active = false, failed = true)
         resetCatchUpSession(clearConfig = true)
         closeShift()
         player.stop(); player.clearMediaItems()
@@ -1583,6 +1696,9 @@ class PlayerManager(private val context: Context) {
 
     /** A recording: a file here, on the SMB share, or (with [headers]) a Dispatcharr server's http(s) file. */
     fun playRecording(location: String, startMs: Long, headers: Map<String, String> = emptyMap()) {
+        loadGen++
+        _previewLoadState.value = PreviewLoadState(generation = loadGen, url = null, active = false)
+        _timeshiftLowStorage.value = false
         fallback = null; clipMs = 0; channelDelayMs = null
         localTimeshiftDisabled = false; live4kNotified = false; _live4kRestricted.value = false
         handler.removeCallbacks(retry)
@@ -1621,13 +1737,27 @@ class PlayerManager(private val context: Context) {
         else play(u, userAgent, login, vod, drm, startMs = positionMs ?: 0, disableLocalTimeshift = disableLocalTimeshift)
     }
 
+    private var layoutSurface: android.view.View? = null
+    private val surfaceLayoutListener = android.view.View.OnLayoutChangeListener { v, l, t, r, b, ol, ot, or, ob ->
+        if (r - l != or - ol || b - t != ob - ot) v.post(v::invalidate)
+    }
+
+    private fun detachSurfaceLayoutListener() {
+        layoutSurface?.removeOnLayoutChangeListener(surfaceLayoutListener)
+        layoutSurface = null
+    }
+
     /** Moves the player to [view] without re-preparing, so playback continues uninterrupted. */
     fun attach(view: PlayerView) {
         Log.i(TAG, "attach ${view.hashCode()} (was ${this.view?.hashCode()}, window ${view.isAttachedToWindow})")
         if (this.view === view) return
         // Compose sizes the view while drawing, after the pre-draw where a SurfaceView makes its surface: on a still screen no next
         // frame came, and full screen stayed black until a key (2 Dec). A size change asks for that frame.
-        view.videoSurfaceView?.addOnLayoutChangeListener { v, l, t, r, b, ol, ot, or, ob -> if (r - l != or - ol || b - t != ob - ot) v.post(v::invalidate) }
+        detachSurfaceLayoutListener()
+        view.videoSurfaceView?.let { sv ->
+            sv.addOnLayoutChangeListener(surfaceLayoutListener)
+            layoutSurface = sv
+        }
         attachedAt = android.os.SystemClock.elapsedRealtime()
         show(this.view, view)
         this.view?.keepScreenOn = false
@@ -1657,6 +1787,7 @@ class PlayerManager(private val context: Context) {
     fun detach(view: PlayerView) {
         Log.i(TAG, "detach ${view.hashCode()} (current ${this.view?.hashCode()})")
         if (this.view !== view) return
+        detachSurfaceLayoutListener()
         view.player = null
         if (moving != null) player.clearVideoSurface()
         view.keepScreenOn = false
@@ -1697,7 +1828,7 @@ class PlayerManager(private val context: Context) {
     var beforeStop: () -> Unit = {}
 
     /** #65: a Multi-Watch tile's player goes with its tile. */
-    fun release() { stop(); scope.cancel(); player.release(); moving?.release(); moving = null; holdGuide(false) }
+    fun release() { detachSurfaceLayoutListener(); stop(); scope.cancel(); player.release(); moving?.release(); moving = null; holdGuide(false) }
     private var holdsGuide = false
     private fun holdGuide(on: Boolean) { if (on != holdsGuide) { holdsGuide = on; com.matflixtv.app.data.epg.guidePlayer(if (on) 1 else -1) } }
 
@@ -1706,6 +1837,8 @@ class PlayerManager(private val context: Context) {
 
     fun stop() {
         loadGen++
+        _previewLoadState.value = PreviewLoadState(generation = loadGen, url = null, active = false)
+        _timeshiftLowStorage.value = false
         fallback = null; clipMs = 0
         localTimeshiftDisabled = false
         live4kNotified = false
@@ -1728,6 +1861,7 @@ class PlayerManager(private val context: Context) {
     }
 
     private companion object {
+        const val STALE_TIMESHIFT_DIR_AGE_MS = 60_000L
         const val MAX_RETRIES = 3
         const val WAIT_MS = 5_000L
         /** Longer than the gaps of providers that send in bursts, short enough that a dead stream is retried within the buffer. */

@@ -240,6 +240,8 @@
     <string name="vod_external_none">No app on this device can play this</string>
     <string name="vod_skip_intro">Skip Intro</string>
     <string name="vod_next_episode">Next Episode</string>
+    <string name="vod_play_next_episode">Play Next Episode</string>
+    <string name="vod_next_episode_dismiss_hint">OK to play · Back to watch credits</string>
     <string name="vod_trending">Trending</string>
     <string name="vod_recently_added">Recently Added</string>
     <string name="vod_rec_notice_scheduled_over">Scheduled %1$s, %2$s %3$s. It overlaps more recordings than your playlist allows at once.</string>

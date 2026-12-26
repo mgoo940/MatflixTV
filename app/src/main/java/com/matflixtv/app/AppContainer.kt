@@ -67,12 +67,24 @@ class AppContainer(context: Context) {
 
     /** A fresh source per call: M3U caches its parse per instance, i.e. per sync. */
     fun sourceFor(p: ProviderEntity): PlaylistSource = when (p.type) {
-        ProviderType.XTREAM -> XtreamSource(
-            p.url, p.username.orEmpty(), p.password.orEmpty(), p.streamFormat, http, json, p.userAgent,
-            onAccountInfo = if (p.id > 0L) {
-                { snapshot -> subscriptions.recordServerAccount(p.id, p.name, p.username, snapshot) }
-            } else null,
-        )
+        ProviderType.XTREAM -> {
+            val accountGen = if (p.id > 0L) subscriptions.currentAccountGeneration(p.id) else null
+            XtreamSource(
+                p.url, p.username.orEmpty(), p.password.orEmpty(), p.streamFormat, http, json, p.userAgent,
+                onAccountInfo = if (p.id > 0L) {
+                    { snapshot ->
+                        subscriptions.recordServerAccount(
+                            providerId = p.id,
+                            playlistName = p.name,
+                            fallbackUsername = p.username,
+                            snapshot = snapshot,
+                            serverUrl = p.url,
+                            expectedGeneration = accountGen,
+                        )
+                    }
+                } else null,
+            )
+        }
         ProviderType.M3U -> M3uSource(p.url, p.epgOverrideUrls, http, p.userAgent)
         ProviderType.DISPATCHARR -> com.matflixtv.app.data.source.DispatcharrSource(p.url, http, p.userAgent)
         ProviderType.STALKER -> com.matflixtv.app.data.source.StalkerSource(p.id, stalkerLinks.client(p), moviesOff = !p.loads(com.matflixtv.app.data.model.Kind.MOVIE))
@@ -95,6 +107,7 @@ class AppContainer(context: Context) {
     /** Jellyfin's Authorization header without the token; the same device id as Plex. */
     val jellyfinHeader by lazy { com.matflixtv.app.data.source.jellyfinAuthHeader(android.os.Build.MODEL ?: "Android TV", plexClientId, com.matflixtv.app.BuildConfig.VERSION_NAME) }
     val stremioAuth by lazy { com.matflixtv.app.data.source.StremioAuth(http, json) }
+    val stremioSession by lazy { com.matflixtv.app.data.source.StremioSessionManager() }
     val jellyfinAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader) }
     val embyAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader, emby = true) }
 
@@ -104,6 +117,9 @@ class AppContainer(context: Context) {
     val catalogueSync: CatalogueSync by lazy {
         CatalogueSync(db, keepLanguage = { if (settings.settings.first().matchTvLanguage) tvLanguage() else null },
             mergeOptions = { with(settings.settings.first()) { com.matflixtv.app.data.repo.MergeOptions(mergeChannels, mergeAcross, mergeBy == com.matflixtv.app.data.settings.MergeBy.RESOLUTION) } })
+    }
+    val catchUpLinker: com.matflixtv.app.data.repo.CatchUpLinker by lazy {
+        com.matflixtv.app.data.repo.CatchUpLinker(db)
     }
     val providerRepository: ProviderRepository by lazy {
         // Logo matching runs after the sync result is shown, and one step failing doesn't skip the others.
@@ -118,6 +134,13 @@ class AppContainer(context: Context) {
                 try { db.providerDao().get(id)?.takeIf { it.type == ProviderType.DISPATCHARR }?.let { recordings.server?.forgetChannels(id); recordings.server?.sync(it) } }
                 catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; failed("Dispatcharr recordings", e) }
                 try { logos.pruneCustom() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; failed("logo clean-up", e) }
+                try {
+                    if (settings.settings.first().autoLinkCatchUp) {
+                        catchUpLinker.relink(id)
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e; failed("catch-up linking", e)
+                }
             }
         })
     }
@@ -128,7 +151,7 @@ class AppContainer(context: Context) {
     val logos: LogoRepository by lazy { LogoRepository(db, http, logoDir, tvCountry = { com.matflixtv.app.data.catalogue.tvCountry() }, chosen = { settings.settings.first().logoCountries }) }
     val logoPack: LogoPackRepository by lazy { LogoPackRepository(db, logoDir) }
     val settings: SettingsRepository by lazy { SettingsRepository(prefs) }
-    val betterPosters: com.matflixtv.app.data.addons.BetterPostersRepository by lazy {
+    private val betterPostersLazy = lazy {
         com.matflixtv.app.data.addons.BetterPostersRepository(
             cacheDir = java.io.File(appContext.cacheDir, "better_posters"),
             providerDao = db.providerDao(),
@@ -137,9 +160,31 @@ class AppContainer(context: Context) {
             settings = settings,
             json = json,
             scope = background,
+            sessionManager = stremioSession,
         )
     }
-    val homeEpgArtwork: com.matflixtv.app.data.epg.HomeEpgArtworkRepository by lazy {
+    val betterPosters: com.matflixtv.app.data.addons.BetterPostersRepository by betterPostersLazy
+    private suspend fun activeStremioMetaAddons(): List<com.matflixtv.app.data.source.StremioAddon> =
+        db.providerDao().all()
+            .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
+            .flatMap { prov ->
+                val authKey = prov.password.orEmpty()
+                if (stremioSession.isInvalidated(prov.id, authKey)) {
+                    emptyList()
+                } else {
+                    try {
+                        stremioAuth.addons(authKey)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        stremioSession.reportError(prov.id, prov.name, authKey, e, userInitiated = false)
+                        emptyList()
+                    }
+                }
+            }
+            .distinctBy { it.base.lowercase() }
+
+    private val homeEpgArtworkLazy = lazy {
         com.matflixtv.app.data.epg.HomeEpgArtworkRepository(
             http = http,
             json = json,
@@ -147,17 +192,11 @@ class AppContainer(context: Context) {
             betterPostersBackground = betterPosters::resolveBackground,
             tmdbClient = tmdbClient,
             tmdbConfig = { settings.settings.first().let { it.tmdbOn to it.tmdbKey } },
-            extraMetaAddons = {
-                db.providerDao().all()
-                    .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
-                    .flatMap { prov ->
-                        runCatching { stremioAuth.addons(prov.password.orEmpty()) }.getOrDefault(emptyList())
-                    }
-                    .distinctBy { it.base.lowercase() }
-            },
+            extraMetaAddons = ::activeStremioMetaAddons,
         )
     }
-    val vodPosterFallback: com.matflixtv.app.data.addons.VodPosterFallbackRepository by lazy {
+    val homeEpgArtwork: com.matflixtv.app.data.epg.HomeEpgArtworkRepository by homeEpgArtworkLazy
+    private val vodPosterFallbackLazy = lazy {
         com.matflixtv.app.data.addons.VodPosterFallbackRepository(
             http = http,
             json = json,
@@ -165,16 +204,10 @@ class AppContainer(context: Context) {
             unifiedVodSources = unifiedVodSources,
             tmdbClient = tmdbClient,
             tmdbConfig = { settings.settings.first().let { it.tmdbOn to it.tmdbKey } },
-            extraMetaAddons = {
-                db.providerDao().all()
-                    .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
-                    .flatMap { prov ->
-                        runCatching { stremioAuth.addons(prov.password.orEmpty()) }.getOrDefault(emptyList())
-                    }
-                    .distinctBy { it.base.lowercase() }
-            },
+            extraMetaAddons = ::activeStremioMetaAddons,
         )
     }
+    val vodPosterFallback: com.matflixtv.app.data.addons.VodPosterFallbackRepository by vodPosterFallbackLazy
     // After [settings]: started any earlier, it could run before that field is set (a crash at app start).
     init { background.launch { settings.settings.collect { com.matflixtv.app.data.epg.guideWorkHigh = it.updateSpeed == com.matflixtv.app.data.settings.UpdateSpeed.HIGH } } }
     val parental by lazy { com.matflixtv.app.data.parental.ParentalGate(settings) }
@@ -213,11 +246,71 @@ class AppContainer(context: Context) {
             com.matflixtv.app.data.backup.encodeBackup(backup.create()) }, settings.settings.first().backupFolder)
     } }
 
-    val search: com.matflixtv.app.data.search.SearchRepository by lazy { com.matflixtv.app.data.search.SearchRepository(db) }
-    val stremioSearch: com.matflixtv.app.data.search.StremioSearchRepository by lazy {
-        com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json)
+    private val searchLazy = lazy { com.matflixtv.app.data.search.SearchRepository(db) }
+    val search: com.matflixtv.app.data.search.SearchRepository by searchLazy
+    private val stremioSearchLazy = lazy {
+        com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json, sessionManager = stremioSession)
     }
-    val unifiedVodSources: com.matflixtv.app.data.search.UnifiedVodSourceRegistry by lazy {
+    val stremioSearch: com.matflixtv.app.data.search.StremioSearchRepository by stremioSearchLazy
+
+    /** Clears stale Stremio add-on, search, poster, and unified source caches after reconnect or disconnect. */
+    fun clearStremioCaches() {
+        if (stremioSearchLazy.isInitialized()) stremioSearch.clearCache()
+        if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.clear()
+        if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.trimMemory(aggressive = true)
+        if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive = true)
+        if (betterPostersLazy.isInitialized()) betterPosters.refreshNow()
+    }
+
+    /** Trims in-memory caches under OS memory pressure without force-initialising unused repositories. */
+    fun trimMemory(aggressive: Boolean) {
+        if (searchLazy.isInitialized()) search.trimMemory(aggressive)
+        if (stremioSearchLazy.isInitialized()) stremioSearch.trimMemory(aggressive)
+        if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.trimMemory(aggressive)
+        if (betterPostersLazy.isInitialized()) betterPosters.trimMemory(aggressive)
+        if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.trimMemory(aggressive)
+        if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive)
+    }
+
+    /** Redacted cache entry counts for Send Logs diagnostics (never instantiates lazy repositories). */
+    data class CacheDiagnostics(
+        val searchIndexEntries: Int,
+        val searchVodQueryEntries: Int,
+        val stremioAddonEntries: Int,
+        val stremioResultEntries: Int,
+        val unifiedVodGroups: Int,
+        val betterPostersImdb: Int,
+        val betterPostersUrls: Int,
+        val vodPosterFallback: Int,
+        val homeEpgResolutions: Int,
+        val homeEpgJsonEntries: Int,
+    )
+
+    fun cacheDiagnostics(): CacheDiagnostics {
+        val (searchIdx, searchQ) = if (searchLazy.isInitialized()) search.cacheStats() else (0 to 0)
+        val (sAddons, sResults) = if (stremioSearchLazy.isInitialized()) stremioSearch.cacheStats() else (0 to 0)
+        val unified = if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.cacheStats() else 0
+        val (bpImdb, bpUrls, _) = if (betterPostersLazy.isInitialized()) betterPosters.cacheStats() else Triple(0, 0, 0)
+        val (vpf, _, _) = if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.cacheStats() else Triple(0, 0, 0)
+        val (epgRes, epgJson, _) = if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.cacheStats() else Triple(0, 0, 0)
+        return CacheDiagnostics(
+            searchIndexEntries = searchIdx,
+            searchVodQueryEntries = searchQ,
+            stremioAddonEntries = sAddons,
+            stremioResultEntries = sResults,
+            unifiedVodGroups = unified,
+            betterPostersImdb = bpImdb,
+            betterPostersUrls = bpUrls,
+            vodPosterFallback = vpf,
+            homeEpgResolutions = epgRes,
+            homeEpgJsonEntries = epgJson,
+        )
+    }
+
+    fun playerDiagnostics(): com.matflixtv.app.player.PlayerDiagnostics? =
+        if (player.isInitialized()) playerManager.diagnosticsSummary() else null
+
+    private val unifiedVodSourcesLazy = lazy {
         com.matflixtv.app.data.search.UnifiedVodSourceRegistry().also { registry ->
             background.launch {
                 combine(
@@ -232,6 +325,7 @@ class AppContainer(context: Context) {
             }
         }
     }
+    val unifiedVodSources: com.matflixtv.app.data.search.UnifiedVodSourceRegistry by unifiedVodSourcesLazy
 
     private val player = lazy {
         PlayerManager(appContext).also { p ->

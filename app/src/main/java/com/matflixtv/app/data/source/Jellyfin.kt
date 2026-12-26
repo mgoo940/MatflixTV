@@ -202,14 +202,24 @@ class JellyfinSource(
         withContext(Dispatchers.IO) { http.newCall(r).execute().use { if (!it.isSuccessful) throw JellyfinException(it.code, r.url.encodedPath, emby) } }
     }
 
-    /** Jellyfin 10.10+: media segments; Emby: the IntroStart / IntroEnd chapters. */
-    override suspend fun intro(id: String): LongRange? = if (emby) {
+    /** Jellyfin 10.10+: Intro/Outro media segments; Emby: IntroStart/IntroEnd and CreditsStart chapters. */
+    override suspend fun episodeMarkers(id: String): EpisodeMarkers = if (emby) {
         val ch = get(url("/Users/$userId/Items/$id", "Fields" to "Chapters"), JfChapters.serializer()).chapters
         val start = ch.find { it.marker == "IntroStart" }?.start
         val end = ch.find { it.marker == "IntroEnd" }?.start
-        if (start != null && end != null && end > start) start / 10_000..end / 10_000 else null
-    } else get(url("/MediaSegments/$id", "includeSegmentTypes" to "Intro"), JfSegments.serializer()).items
-        .firstOrNull { it.type == "Intro" && it.end > it.start }?.let { it.start / 10_000..it.end / 10_000 }
+        val intro = if (start != null && end != null && end > start) start / 10_000..end / 10_000 else null
+        val credits = ch.find { it.marker == "CreditsStart" }?.start?.takeIf { it > 0L }?.let { it / 10_000 }
+        EpisodeMarkers(intro = intro, creditsStartMs = credits)
+    } else {
+        val items = get(url("/MediaSegments/$id", "includeSegmentTypes" to "Intro,Outro"), JfSegments.serializer()).items
+        val intro = items.firstOrNull { it.type.equals("Intro", ignoreCase = true) && it.end > it.start }
+            ?.let { it.start / 10_000..it.end / 10_000 }
+        val credits = items.firstOrNull { it.type.equals("Outro", ignoreCase = true) && it.start > 0L }
+            ?.let { it.start / 10_000 }
+        EpisodeMarkers(intro = intro, creditsStartMs = credits)
+    }
+
+    override suspend fun intro(id: String): LongRange? = episodeMarkers(id).intro
 
     override suspend fun movieDetail(id: String): MovieDetail {
         val m = get(url("/Users/$userId/Items/$id"), JfItem.serializer())

@@ -171,6 +171,8 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     private val autoHideMenu = booleanPreferencesKey("auto_hide_menu")
     private val railOpenOnFocus = booleanPreferencesKey("rail_open_on_focus")
     private val autoplayNext = booleanPreferencesKey("autoplay_next_episode")
+    private val nextEpisodeThresholdSec = intPreferencesKey("next_episode_threshold_sec")
+    private val autoLinkCatchUp = booleanPreferencesKey("auto_link_catch_up")
     private val externalPlayer = booleanPreferencesKey("external_player")
     private val guideRows = intPreferencesKey("guide_rows")
     private val multiLineGuide = booleanPreferencesKey("multi_line_guide")
@@ -328,7 +330,10 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             liveRewindSource = LiveRewindSource.entries.find { it.name == this[liveRewindSource] } ?: d.liveRewindSource,
             markPlaying = this[markPlaying] ?: d.markPlaying,
             playlistInPlayer = this[playlistInPlayer] ?: d.playlistInPlayer, playlistInGuide = this[playlistInGuide] ?: d.playlistInGuide, railDocked = this[railDocked] ?: d.railDocked, autoHideMenu = this[autoHideMenu] ?: d.autoHideMenu, railOpenOnFocus = this[railOpenOnFocus] ?: d.railOpenOnFocus,
-            autoplayNext = this[autoplayNext] ?: d.autoplayNext, externalPlayer = this[externalPlayer] ?: d.externalPlayer,
+            autoplayNext = this[autoplayNext] ?: d.autoplayNext,
+            nextEpisodeThresholdSec = this[nextEpisodeThresholdSec] ?: d.nextEpisodeThresholdSec,
+            autoLinkCatchUp = this[autoLinkCatchUp] ?: d.autoLinkCatchUp,
+            externalPlayer = this[externalPlayer] ?: d.externalPlayer,
             guideRows = this[guideRows] ?: d.guideRows,
             multiLineGuide = this[multiLineGuide] ?: d.multiLineGuide,
             subtitlesOn = this[subtitlesOn] ?: d.subtitlesOn,
@@ -469,7 +474,10 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[liveRewindSource] = s.liveRewindSource.name
         this[multiPip] = s.multiPip
         this[multiFrame] = s.multiFrame
-        this[autoplayNext] = s.autoplayNext; this[externalPlayer] = s.externalPlayer
+        this[autoplayNext] = s.autoplayNext
+        this[nextEpisodeThresholdSec] = s.nextEpisodeThresholdSec
+        this[autoLinkCatchUp] = s.autoLinkCatchUp
+        this[externalPlayer] = s.externalPlayer
         this[subtitlesOn] = s.subtitlesOn
         this[guideRows] = s.guideRows
         this[multiLineGuide] = s.multiLineGuide

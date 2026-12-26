@@ -80,4 +80,61 @@ class WatchProgressTest {
         assertNull(com.matflixtv.app.ui.vod.progressFraction(item, listOf(row("s1e2", done = true, at = 5))))
         assertNull(com.matflixtv.app.ui.vod.progressFraction(item, emptyList()))
     }
+
+    @Test fun nextEpisodePromptUsesGenuineCreditsMarkerWhenValid() {
+        val duration = 2_700_000L // 45 min
+        val creditsStart = 2_580_000L // 43:00 (2 min credits)
+
+        // Before credits start -> hidden
+        val before = evaluateNextEpisodePrompt(positionMs = 2_570_000L, durationMs = duration, creditsStartMs = creditsStart)
+        assertFalse(before.visible)
+        assertTrue(before.usingCreditsMarker)
+
+        // Mid-credits (60 s into 120 s credits) -> visible with 0.5f shade when autoplay is on
+        val mid = evaluateNextEpisodePrompt(positionMs = 2_640_000L, durationMs = duration, creditsStartMs = creditsStart, autoplay = true)
+        assertTrue(mid.visible)
+        assertTrue(mid.usingCreditsMarker)
+        assertEquals(0.5f, mid.shade, 1e-4f)
+
+        // When autoplay is off, prompt is visible for manual selection with 0f shade (no countdown)
+        val manual = evaluateNextEpisodePrompt(positionMs = 2_640_000L, durationMs = duration, creditsStartMs = creditsStart, autoplay = false)
+        assertTrue(manual.visible)
+        assertTrue(manual.usingCreditsMarker)
+        assertEquals(0f, manual.shade, 1e-6f)
+    }
+
+    @Test fun nextEpisodePromptFallsBackToConfigurableThresholdAndGuardsShortClips() {
+        val duration = 1_800_000L // 30 min
+
+        // Invalid credits marker (too early or past end) falls back to configurable threshold (90 s)
+        val hiddenAt100s = evaluateNextEpisodePrompt(
+            positionMs = duration - 100_000L,
+            durationMs = duration,
+            creditsStartMs = 5_000L,
+            fallbackThresholdMs = 90_000L,
+            autoplay = true,
+        )
+        assertFalse(hiddenAt100s.visible)
+        assertFalse(hiddenAt100s.usingCreditsMarker)
+
+        val visibleAt45s = evaluateNextEpisodePrompt(
+            positionMs = duration - 45_000L,
+            durationMs = duration,
+            creditsStartMs = duration + 10_000L,
+            fallbackThresholdMs = 90_000L,
+            autoplay = true,
+        )
+        assertTrue(visibleAt45s.visible)
+        assertFalse(visibleAt45s.usingCreditsMarker)
+        assertEquals(0.5f, visibleAt45s.shade, 1e-4f)
+
+        // Default 60 s threshold hides when seeking back before 60 s remaining
+        val seekedBack = evaluateNextEpisodePrompt(positionMs = duration - 65_000L, durationMs = duration)
+        assertFalse(seekedBack.visible)
+
+        // Very short clip (< 2 min) never pops up fallback prompt
+        val shortClip = evaluateNextEpisodePrompt(positionMs = 80_000L, durationMs = 90_000L, fallbackThresholdMs = 60_000L)
+        assertFalse(shortClip.visible)
+    }
 }
+

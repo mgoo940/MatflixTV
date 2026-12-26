@@ -189,6 +189,8 @@ class MainActivity : ComponentActivity() {
                 com.matflixtv.app.ui.vod.LocalVodPosterFallback provides (application as IptvApp).container.vodPosterFallback) {
             val catchUp = app.settings.collectAsState().value.catchUpOn
             androidx.compose.runtime.SideEffect { com.matflixtv.app.ui.catchUpOn = catchUp }
+            val linkedCatchUp = live.linkedCatchUpDays.collectAsState().value
+            androidx.compose.runtime.SideEffect { com.matflixtv.app.ui.linkedCatchUpDays = linkedCatchUp }
             val vodTabs = app.settings.collectAsState().value.vodTabs
             androidx.compose.runtime.SideEffect { com.matflixtv.app.ui.vodTabsOn = vodTabs }
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -238,7 +240,7 @@ class MainActivity : ComponentActivity() {
                         val key = live.playingListKey(playing)
                         live.toPlayingList(playing)
                         live.focused.value = playing; live.watched(playing, key)
-                        app.playFullScreen(playing.displayName(live.strip.value), live = true)
+                        app.playFullScreen(playing.displayName(live.strip.value), live = true, showBannerOnEntry = true)
                     }
                     Unit
                 }
@@ -352,7 +354,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // A channel from search: its category becomes the guide's, so zapping and Back behave as from the guide.
                 val searchChannel = { ch: com.matflixtv.app.data.db.ChannelEntity ->
-                    live.startOn(ch); app.playFullScreen(ch.displayName(live.strip.value), live = true)
+                    live.startOn(ch); app.playFullScreen(ch.displayName(live.strip.value), live = true, showBannerOnEntry = true)
                 }
                 // Recording switched off while its tab is open: back to Live.
                 LaunchedEffect(settings.recordingOn) { if (!settings.recordingOn && tab == Tab.RECORDINGS) selectTab(Tab.LIVE) }
@@ -493,7 +495,7 @@ class MainActivity : ComponentActivity() {
                             app.playFullScreen(ch.displayName(live.strip.value), live = true, showBannerOnEntry = true)
                         }
                     }
-                    val full: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = false) }
+                    val full: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreen(ch, showBannerOnEntry = true) }
                     val fullFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreenFromHome(ch, preserveExistingCategory = false) }
                     val nowPlayingFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreenFromHome(ch, preserveExistingCategory = true) }
                     // #65: a tile's channel full screen, as from search: Back lands on it in its own category. The paused stream isn't played again.
@@ -592,18 +594,30 @@ class MainActivity : ComponentActivity() {
                         // Read every time, never inside a ?.let: a state read only once a film's url is known shifted Compose's slots (crash on a film's start).
                         val playingUrl = app.player.playingUrl.collectAsState().value
                         val intro = vod.intro.collectAsState().value
+                        val creditsStart = vod.creditsStart.collectAsState().value
                         val autoNext = vod.autoplayNext.collectAsState().value
-                        val after = remember(playingUrl, p.live) { if (p.live) null else playingUrl?.let(vod::nextAfter) }
                         val stackNow = app.stack.collectAsState().value
                         val detailsNow = vod.details.collectAsState().value
+                        val after = remember(playingUrl, p.live, detailsNow) { if (p.live) null else playingUrl?.let(vod::nextAfter) }
                         PlayerScreen(app.player, p.title, live.takeIf { p.live }, onGuide = { app.back() }, matchFrameRate = settings.matchFrameRate, showClock = settings.playerClock == com.matflixtv.app.data.settings.PlayerClock.ALL ||
                             settings.playerClock == com.matflixtv.app.data.settings.PlayerClock.LIVE && p.live, aspect = settings.videoAspect,
                             intro = intro?.takeIf { !p.live && it.first == playingUrl }?.second,
                             next = playingUrl?.takeIf { !p.live }?.let { url ->
                                 val auto = autoNext
-                                if (after == null) null else com.matflixtv.app.ui.NextUp(url, auto, onStay = { vod.stayOn(url) }, onPlay = {
-                                    vod.playNext(url, pressed = true)?.let { (item, ep) -> app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, item.name, ep.season, ep.number)) }
-                                })
+                                if (after == null) null else com.matflixtv.app.ui.NextUp(
+                                    url = url,
+                                    countdown = auto,
+                                    onStay = { vod.stayOn(url) },
+                                    onPlay = {
+                                        vod.playNext(url, pressed = true)?.let { (item, ep) ->
+                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, app.settings.value.removeVodTitlePrefixes)
+                                            app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, cleanTitle, ep.season, ep.number))
+                                        }
+                                    },
+                                    episodeLabel = getString(com.matflixtv.app.R.string.vod_season_episode, after.season, after.number),
+                                    creditsStartMs = creditsStart?.takeIf { it.first == url }?.second,
+                                    fallbackThresholdMs = settings.nextEpisodeThresholdSec * 1_000L,
+                                )
                             },
                             // Plus, Retro and Gamestation show their categories with the guide already.
                             onCategories = { if (themeId in listOf(ThemeId.CELESTIAL_GLASS, ThemeId.LIQUID_GLASS, ThemeId.XCUBE_180, ThemeId.TELETEXT, ThemeId.TV_FRIEND, ThemeId.CELESTIAL_Q)) live.openRail = true
@@ -643,6 +657,15 @@ class MainActivity : ComponentActivity() {
                         app.evaluateSubscriptionPrompt(top)
                     }
                     com.matflixtv.app.ui.subscription.SubscriptionPromptHost(app, top)
+                    com.matflixtv.app.ui.settings.StremioSessionPromptHost(
+                        manager = (application as IptvApp).container.stremioSession,
+                        top = top,
+                        onReconnect = { providerId ->
+                            while (app.stack.value.last() is Screen.Player && app.back()) Unit
+                            settingsVm.stremioReconnectProviderId = providerId
+                            app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
+                        },
+                    )
                     if (exitHint) com.matflixtv.app.ui.InfoBar(
                         buildAnnotatedString {
                             val hint = androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.live_exit_hint, "\u0000")

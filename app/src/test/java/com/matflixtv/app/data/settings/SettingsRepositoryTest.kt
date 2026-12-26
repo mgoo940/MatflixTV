@@ -260,4 +260,20 @@ class SettingsRepositoryTest {
         repo.update { it.copy(showChannelNumbers = false) }
         assertFalse(SettingsRepository(prefs).settings.first().showChannelNumbers)
     }
+
+    @Test fun autoLinkCatchUpAndNextEpisodeThresholdRoundTripAndClamp() = runTest {
+        val initial = repo.settings.first()
+        assertEquals(true, initial.autoLinkCatchUp)
+        assertEquals(60, initial.nextEpisodeThresholdSec)
+
+        repo.update { it.copy(autoLinkCatchUp = false, nextEpisodeThresholdSec = 90) }
+        val updated = SettingsRepository(prefs).settings.first()
+        assertFalse(updated.autoLinkCatchUp)
+        assertEquals(90, updated.nextEpisodeThresholdSec)
+
+        // Clamping protects against out-of-range values
+        assertEquals(30, AppSettings(nextEpisodeThresholdSec = 5).clamped().nextEpisodeThresholdSec)
+        assertEquals(120, AppSettings(nextEpisodeThresholdSec = 999).clamped().nextEpisodeThresholdSec)
+    }
 }
+

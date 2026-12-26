@@ -81,7 +81,11 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         val name = ch.displayName(com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(ch.providerId)?.nameStrip, s.removeNameSymbols, s.capitaliseNames))
         if (nameGuideKey(ch) in s.nameGuideChannels) nameGuideTitle(name) else if (s.nameGuideAuto) eventTitle(name) else null
     }
-    private val railRepo = RailRepository(c.db, c.settings.settings.map { it.favouritesPerPlaylist }.distinctUntilChanged())
+    private val railRepo = RailRepository(
+        c.db,
+        c.settings.settings.map { it.favouritesPerPlaylist }.distinctUntilChanged(),
+        c.settings.settings.map { it.autoLinkCatchUp }.distinctUntilChanged(),
+    )
     val player get() = c.playerManager
 
     private val provider: StateFlow<ProviderEntity?> = c.providerRepository.activeProviderId
@@ -101,6 +105,30 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
 
     // Keyed on the id only: the provider row also changes on every sync (lastSync) and name-strip edit.
     private val providerId = provider.map { it?.id }.distinctUntilChanged().filterNotNull()
+
+    /** Cached automatic catch-up donor archive days by channel id for the active playlist (empty when setting is Off). */
+    val linkedCatchUpDays: StateFlow<Map<Long, Int>> = combine(
+        providerId,
+        c.settings.settings.map { it.autoLinkCatchUp }.distinctUntilChanged(),
+    ) { p, enabled -> p to enabled }
+        .flatMapLatest { (p, enabled) ->
+            if (!enabled) flowOf(emptyMap())
+            else c.db.catchUpLinkDao().observeByProvider(p).map { rows -> rows.associate { it.channelId to it.donorArchiveDays } }
+        }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    init {
+        viewModelScope.launch {
+            combine(providerId, c.settings.settings.map { it.autoLinkCatchUp }.distinctUntilChanged()) { p, on -> p to on }
+                .distinctUntilChanged()
+                .collect { (p, on) ->
+                    if (on) {
+                        runCatching { c.catchUpLinker.ensureLinked(p) }
+                    }
+                }
+        }
+    }
 
     /** The active playlist with the #132 "Your categories in every playlist" switch. */
     private fun globalGroupsOf(p: kotlinx.coroutines.flow.Flow<Long>) = combine(p, c.settings.settings.map { it.globalGroups }.distinctUntilChanged()) { id, g -> id to g }
@@ -485,9 +513,15 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Catch-up (Xtream) ---
 
-    /** [ch]'s programmes still in its catch-up window, the one on now included (#98), newest first. */
+    /** Resolves the effective catch-up donor channel for [ch]: native catch-up first, else validated linked donor when enabled. */
+    private suspend fun resolveCatchUpDonor(ch: ChannelEntity): ChannelEntity? =
+        c.catchUpLinker.resolveDonor(ch, settings.value.autoLinkCatchUp)
+
+    /** [ch]'s programmes still in its catch-up window (native or linked when enabled), the one on now included (#98), newest first. */
     suspend fun catchUpProgrammes(ch: ChannelEntity): List<com.matflixtv.app.data.repo.GuideProgramme> {
-        val days = ch.archiveDays?.takeIf { com.matflixtv.app.ui.catchUpOn } ?: return emptyList()
+        if (!com.matflixtv.app.ui.catchUpOn) return emptyList()
+        val donor = resolveCatchUpDonor(ch) ?: return emptyList()
+        val days = donor.archiveDays?.takeIf { it > 0 } ?: return emptyList()
         val now = System.currentTimeMillis()
         return guide.programmes(listOf(ch), now - days * 86_400_000L, now)[ch.id].orEmpty()
             .filter { it.start <= now }.sortedByDescending { it.start }
@@ -499,9 +533,11 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** [startMs] = position in the programme. A programme still on air keeps its full length: the stream ends at now. */
     fun playCatchUp(ch: ChannelEntity, p: com.matflixtv.app.data.repo.GuideProgramme, startMs: Long = 0) {
         viewModelScope.launch {
+            // Always validate parental controls against the original channel & programme.
             if (!allowCatchUpAccess(ch, p, p.start)) return@launch
-            val prov = c.db.providerDao().get(ch.providerId) ?: return@launch
-            val urls = c.catchUpLinks(prov, ch, p.start, p.stop)
+            val donor = resolveCatchUpDonor(ch) ?: return@launch
+            val prov = c.db.providerDao().get(donor.providerId) ?: return@launch
+            val urls = c.catchUpLinks(prov, donor, p.start, p.stop)
             if (urls.isEmpty()) return@launch
             previewed.value = null
             // vod: seekable, and not the live .ts reconnect path or the live stall watchdog.
@@ -529,8 +565,12 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         player.onRewindPastStart = { behind ->
             val s = settings.value
             if (com.matflixtv.app.player.shouldAutoSwitchToCatchUpOnRewindPastStart(s.timeshiftMinutes, s.catchUpOn, s.liveRewindSource)) {
-                previewed.value?.takeIf { it.archiveDays != null && it.id !in failedCatchUpChannels }?.let { ch ->
+                previewed.value?.takeIf { it.id !in failedCatchUpChannels }?.let { ch ->
                     viewModelScope.launch {
+                        // Never allow linked catch-up or rewind to bypass 4K live restrictions.
+                        if (c.live4kRegistry.is4kLiveChannel(ch, ch.displayName(strip.value))) return@launch
+                        val donor = resolveCatchUpDonor(ch) ?: return@launch
+                        if (donor.id in failedCatchUpChannels) return@launch
                         val at = System.currentTimeMillis() - behind - 30_000
                         catchUpTarget(guide.programmes(listOf(ch), at, at + 1)[ch.id].orEmpty(), at)?.let { (p, off) -> playCatchUp(ch, p, off) }
                     }
@@ -668,20 +708,22 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                 player.timeshiftMinutes = s.timeshiftMinutes
                 val is4kLive = c.live4kRegistry.is4kLiveChannel(ch, ch.displayName(strip.value)) ||
                     c.live4kRegistry.is4kLiveChannel(src, src.displayName(strip.value))
+                // 4K live channels strictly prohibit pause/rewind/catch-up rewind; never bypass via linked catch-up.
+                val catchUpDonor = if (is4kLive) null else (resolveCatchUpDonor(src) ?: if (src.id != ch.id) resolveCatchUpDonor(ch) else null)
                 val rewindMode = com.matflixtv.app.player.resolveLiveRewindMode(
                     timeshiftMinutes = s.timeshiftMinutes,
                     source = s.liveRewindSource,
-                    channelSupportsCatchUp = src.archiveDays != null,
+                    channelSupportsCatchUp = catchUpDonor != null,
                     catchUpEnabledGlobally = s.catchUpOn,
-                    catchUpFailedForChannel = src.id in failedCatchUpChannels,
+                    catchUpFailedForChannel = src.id in failedCatchUpChannels || (catchUpDonor != null && catchUpDonor.id in failedCatchUpChannels),
                     is4kLiveChannel = is4kLive,
                 )
                 val isXtreamCatchUp = p.type != com.matflixtv.app.data.db.ProviderType.M3U ||
-                    src.catchupSource?.substringBefore('|')?.equals("xc", ignoreCase = true) == true
-                val catchUpConfig = if (rewindMode == com.matflixtv.app.player.LiveRewindMode.PROVIDER_CATCHUP) {
+                    catchUpDonor?.catchupSource?.substringBefore('|')?.equals("xc", ignoreCase = true) == true
+                val catchUpConfig = if (rewindMode == com.matflixtv.app.player.LiveRewindMode.PROVIDER_CATCHUP && catchUpDonor != null) {
                     com.matflixtv.app.player.CatchUpRewindConfig(
                         channelId = src.id,
-                        windowMs = com.matflixtv.app.player.computeCatchUpWindowMs(src.archiveDays),
+                        windowMs = com.matflixtv.app.player.computeCatchUpWindowMs(catchUpDonor.archiveDays),
                         granularityMs = com.matflixtv.app.player.catchUpGranularityMs(isXtreamCatchUp),
                         parentalEnabled = { settings.value.parentalOn },
                         allowPlayback = { targetMs -> allowCatchUpAt(ch, targetMs) },
@@ -691,8 +733,11 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                                 lockedChannel.value = ch
                             }
                         },
-                        resolveUrls = { startMs, stopMs -> c.catchUpLinks(p, src, startMs, stopMs) },
-                        onFailed = { failedCatchUpChannels += src.id },
+                        resolveUrls = { startMs, stopMs -> c.catchUpLinks(p, catchUpDonor, startMs, stopMs) },
+                        onFailed = {
+                            failedCatchUpChannels += src.id
+                            failedCatchUpChannels += catchUpDonor.id
+                        },
                     )
                 } else null
                 previewedUrl.value = src.streamUrl
