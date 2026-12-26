@@ -1044,22 +1044,45 @@ class PlayerManager(private val context: Context) {
         return shiftRoom(free + dir.walkBottomUp().sumOf { it.takeIf(java.io.File::isFile)?.length() ?: 0L })
     }
 
+    private var activeLocalShiftPath: String? = null
+
     private fun newShiftFiles(): ShiftFiles = when (val p = shiftPlace) {
         is ShiftPlace.Smb -> SmbShiftFiles(p.settings, p.box, "${System.nanoTime()}")
         else -> {
             val base = localShiftDir()
             val dir = java.io.File(base, "${System.nanoTime()}")
-            pruneStaleTimeshiftDirs(base, activeDirName = dir.name)
-            LocalShiftFiles(dir)
+            val canonical = canonicalDirKey(dir)
+            activeShiftDirs.add(canonical)
+            activeLocalShiftPath = canonical
+            pruneStaleTimeshiftDirsAsync(base)
+            LocalShiftFiles(dir) {
+                activeShiftDirs.remove(canonical)
+            }
         }
     }
 
-    /** Deletes orphaned sibling directories inside the dedicated `timeshift/` cache folder; never touches recordings. */
-    private fun pruneStaleTimeshiftDirs(base: java.io.File, activeDirName: String) {
-        val cutoff = System.currentTimeMillis() - STALE_TIMESHIFT_DIR_AGE_MS
-        val candidates = base.listFiles()?.filter { it.name != activeDirName && it.lastModified() < cutoff }.orEmpty()
-        if (candidates.isEmpty()) return
-        Thread({ candidates.forEach { runCatching { it.deleteRecursively() } } }, "timeshift-prune").apply { isDaemon = true; start() }
+    /** Deletes only confirmed orphaned numeric session directories inside `timeshift/` off the main thread; never touches active players, Multi-Watch tiles, or recordings. */
+    private fun pruneStaleTimeshiftDirsAsync(base: java.io.File) {
+        if (!pruningShiftDirs.compareAndSet(false, true)) return
+        val activeSnapshot = activeShiftDirs.toSet()
+        Thread({
+            try {
+                val orphans = findOrphanedTimeshiftDirs(
+                    base = base,
+                    activeCanonicalPaths = activeSnapshot,
+                    nowMs = System.currentTimeMillis(),
+                    minOrphanAgeMs = STALE_TIMESHIFT_DIR_AGE_MS,
+                )
+                orphans.forEach { orphan ->
+                    // Re-check live registry immediately before deletion in case another player started concurrently.
+                    if (canonicalDirKey(orphan) !in activeShiftDirs) {
+                        runCatching { orphan.deleteRecursively() }
+                    }
+                }
+            } finally {
+                pruningShiftDirs.set(false)
+            }
+        }, "timeshift-prune").apply { isDaemon = true; start() }
     }
 
     /** Redacted player diagnostics snapshot (safe to call from diagnostics builder on IO thread). */
@@ -1095,6 +1118,7 @@ class PlayerManager(private val context: Context) {
 
     private fun closeShift() {
         stopScan()
+        val hadShift = shift != null
         shift?.let {
             if (it.broken) {
                 Log.w(TAG, "live pause: can't be kept, playing without it")
@@ -1103,6 +1127,10 @@ class PlayerManager(private val context: Context) {
             }
             closing = it.close()
         }
+        if (!hadShift) {
+            activeLocalShiftPath?.let { activeShiftDirs.remove(it) }
+        }
+        activeLocalShiftPath = null
         shift = null; shiftSource = null; shiftBase = null; shiftFrom = 0
     }
 
@@ -1861,7 +1889,11 @@ class PlayerManager(private val context: Context) {
     }
 
     private companion object {
-        const val STALE_TIMESHIFT_DIR_AGE_MS = 60_000L
+        /** Conservative orphan age (10 min with zero writes to dir or child segments) before deleting unowned timeshift dirs. */
+        const val STALE_TIMESHIFT_DIR_AGE_MS = 10 * 60_000L
+        /** Process-wide registry of local timeshift directories owned by any live PlayerManager (including Multi-Watch tiles). */
+        val activeShiftDirs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val pruningShiftDirs = java.util.concurrent.atomic.AtomicBoolean(false)
         const val MAX_RETRIES = 3
         const val WAIT_MS = 5_000L
         /** Longer than the gaps of providers that send in bursts, short enough that a dead stream is retried within the buffer. */
@@ -1996,4 +2028,36 @@ sealed interface ShiftPlace {
     /** [box]: this box's own folder there, so two boxes on one share never delete each other's files. */
     data class Smb(val settings: com.matflixtv.app.recording.SmbSettings, val box: String) : ShiftPlace
 }
+
+private val TIMESHIFT_SESSION_DIR_RX = Regex("""^\d+$""")
+
+internal fun canonicalDirKey(dir: java.io.File): String =
+    runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+
+/**
+ * Identifies confirmed orphaned local timeshift session directories inside [base]:
+ * - Must be a direct numeric subdirectory matching our nanoTime session naming (`^\d+$`).
+ * - Must NOT be in [activeCanonicalPaths] (protects main player and all Multi-Watch tiles).
+ * - Must have NO recent activity on the directory itself or any contained file within [minOrphanAgeMs].
+ */
+internal fun findOrphanedTimeshiftDirs(
+    base: java.io.File,
+    activeCanonicalPaths: Set<String>,
+    nowMs: Long,
+    minOrphanAgeMs: Long = 10 * 60_000L,
+): List<java.io.File> {
+    if (!base.isDirectory) return emptyList()
+    val cutoff = nowMs - minOrphanAgeMs
+    return base.listFiles().orEmpty().filter { entry ->
+        if (!entry.isDirectory) return@filter false
+        if (!TIMESHIFT_SESSION_DIR_RX.matches(entry.name)) return@filter false
+        if (canonicalDirKey(entry) in activeCanonicalPaths) return@filter false
+        val newestMtime = maxOf(
+            entry.lastModified(),
+            entry.listFiles().orEmpty().maxOfOrNull { it.lastModified() } ?: 0L,
+        )
+        newestMtime < cutoff
+    }
+}
+
 

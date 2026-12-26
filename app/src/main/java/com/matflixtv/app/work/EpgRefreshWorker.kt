@@ -102,7 +102,7 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
             stage(GuideStage.MATCHING, "", 0, 0, started)
             val m = c.epgMatcher.rematch(p.id, mode)
             Log.i(EpgImporter.TAG, "Provider ${p.id}: ${m.matched} matched (${m.borrowed} borrowed), ${m.unmatched} unmatched in ${System.currentTimeMillis() - t} ms")
-            if (settings.autoLinkCatchUp) {
+            if (!p.type.mediaServer && settings.autoLinkCatchUp) {
                 runCatching { c.catchUpLinker.relink(p.id) }
                     .onFailure { if (it is CancellationException) throw it; Log.w(EpgImporter.TAG, "Catch-up relink failed for provider ${p.id}", it) }
             }

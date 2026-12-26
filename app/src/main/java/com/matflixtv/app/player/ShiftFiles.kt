@@ -54,7 +54,7 @@ internal class ChunkReader(private val source: androidx.media3.datasource.DataSo
     private companion object { const val GATHER_MS = 100L }
 }
 
-class LocalShiftFiles(private val dir: File) : ShiftFiles {
+class LocalShiftFiles(private val dir: File, private val onClosed: (() -> Unit)? = null) : ShiftFiles {
     override fun writer(name: String): ShiftFiles.Writer {
         dir.mkdirs()
         val f = RandomAccessFile(File(dir, name), "rw")
@@ -73,7 +73,13 @@ class LocalShiftFiles(private val dir: File) : ShiftFiles {
     }
 
     override fun delete(name: String) { File(dir, name).delete() }
-    override fun deleteAll() { dir.deleteRecursively() }
+    override fun deleteAll() {
+        try {
+            dir.deleteRecursively()
+        } finally {
+            onClosed?.invoke()
+        }
+    }
 }
 
 /**

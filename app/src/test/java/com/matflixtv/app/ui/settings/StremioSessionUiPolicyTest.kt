@@ -4,6 +4,7 @@ import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.source.StremioSessionPrompt
 import com.matflixtv.app.ui.Screen
 import com.matflixtv.app.ui.vod.VodItem
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,16 +12,39 @@ import org.junit.Test
 class StremioSessionUiPolicyTest {
 
     @Test
-    fun reconnectIdentityCheckAllowsSameAccountAndLegacyBlankButBlocksDifferentAccount() {
-        // Same identity (case-insensitive, trimmed) -> allowed
-        assertTrue(stremioAccountsCompatibleForReconnect("user@example.com", " USER@EXAMPLE.COM "))
-        // Legacy account without stored identity -> allowed
-        assertTrue(stremioAccountsCompatibleForReconnect(null, "user@example.com"))
-        assertTrue(stremioAccountsCompatibleForReconnect("   ", "user@example.com"))
-        // Missing new identity -> allowed (cannot prove mismatch)
-        assertTrue(stremioAccountsCompatibleForReconnect("user@example.com", null))
-        // Different Stremio account -> blocked to protect favourites/watch history
-        assertFalse(stremioAccountsCompatibleForReconnect("alice@example.com", "bob@example.com"))
+    fun reconnectIdentityCheckRequiresVerifiedIdentityAndHandlesLegacyExplicitly() {
+        // Same verified identity (case-insensitive, trimmed) -> MATCHED
+        assertEquals(
+            StremioReconnectIdentityCheck.MATCHED,
+            evaluateStremioReconnectIdentity("user@example.com", " USER@EXAMPLE.COM "),
+        )
+        // Legacy account without stored identity + verified new identity -> explicit CONFIRM_LEGACY prompt
+        assertEquals(
+            StremioReconnectIdentityCheck.CONFIRM_LEGACY,
+            evaluateStremioReconnectIdentity(null, "user@example.com"),
+        )
+        assertEquals(
+            StremioReconnectIdentityCheck.CONFIRM_LEGACY,
+            evaluateStremioReconnectIdentity("   ", "user@example.com"),
+        )
+        // Missing/blank new identity -> UNVERIFIED (never silently assumes match)
+        assertEquals(
+            StremioReconnectIdentityCheck.UNVERIFIED,
+            evaluateStremioReconnectIdentity("user@example.com", null),
+        )
+        assertEquals(
+            StremioReconnectIdentityCheck.UNVERIFIED,
+            evaluateStremioReconnectIdentity("user@example.com", "  "),
+        )
+        assertEquals(
+            StremioReconnectIdentityCheck.UNVERIFIED,
+            evaluateStremioReconnectIdentity(null, null),
+        )
+        // Different verified Stremio account -> MISMATCH (blocked to protect favourites/watch history)
+        assertEquals(
+            StremioReconnectIdentityCheck.MISMATCH,
+            evaluateStremioReconnectIdentity("alice@example.com", "bob@example.com"),
+        )
     }
 
     @Test

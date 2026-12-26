@@ -135,7 +135,8 @@ class AppContainer(context: Context) {
                 catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; failed("Dispatcharr recordings", e) }
                 try { logos.pruneCustom() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; failed("logo clean-up", e) }
                 try {
-                    if (settings.settings.first().autoLinkCatchUp) {
+                    val prov = db.providerDao().get(id)
+                    if (prov != null && !prov.type.mediaServer && settings.settings.first().autoLinkCatchUp) {
                         catchUpLinker.relink(id)
                     }
                 } catch (e: Exception) {
@@ -164,6 +165,8 @@ class AppContainer(context: Context) {
         )
     }
     val betterPosters: com.matflixtv.app.data.addons.BetterPostersRepository by betterPostersLazy
+    private val betterPostersRefreshLock = Any()
+    private var betterPostersRefreshJob: kotlinx.coroutines.Job? = null
     private suspend fun activeStremioMetaAddons(): List<com.matflixtv.app.data.source.StremioAddon> =
         db.providerDao().all()
             .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
@@ -259,7 +262,16 @@ class AppContainer(context: Context) {
         if (unifiedVodSourcesLazy.isInitialized()) unifiedVodSources.clear()
         if (vodPosterFallbackLazy.isInitialized()) vodPosterFallback.trimMemory(aggressive = true)
         if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive = true)
-        if (betterPostersLazy.isInitialized()) betterPosters.refreshNow()
+        if (betterPostersLazy.isInitialized()) {
+            synchronized(betterPostersRefreshLock) {
+                if (betterPostersRefreshJob?.isActive != true) {
+                    betterPostersRefreshJob = background.launch {
+                        runCatching { betterPosters.refresh(force = true) }
+                            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    }
+                }
+            }
+        }
     }
 
     /** Trims in-memory caches under OS memory pressure without force-initialising unused repositories. */

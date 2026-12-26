@@ -72,8 +72,9 @@ sealed interface ServerStep {
     data class SignIn(val name: String, val user: String = "", val password: String = "", val error: String? = null) : ServerStep // Jellyfin
     /** [provider] is the playlist to add, its skipLibraries filled in from [skip] by add(). */
     data class Libraries(val name: String, val libs: List<Triple<String, String, Kind>>, val skip: Set<String>, val provider: ProviderEntity) : ServerStep
+    data class ConfirmReconnect(val identity: String) : ServerStep
     data class Adding(val progress: String) : ServerStep
-    data class Done(val text: String) : ServerStep
+    data class Done(val text: String, @StringRes val titleRes: Int = R.string.set_b_plex_added) : ServerStep
     data class Failed(val text: String) : ServerStep
 }
 
@@ -286,19 +287,24 @@ class StremioAddFlow(
     override val addressStart = "https://"
     private val addons = LinkedHashMap<String, com.matflixtv.app.data.source.StremioAddon>()
 
+    private data class PendingLegacyReconnect(val providerId: Long, val key: String, val identity: String)
+
     private var reconnectProviderId: Long? = null
+    private var pendingLegacyReconnect: PendingLegacyReconnect? = null
 
     /** #42 Add-ons by address, no account. */
-    fun startAddons() { reconnectProviderId = null; addons.clear(); step.value = ServerStep.Address }
+    fun startAddons() { reconnectProviderId = null; pendingLegacyReconnect = null; addons.clear(); step.value = ServerStep.Address }
 
     /** Reconnects an existing Stremio account in place, preserving its catalogues, favourites, history, and progress. */
     fun startReconnect(providerId: Long) {
         reconnectProviderId = providerId
+        pendingLegacyReconnect = null
         start()
     }
 
     override fun cancel() {
         reconnectProviderId = null
+        pendingLegacyReconnect = null
         super.cancel()
     }
 
@@ -355,41 +361,104 @@ class StremioAddFlow(
             val existing = c.db.providerDao().get(targetReconnectId)
             if (existing != null && existing.type == ProviderType.STREMIO) {
                 val previousIdentity = existing.username?.trim()?.takeIf { it.isNotEmpty() }
-                if (!stremioAccountsCompatibleForReconnect(previousIdentity, resolvedIdentity)) {
-                    step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_different_account))
-                    return
+                when (evaluateStremioReconnectIdentity(previousIdentity, resolvedIdentity)) {
+                    StremioReconnectIdentityCheck.MATCHED -> {
+                        commitReconnect(existing, key, previousIdentity ?: resolvedIdentity.orEmpty())
+                        return
+                    }
+                    StremioReconnectIdentityCheck.MISMATCH -> {
+                        step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_different_account))
+                        return
+                    }
+                    StremioReconnectIdentityCheck.UNVERIFIED -> {
+                        step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
+                        return
+                    }
+                    StremioReconnectIdentityCheck.CONFIRM_LEGACY -> {
+                        val verified = resolvedIdentity!!.trim()
+                        pendingLegacyReconnect = PendingLegacyReconnect(existing.id, key, verified)
+                        step.value = ServerStep.ConfirmReconnect(verified)
+                        return
+                    }
                 }
-                val updated = existing.copy(
-                    password = key,
-                    username = previousIdentity ?: resolvedIdentity.orEmpty(),
-                )
-                c.db.providerDao().update(updated)
-                reconnectProviderId = null
-                c.stremioSession.onReconnected(existing.id)
-                c.clearStremioCaches()
-                step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
-                runCatching { c.providerRepository.syncNow(existing.id) }
-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-                step.value = ServerStep.Done(c.appContext.getString(R.string.stremio_reconnected))
-                return
             }
             reconnectProviderId = null
+            pendingLegacyReconnect = null
         }
         val cats = auth.catalogs(verifiedAddons)
         if (cats.isEmpty()) { step.value = ServerStep.Failed(c.appContext.getString(R.string.set_b_stremio_no_catalogs)); return }
         libraries("Stremio", cats, ProviderType.STREMIO, "https://api.strem.io", resolvedIdentity.orEmpty(), key)
     }
+
+    /** Completes a legacy reconnect only after the user explicitly confirms the Stremio account identity. */
+    fun confirmLegacyReconnect() {
+        val pending = pendingLegacyReconnect ?: return
+        launchStep {
+            val existing = c.db.providerDao().get(pending.providerId)
+            if (existing == null || existing.type != ProviderType.STREMIO) {
+                pendingLegacyReconnect = null
+                reconnectProviderId = null
+                step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
+                return@launchStep
+            }
+            commitReconnect(existing, pending.key, pending.identity)
+        }
+    }
+
+    private suspend fun commitReconnect(existing: ProviderEntity, key: String, confirmedIdentity: String) {
+        val updated = existing.copy(
+            password = key,
+            username = confirmedIdentity,
+        )
+        c.db.providerDao().update(updated)
+        reconnectProviderId = null
+        pendingLegacyReconnect = null
+        c.stremioSession.onReconnected(existing.id)
+        c.clearStremioCaches()
+        step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
+        val syncOutcome = runCatching { c.providerRepository.syncNow(existing.id) }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+        step.value = if (syncOutcome.isSuccess) {
+            ServerStep.Done(
+                text = c.appContext.getString(R.string.stremio_reconnected),
+                titleRes = R.string.stremio_reconnected_title,
+            )
+        } else {
+            android.util.Log.w(
+                "Stremio",
+                "Stremio reconnected for provider=${existing.id}, but catalogue refresh failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
+            )
+            ServerStep.Done(
+                text = c.appContext.getString(R.string.stremio_reconnected_sync_failed),
+                titleRes = R.string.stremio_reconnected_partial_title,
+            )
+        }
+    }
+}
+
+internal enum class StremioReconnectIdentityCheck {
+    /** Stored identity and newly authenticated identity both exist and match. */
+    MATCHED,
+    /** Legacy Stremio provider had no stored identity, but the new sign-in returned a verified identity requiring explicit confirmation. */
+    CONFIRM_LEGACY,
+    /** Stored identity and newly authenticated identity belong to different accounts. */
+    MISMATCH,
+    /** Newly authenticated identity could not be verified — never silently assume a match. */
+    UNVERIFIED,
 }
 
 /**
- * Returns `true` if reconnecting with [newIdentity] is safe to update [existingIdentity]'s provider record
- * in place without transferring favourites/history across different Stremio accounts.
- * Legacy records without a stored identity (`existingIdentity == null`) remain reconnectable.
+ * Classifies whether reconnecting with [newIdentity] may update [existingIdentity]'s provider record
+ * in place without risking associating another Stremio account with existing favourites/history/progress.
  */
-internal fun stremioAccountsCompatibleForReconnect(existingIdentity: String?, newIdentity: String?): Boolean {
-    val prev = existingIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-    val next = newIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-    return prev.equals(next, ignoreCase = true)
+internal fun evaluateStremioReconnectIdentity(existingIdentity: String?, newIdentity: String?): StremioReconnectIdentityCheck {
+    val next = newIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return StremioReconnectIdentityCheck.UNVERIFIED
+    val prev = existingIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return StremioReconnectIdentityCheck.CONFIRM_LEGACY
+    return if (prev.equals(next, ignoreCase = true)) {
+        StremioReconnectIdentityCheck.MATCHED
+    } else {
+        StremioReconnectIdentityCheck.MISMATCH
+    }
 }
 
 /** The add-on playlist's address (its add-ons are kept with the sign-ins). shortcut: one such playlist; more add-ons join it. */
@@ -464,8 +533,9 @@ internal fun serverStepHeader(flow: ServerAddFlow, s: ServerStep): Pair<String, 
     is ServerStep.Addons -> stringResource(R.string.set_b_stremio_addons) to (s.error ?: s.names.joinToString())
     is ServerStep.SignIn -> stringResource(R.string.set_b_jf_sign_in_title, s.name) to (s.error ?: stringResource((flow as PasswordSignIn).signInExplRes))
     is ServerStep.Libraries -> stringResource(R.string.set_b_plex_pick_libraries, s.name) to ""
+    is ServerStep.ConfirmReconnect -> stringResource(R.string.stremio_reconnect_confirm_title) to stringResource(R.string.stremio_reconnect_confirm_body, s.identity)
     is ServerStep.Adding -> stringResource(R.string.set_b_plex_adding) to s.progress
-    is ServerStep.Done -> stringResource(R.string.set_b_plex_added) to s.text
+    is ServerStep.Done -> stringResource(s.titleRes) to s.text
     is ServerStep.Failed -> stringResource(R.string.set_b_plex_failed_title) to s.text
 }
 
@@ -513,6 +583,12 @@ internal fun ServerFlowStepBody(
             EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", Modifier.testTag("stremio_password_row"), secret = true) { jf.setPassword(it) }
             SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null, Modifier.testTag("stremio_sign_in_row")) { stay { jf.signIn() } }
         }
+        is ServerStep.ConfirmReconnect -> SettingRow(
+            stringResource(R.string.stremio_reconnect_confirm_action, step.identity),
+            "",
+            null,
+            firstMod.testTag("stremio_confirm_reconnect_row"),
+        ) { stay { (flow as StremioAddFlow).confirmLegacyReconnect() } }
         is ServerStep.Libraries -> Unit // Rendered via shared ServerLibrariesSelector with a pinned bottom-right Continue button.
         else -> Unit
     }

@@ -196,6 +196,14 @@ class MigrationTest {
             db.execSQL("INSERT INTO channel (id,providerId,categoryId,remoteId,name,hidden,streamUrl,archiveDays) VALUES (2,1,NULL,'r2','BBC One HD',0,'http://s/2',7)")
         }
         helper.runMigrationsAndValidate(DB, 36, true, AppDatabase.MIGRATION_35_36).use { db ->
+            db.query("SELECT name FROM provider WHERE id = 1").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("p", c.getString(0))
+            }
+            db.query("SELECT count(*) FROM channel").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(2, c.getInt(0))
+            }
             db.execSQL("INSERT INTO catchup_link (channelId,providerId,donorChannelId,donorArchiveDays,confidence,updatedAt) VALUES (1,1,2,7,180,1000)")
             db.query("SELECT donorChannelId, donorArchiveDays, confidence FROM catchup_link WHERE channelId = 1").use { c ->
                 c.moveToFirst()

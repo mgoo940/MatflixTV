@@ -5,12 +5,12 @@ import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.CatchUpLinkEntity
 import com.matflixtv.app.data.db.ChannelEntity
 import com.matflixtv.app.data.db.SQL_CHUNK
-import com.matflixtv.app.data.epg.normaliseChannelName
 import com.matflixtv.app.data.model.Kind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -248,7 +248,7 @@ object CatchUpMatcher {
 
         return ChannelProfile(
             candidate = c,
-            baseKey = baseKey.ifEmpty { normaliseChannelName(c.name) },
+            baseKey = baseKey.ifEmpty { fallbackBaseKey(c.name) },
             country = country,
             region = region,
             timeshift = timeshift,
@@ -259,6 +259,10 @@ object CatchUpMatcher {
             qualityScore = qualityScore(c.name),
         )
     }
+
+    /** Conservative local fallback when stripping quality/country tokens leaves no base name. */
+    private fun fallbackBaseKey(name: String): String =
+        NON_ALNUM_RX.replace(name.trim().lowercase(Locale.ROOT), " ").trim()
 
     /**
      * Evaluates whether [donor] is a high-confidence catch-up source for [target].
@@ -367,6 +371,47 @@ object CatchUpMatcher {
         return results
     }
 
+    /**
+     * Returns the subset of channel IDs that participate in at least one structurally compatible
+     * `(target, donor)` candidate pair, so SQLite programme-window queries only inspect channels
+     * that actually need schedule-conflict verification.
+     */
+    internal fun candidateChannelIdsForScheduleCheck(candidates: List<Candidate>): Set<Long> {
+        if (candidates.isEmpty()) return emptySet()
+        val profiles = candidates.map(::profileOf)
+        val donors = profiles.filter {
+            !it.candidate.hidden &&
+                it.candidate.streamUrl.isNotBlank() &&
+                (it.candidate.archiveDays ?: 0) > 0
+        }
+        if (donors.isEmpty()) return emptySet()
+
+        val byBaseKey = HashMap<String, MutableList<ChannelProfile>>(donors.size)
+        val byTvgKey = HashMap<String, MutableList<ChannelProfile>>(donors.size)
+        val byEpgKey = HashMap<String, MutableList<ChannelProfile>>(donors.size)
+        for (d in donors) {
+            if (d.baseKey.length >= 2) byBaseKey.getOrPut(d.baseKey) { ArrayList(2) }.add(d)
+            d.tvgKey?.let { byTvgKey.getOrPut(it) { ArrayList(2) }.add(d) }
+            d.epgKey?.let { byEpgKey.getOrPut(it) { ArrayList(2) }.add(d) }
+        }
+
+        val needed = HashSet<Long>()
+        for (target in profiles) {
+            if (target.candidate.hidden || (target.candidate.archiveDays ?: 0) > 0) continue
+            val pool = LinkedHashSet<ChannelProfile>(4)
+            if (target.baseKey.length >= 2) byBaseKey[target.baseKey]?.let(pool::addAll)
+            target.tvgKey?.let { byTvgKey[it]?.let(pool::addAll) }
+            target.epgKey?.let { byEpgKey[it]?.let(pool::addAll) }
+            for (donor in pool) {
+                if (matchConfidence(target, donor) != null) {
+                    needed.add(target.candidate.id)
+                    needed.add(donor.candidate.id)
+                }
+            }
+        }
+        return needed
+    }
+
     private fun isBetterDonor(
         candidate: ChannelProfile,
         candidateConfidence: Int,
@@ -396,52 +441,56 @@ object CatchUpMatcher {
 
 /**
  * Coordinates computing, caching, and invalidating automatic catch-up donor links per playlist.
- * Runs off the main UI thread and uses per-provider locking to avoid duplicate work.
+ *
+ * Workload safeguards for low-powered Fire TV devices:
+ * - Runs off the main thread and serialises heavy linking across providers via [workMutex] so
+ *   playlist sync, EPG refresh, and manual toggles never pile up concurrently.
+ * - Bails out immediately (zero EPG/programme queries) when a playlist has no eligible catch-up
+ *   donors or no non-catch-up targets.
+ * - Skips redundant recomputation when the structural channel + EPG-link fingerprint is unchanged.
+ * - Queries `programmeDao().window(...)` ONLY for channels that actually participate in a
+ *   candidate `(target, donor)` match rather than scanning the entire playlist's EPG history.
  */
 class CatchUpLinker(
     private val db: AppDatabase,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private val locks = ConcurrentHashMap<Long, Mutex>()
+    private val workMutex = Mutex()
     private val checkedProviders = ConcurrentHashMap.newKeySet<Long>()
+    private val lastFingerprints = ConcurrentHashMap<Long, Long>()
 
     /** Recomputes and caches catch-up donor links for [providerId]. */
-    suspend fun relink(providerId: Long): Int = withContext(Dispatchers.Default) {
-        val lock = locks.computeIfAbsent(providerId) { Mutex() }
-        lock.withLock {
+    suspend fun relink(providerId: Long, force: Boolean = false): Int = withContext(Dispatchers.Default) {
+        workMutex.withLock {
             val channels = db.channelDao().byProvider(providerId)
-            if (channels.isEmpty()) {
-                db.catchUpLinkDao().replaceForProvider(providerId, emptyList())
+            val hasEligibleDonor = channels.any { !it.hidden && (it.archiveDays ?: 0) > 0 && it.streamUrl.isNotBlank() }
+            val hasEligibleTarget = channels.any { !it.hidden && (it.archiveDays ?: 0) <= 0 }
+            if (!hasEligibleDonor || !hasEligibleTarget) {
+                if (db.catchUpLinkDao().countForProvider(providerId) > 0) {
+                    db.catchUpLinkDao().replaceForProvider(providerId, emptyList())
+                }
+                lastFingerprints[providerId] = 0L
                 checkedProviders.add(providerId)
                 return@withLock 0
             }
+
             val categoriesById = db.categoryDao().all(providerId, Kind.LIVE).associateBy { it.id }
             val linksByChannel = channels.map { it.id }.chunked(SQL_CHUNK)
                 .flatMap { db.epgDao().linksFor(it) }
                 .filter { !it.isNoGuide }
                 .associateBy { it.channelId }
 
-            // Fetch a small current/recent programme sample (last 6h to +2h) for channels with EPG links to reject conflicting schedules.
-            val currentMs = now()
-            val sampleStart = currentMs - 6 * 3_600_000L
-            val sampleEnd = currentMs + 2 * 3_600_000L
-            val epgKeys = linksByChannel.values.map { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }.distinct()
-            val titlesByEpgKey = HashMap<String, MutableSet<String>>()
-            if (epgKeys.isNotEmpty()) {
-                for (chunk in epgKeys.chunked(SQL_CHUNK)) {
-                    for (p in db.programmeDao().inWindow(chunk, sampleStart, sampleEnd)) {
-                        val normTitle = p.title.trim().lowercase()
-                        if (normTitle.length >= 3) {
-                            titlesByEpgKey.getOrPut(p.epgChannelKey) { HashSet(4) }.add(normTitle)
-                        }
-                    }
-                }
+            val fingerprint = computeInputFingerprint(channels, linksByChannel)
+            if (!force && lastFingerprints[providerId] == fingerprint) {
+                checkedProviders.add(providerId)
+                return@withLock db.catchUpLinkDao().countForProvider(providerId)
             }
 
-            val candidates = channels.map { ch ->
+            // Pass 1: build structural candidates without programme titles and identify only the channels
+            // that actually have a structurally compatible donor/target match.
+            val baseCandidates = channels.map { ch ->
                 val cat = ch.categoryId?.let(categoriesById::get)
                 val epgLink = linksByChannel[ch.id]
-                val epgKey = epgLink?.let { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }
                 CatchUpMatcher.Candidate(
                     id = ch.id,
                     providerId = ch.providerId,
@@ -453,8 +502,41 @@ class CatchUpLinker(
                     streamUrl = ch.streamUrl,
                     hidden = ch.hidden,
                     epgXmltvId = epgLink?.xmltvId,
-                    recentProgrammeTitles = epgKey?.let(titlesByEpgKey::get).orEmpty(),
                 )
+            }
+
+            val scheduleCheckIds = CatchUpMatcher.candidateChannelIdsForScheduleCheck(baseCandidates)
+
+            // Pass 2: fetch a compact current/recent programme sample (last 6h to +2h) ONLY for candidate-matched channels.
+            val titlesByEpgKey = HashMap<String, MutableSet<String>>()
+            if (scheduleCheckIds.isNotEmpty()) {
+                val epgKeys = scheduleCheckIds.mapNotNull { chId ->
+                    linksByChannel[chId]?.let { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }
+                }.distinct()
+                if (epgKeys.isNotEmpty()) {
+                    val currentMs = now()
+                    val sampleStart = currentMs - 6 * 3_600_000L
+                    val sampleEnd = currentMs + 2 * 3_600_000L
+                    for (chunk in epgKeys.chunked(SQL_CHUNK)) {
+                        for (p in db.programmeDao().window(chunk, sampleStart, sampleEnd)) {
+                            val normTitle = p.title.trim().lowercase(Locale.ROOT)
+                            if (normTitle.length >= 3) {
+                                titlesByEpgKey.getOrPut(p.epgChannelKey) { HashSet(4) }.add(normTitle)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val candidates = if (titlesByEpgKey.isEmpty()) {
+                baseCandidates
+            } else {
+                baseCandidates.map { cand ->
+                    val epgLink = linksByChannel[cand.id]
+                    val epgKey = epgLink?.let { com.matflixtv.app.data.db.ProgrammeEntity.key(it.sourceId, it.xmltvId) }
+                    val titles = epgKey?.let(titlesByEpgKey::get)
+                    if (titles.isNullOrEmpty()) cand else cand.copy(recentProgrammeTitles = titles)
+                }
             }
 
             val decisions = CatchUpMatcher.computeLinks(candidates)
@@ -470,6 +552,7 @@ class CatchUpLinker(
                 )
             }
             db.catchUpLinkDao().replaceForProvider(providerId, entities)
+            lastFingerprints[providerId] = fingerprint
             checkedProviders.add(providerId)
             runCatching { Log.i("CatchUpLinker", "Linked ${entities.size} catch-up sources for provider=$providerId") }
             entities.size
@@ -504,8 +587,30 @@ class CatchUpLinker(
         if (!valid) {
             // Donor disappeared or lost catch-up: invalidate stale link immediately.
             withContext(Dispatchers.IO) { db.catchUpLinkDao().deleteForChannel(ch.id) }
+            lastFingerprints.remove(ch.providerId)
             return null
         }
         return donor
+    }
+
+    private fun computeInputFingerprint(
+        channels: List<ChannelEntity>,
+        linksByChannel: Map<Long, com.matflixtv.app.data.db.EpgLinkEntity>,
+    ): Long {
+        var h = 1125899906842597L
+        for (ch in channels) {
+            h = h * 31L + ch.id
+            h = h * 31L + ch.name.hashCode()
+            h = h * 31L + (ch.archiveDays ?: -1)
+            h = h * 31L + if (ch.hidden) 1 else 0
+            h = h * 31L + (ch.categoryId ?: -1L)
+            h = h * 31L + (ch.tvgId?.hashCode() ?: 0)
+            val link = linksByChannel[ch.id]
+            if (link != null) {
+                h = h * 31L + link.sourceId
+                h = h * 31L + link.xmltvId.hashCode()
+            }
+        }
+        return h
     }
 }

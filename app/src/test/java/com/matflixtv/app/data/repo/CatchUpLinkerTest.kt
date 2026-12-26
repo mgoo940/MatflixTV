@@ -164,5 +164,114 @@ class CatchUpLinkerTest {
         assertNull(linker.resolveDonor(target, autoLinkEnabled = false))
         // Native catch-up channel always resolves itself regardless of toggle
         assertEquals(donor.id, linker.resolveDonor(donor, autoLinkEnabled = false)?.id)
+
+        // Second relink with unchanged playlist/EPG inputs reuses existing links without rebuilding
+        assertEquals(1, linker.relink(providerId))
+        assertEquals(1, linker.relink(providerId, force = true))
+    }
+
+    @Test
+    fun relinkUsesProgrammeWindowToRejectConflictingEpgSchedules() = runTest {
+        val nowMs = 1_700_000_000_000L
+        val providerId = db.insertTestProvider("Matflix TV")
+        db.categoryDao().upsert(
+            listOf(
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "raw", name = "UK | RAW", country = "UK"),
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "sky", name = "UK | SKY TV", country = "UK"),
+            ),
+        )
+        val cats = db.categoryDao().byRemoteIds(providerId, Kind.LIVE).associateBy { it.remoteId }
+        db.channelDao().upsert(
+            listOf(
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("raw").id,
+                    remoteId = "ch_a",
+                    name = "UK: Comedy Central FHD",
+                    logo = null,
+                    number = 10,
+                    tvgId = null,
+                    streamUrl = "http://live/a",
+                    archiveDays = null,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("sky").id,
+                    remoteId = "ch_b",
+                    name = "UK: Comedy Central HD",
+                    logo = null,
+                    number = 11,
+                    tvgId = null,
+                    streamUrl = "http://live/b",
+                    archiveDays = 7,
+                ),
+            ),
+        )
+        val channels = db.channelDao().byProvider(providerId).associateBy { it.remoteId }
+        val target = channels.getValue("ch_a")
+        val donor = channels.getValue("ch_b")
+
+        val sourceId = db.epgDao().insertSource(
+            com.matflixtv.app.data.db.EpgSourceEntity(
+                providerId = providerId,
+                url = "http://epg/uk.xml",
+                priority = 0,
+            ),
+        )
+        db.epgDao().upsertLinks(
+            listOf(
+                com.matflixtv.app.data.db.EpgLinkEntity(target.id, sourceId, "cc.main.uk", manual = false),
+                com.matflixtv.app.data.db.EpgLinkEntity(donor.id, sourceId, "cc.extra.uk", manual = false),
+            ),
+        )
+        db.programmeDao().insertAll(
+            listOf(
+                com.matflixtv.app.data.db.ProgrammeEntity(
+                    sourceId = sourceId,
+                    epgChannelKey = com.matflixtv.app.data.db.ProgrammeEntity.key(sourceId, "cc.main.uk"),
+                    start = nowMs - 3_600_000L,
+                    stop = nowMs + 3_600_000L,
+                    title = "Friends",
+                    desc = null,
+                    episodeNum = null,
+                    icon = null,
+                ),
+                com.matflixtv.app.data.db.ProgrammeEntity(
+                    sourceId = sourceId,
+                    epgChannelKey = com.matflixtv.app.data.db.ProgrammeEntity.key(sourceId, "cc.extra.uk"),
+                    start = nowMs - 3_600_000L,
+                    stop = nowMs + 3_600_000L,
+                    title = "South Park",
+                    desc = null,
+                    episodeNum = null,
+                    icon = null,
+                ),
+            ),
+        )
+
+        val linked = linker.relink(providerId)
+        assertEquals(0, linked)
+        assertNull(linker.resolveDonor(target, autoLinkEnabled = true))
+    }
+
+    @Test
+    fun relinkSkipsWorkWhenPlaylistHasNoCatchUpDonors() = runTest {
+        val providerId = db.insertTestProvider("No Archive")
+        db.channelDao().upsert(
+            listOf(
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = null,
+                    remoteId = "ch1",
+                    name = "UK: BBC One HD",
+                    logo = null,
+                    number = 1,
+                    tvgId = null,
+                    streamUrl = "http://live/1",
+                    archiveDays = null,
+                ),
+            ),
+        )
+        assertEquals(0, linker.relink(providerId))
     }
 }

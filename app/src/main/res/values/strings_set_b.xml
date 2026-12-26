@@ -622,6 +622,13 @@
     <string name="stremio_session_expired_title">Stremio session expired</string>
     <string name="stremio_session_expired_body">Your Stremio account needs to be reconnected. Please sign in again to restore access to your Stremio content.</string>
     <string name="stremio_session_reconnect">Reconnect account</string>
-    <string name="stremio_reconnected">Your Stremio account has been reconnected.</string>
+    <string name="stremio_reconnected_title">Stremio account reconnected</string>
+    <string name="stremio_reconnected">Your Stremio account has been reconnected and your catalogue has been updated.</string>
+    <string name="stremio_reconnected_partial_title">Account reconnected — update incomplete</string>
+    <string name="stremio_reconnected_sync_failed">Your Stremio account was reconnected, but refreshing the catalogue failed. You can retry the update from Settings.</string>
     <string name="stremio_reconnect_different_account">Signed in to a different Stremio account. Sign in to the original account to keep your history and favourites, or add the new account separately.</string>
+    <string name="stremio_reconnect_unverified">Could not verify which Stremio account signed in. Please try again or sign in with your Stremio email and password to protect your history and favourites.</string>
+    <string name="stremio_reconnect_confirm_title">Confirm Stremio account</string>
+    <string name="stremio_reconnect_confirm_body">Confirm that %1$s is the same Stremio account previously linked here. Connecting a different account would mix your saved history and favourites.</string>
+    <string name="stremio_reconnect_confirm_action">Confirm reconnect (%1$s)</string>
 </resources>
