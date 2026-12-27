@@ -129,23 +129,31 @@ fun AppearanceLiveRows(vm: SettingsViewModel, first: FocusRequester) {
     }
 }
 
-/** Appearance › Movies & Series: rows, title size, and Poster Source (BetterPosters vs Playlist Only). */
+/** Appearance › Movies & Series: rows, title size, and Poster Source (Playlist Artwork vs BetterPosters). */
 @Composable
 fun AppearanceVodRows(vm: SettingsViewModel, first: FocusRequester) {
     val s by vm.settings.collectAsState()
     val bp by vm.betterPostersState.collectAsState()
-    androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshBetterPosters(force = false) }
+    val betterPostersSelected = s.posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST
+    androidx.compose.runtime.LaunchedEffect(betterPostersSelected) {
+        if (betterPostersSelected) vm.refreshBetterPosters(force = false)
+    }
     val statusText = when (bp.status) {
         com.matflixtv.app.data.addons.BetterPostersStatus.DETECTED -> stringResource(R.string.set_a_poster_status_detected)
         com.matflixtv.app.data.addons.BetterPostersStatus.NOT_INSTALLED -> stringResource(R.string.set_a_poster_status_not_installed)
         com.matflixtv.app.data.addons.BetterPostersStatus.NOT_CONNECTED -> stringResource(R.string.set_a_poster_status_not_connected)
         com.matflixtv.app.data.addons.BetterPostersStatus.CHECKING -> stringResource(R.string.set_a_poster_status_checking)
     }
+    val posterSourceExpl = if (betterPostersSelected) {
+        stringResource(R.string.set_a_poster_source_expl) + " · " + statusText
+    } else {
+        stringResource(R.string.set_a_poster_source_expl)
+    }
     ChoiceRow(stringResource(R.string.set_a_vod_rows), stringResource(R.string.set_a_vod_rows_expl), listOf(false, true), s.vodTwoRows, { if (it) stringResource(R.string.set_a_vod_rows_2) else stringResource(R.string.set_a_vod_rows_1) }, Modifier.focusRequester(first), default = AppSettings().vodTwoRows, onPick = { v -> vm.update { it.copy(vodTwoRows = v) } })
     ChoiceRow(stringResource(R.string.set_a_title_size), stringResource(R.string.set_a_title_size_vod_expl), TitleSize.entries, s.vodTitleSize, { stringResource(it.labelRes) }, default = AppSettings().vodTitleSize, onPick = { v -> vm.update { it.copy(vodTitleSize = v) } })
     ChoiceRow(
         stringResource(R.string.set_a_poster_source),
-        stringResource(R.string.set_a_poster_source_expl) + " · " + statusText,
+        posterSourceExpl,
         com.matflixtv.app.data.settings.PosterSource.entries,
         s.posterSource,
         { stringResource(it.labelRes) },

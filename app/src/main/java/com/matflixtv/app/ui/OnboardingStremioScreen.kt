@@ -59,7 +59,7 @@ import com.matflixtv.app.ui.settings.serverStepHeader
 import com.matflixtv.app.ui.theme.LocalTheme
 
 /**
- * Optional initial-setup step positioned after Languages/Countries, Theme selection, and Favourites,
+ * Optional initial-setup step positioned after Languages/Countries and Favourites,
  * immediately before entering Matflix TV.
  *
  * Reuses [StremioAddFlow] directly so QR code linking, device code linking, email/password sign-in,

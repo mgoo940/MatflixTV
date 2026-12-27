@@ -222,11 +222,58 @@ class SettingsRepositoryTest {
         assertEquals(GuideChannelDisplay.BOTH, repo.settings.first().resetAppearance().guideDisplay)
     }
 
-    @Test fun posterSourceDefaultsToBetterPostersAndPersists() = runTest {
-        assertEquals(PosterSource.BETTER_POSTERS_FIRST, repo.settings.first().posterSource)
-        repo.update { it.copy(posterSource = PosterSource.PLAYLIST_ONLY) }
-        assertEquals(PosterSource.PLAYLIST_ONLY, SettingsRepository(prefs).settings.first().posterSource)
-        assertEquals(PosterSource.BETTER_POSTERS_FIRST, repo.settings.first().resetAppearance().posterSource)
+    @Test fun posterSourceDefaultsToPlaylistArtworkAndRestoresOnReset() = runTest {
+        assertEquals(PosterSource.PLAYLIST_ONLY, repo.settings.first().posterSource)
+        repo.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
+        assertEquals(PosterSource.BETTER_POSTERS_FIRST, SettingsRepository(prefs).settings.first().posterSource)
+        assertEquals(PosterSource.PLAYLIST_ONLY, repo.settings.first().resetAppearance().posterSource)
+    }
+
+    @Test fun posterSourceV132MigrationMigratesBetterPostersOnceAndPreservesOtherSettings() = runTest {
+        // Simulate an existing pre-1.3.2 installation with BetterPosters selected and custom settings.
+        prefs.edit { p ->
+            p[androidx.datastore.preferences.core.stringPreferencesKey("poster_source")] = PosterSource.BETTER_POSTERS_FIRST.name
+            p[androidx.datastore.preferences.core.stringPreferencesKey("theme")] = ThemeId.LIQUID_GLASS.name
+            p[androidx.datastore.preferences.core.intPreferencesKey("audio_delay_ms")] = 250
+            p[androidx.datastore.preferences.core.booleanPreferencesKey("vod_two_rows")] = true
+            p[androidx.datastore.preferences.core.intPreferencesKey("buffer_seconds")] = 15
+        }
+
+        // First launch on 1.3.2 migrates BetterPosters -> Playlist Artwork and marks completion.
+        val migrated = repo.migratePosterSourceDefaultV132()
+        assertEquals(true, migrated)
+        val afterMigration = SettingsRepository(prefs).settings.first()
+        assertEquals(PosterSource.PLAYLIST_ONLY, afterMigration.posterSource)
+        // All other user settings remain untouched.
+        assertEquals(ThemeId.LIQUID_GLASS, afterMigration.theme)
+        assertEquals(250, afterMigration.audioDelayMs)
+        assertEquals(true, afterMigration.vodTwoRows)
+        assertEquals(15, afterMigration.bufferSeconds)
+        assertEquals(true, prefs.data.first()[SettingsRepository.KEY_POSTER_SOURCE_V132_MIGRATED])
+
+        // User manually re-enables BetterPosters after migration.
+        repo.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
+        assertEquals(PosterSource.BETTER_POSTERS_FIRST, SettingsRepository(prefs).settings.first().posterSource)
+
+        // Subsequent app restarts and future updates must NOT repeat the migration.
+        val restartedRepo = SettingsRepository(prefs)
+        assertFalse(restartedRepo.migratePosterSourceDefaultV132())
+        assertEquals(PosterSource.BETTER_POSTERS_FIRST, restartedRepo.settings.first().posterSource)
+        assertEquals(ThemeId.LIQUID_GLASS, restartedRepo.settings.first().theme)
+        assertEquals(250, restartedRepo.settings.first().audioDelayMs)
+    }
+
+    @Test fun posterSourceV132MigrationLeavesExistingPlaylistArtworkUnchanged() = runTest {
+        prefs.edit { p ->
+            p[androidx.datastore.preferences.core.stringPreferencesKey("poster_source")] = PosterSource.PLAYLIST_ONLY.name
+            p[androidx.datastore.preferences.core.stringPreferencesKey("theme")] = ThemeId.CELESTIAL_PLUS.name
+        }
+
+        assertFalse(repo.migratePosterSourceDefaultV132())
+        val after = SettingsRepository(prefs).settings.first()
+        assertEquals(PosterSource.PLAYLIST_ONLY, after.posterSource)
+        assertEquals(ThemeId.CELESTIAL_PLUS, after.theme)
+        assertEquals(true, prefs.data.first()[SettingsRepository.KEY_POSTER_SOURCE_V132_MIGRATED])
     }
 
     @Test fun timeshiftDefaultsTo30MinutesAndPreservesExistingSavedChoices() = runTest {

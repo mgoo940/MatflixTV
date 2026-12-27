@@ -198,6 +198,27 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
 
     val settings: Flow<AppSettings> = prefs.data.map { it.toSettings() }.distinctUntilChanged()
 
+    /**
+     * One-time 1.3.2 settings migration that switches existing BetterPosters artwork preferences
+     * back to Playlist Artwork ([PosterSource.PLAYLIST_ONLY]).
+     *
+     * Runs once per installation, persists [KEY_POSTER_SOURCE_V132_MIGRATED] in DataStore, leaves
+     * all other settings untouched, and allows users to manually re-enable BetterPosters afterwards
+     * across restarts, reboots, and future app updates.
+     */
+    suspend fun migratePosterSourceDefaultV132(): Boolean {
+        var migrated = false
+        prefs.edit { p ->
+            if (p[KEY_POSTER_SOURCE_V132_MIGRATED] == true) return@edit
+            if (p[posterSource] == PosterSource.BETTER_POSTERS_FIRST.name) {
+                p[posterSource] = PosterSource.PLAYLIST_ONLY.name
+                migrated = true
+            }
+            p[KEY_POSTER_SOURCE_V132_MIGRATED] = true
+        }
+        return migrated
+    }
+
     suspend fun update(change: (AppSettings) -> AppSettings) {
         prefs.edit { p -> p.write(change(p.toSettings()).clamped()) }
     }
@@ -259,7 +280,13 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             vodTitleSize = TitleSize.entries.find { it.name == this[vodTitleSize] } ?: d.vodTitleSize,
             epgTextSize = EpgTextSize.entries.find { it.name == this[epgTextSize] } ?: d.epgTextSize,
             guideDisplay = GuideChannelDisplay.entries.find { it.name == this[guideDisplay] } ?: if (this[guideLogos] == true) GuideChannelDisplay.LOGO else d.guideDisplay,
-            posterSource = PosterSource.entries.find { it.name == this[posterSource] } ?: d.posterSource,
+            posterSource = PosterSource.entries.find { it.name == this[posterSource] }?.let { stored ->
+                if (this[KEY_POSTER_SOURCE_V132_MIGRATED] != true && stored == PosterSource.BETTER_POSTERS_FIRST) {
+                    PosterSource.PLAYLIST_ONLY
+                } else {
+                    stored
+                }
+            } ?: d.posterSource,
             vodSort = VodSort.entries.find { it.name == this[vodSort] } ?: d.vodSort,
             parentalOn = this[parentalOn] ?: d.parentalOn,
             parentalPin = this[parentalPin], parentalWord = this[parentalWord],
@@ -410,6 +437,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[epgTextSize] = s.epgTextSize.name
         this[guideDisplay] = s.guideDisplay.name
         this[posterSource] = s.posterSource.name
+        this[KEY_POSTER_SOURCE_V132_MIGRATED] = true
         this[vodSort] = s.vodSort.name
         this[parentalOn] = s.parentalOn
         if (s.parentalPin != null) this[parentalPin] = s.parentalPin else remove(parentalPin)
@@ -512,13 +540,15 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         }
     }
 
-    private companion object {
-        val OLD_LOGO = mapOf("PLAYLIST" to "PLAYLIST", "PLAYLIST_FILLED" to "PLAYLIST,OPEN_SOURCE", "TV_LOGOS" to "OPEN_SOURCE",
+    companion object {
+        internal val KEY_POSTER_SOURCE_V132_MIGRATED = booleanPreferencesKey("poster_source_v132_migrated")
+
+        private val OLD_LOGO = mapOf("PLAYLIST" to "PLAYLIST", "PLAYLIST_FILLED" to "PLAYLIST,OPEN_SOURCE", "TV_LOGOS" to "OPEN_SOURCE",
             "MY_PACK" to "PACK,PLAYLIST", "MY_PACK_FILLED" to "PACK,OPEN_SOURCE,PLAYLIST")
-        val OLD_GUIDE = mapOf("PLAYLIST" to "PLAYLIST", "PLAYLIST_FILLED" to "PLAYLIST,OPEN_SOURCE", "EPGSHARE" to "OPEN_SOURCE")
+        private val OLD_GUIDE = mapOf("PLAYLIST" to "PLAYLIST", "PLAYLIST_FILLED" to "PLAYLIST,OPEN_SOURCE", "EPGSHARE" to "OPEN_SOURCE")
 
         /** Known names in order, no repeats; null when nothing usable is left (the first priority can't be empty). */
-        fun <T : Enum<T>> order(s: String?, all: List<T>): List<T>? =
+        private fun <T : Enum<T>> order(s: String?, all: List<T>): List<T>? =
             s?.split(',')?.mapNotNull { n -> all.find { it.name == n.trim() } }?.distinct()?.takeIf { it.isNotEmpty() }
     }
 }

@@ -106,7 +106,6 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
     var sendLogs by remember { mutableStateOf(false) }
     val firstRun = editing == null && vm.stack.collectAsState().value.size == 1
     var page by rememberSaveable { mutableStateOf(if (firstRun) SetupPage.WELCOME else SetupPage.FORM) }
-    var themeDone by rememberSaveable { mutableStateOf(false) }
     // Where the form's focus starts: Save once there is something to send again or to correct, else its first row.
     var toSave by remember { mutableStateOf(false) }
     val start = remember { FocusRequester() }
@@ -174,20 +173,15 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
     val flow = state.busy || state.countries != null || state.popular != null || state.stremioOffer || state.result != null
     // Every page but Welcome, which has its own; not over a form scrolled under it.
     if (flow || when (page) { SetupPage.WELCOME -> false; SetupPage.FORM -> scroll.value == 0; else -> true }) SetupLogo()
-    when {
-        state.busy -> {
+    when (resolveOnboardingStage(firstRun, page, state)) {
+        OnboardingStage.LOADING -> {
             toSave = true // cancelled or failed: what was typed is still here
             LoadingScreen(state, onLeave = vm::leaveImport)
             return
         }
-        state.countries != null -> { CountriesScreen(state, vm::chooseCountries); return }
-        // First run, before favourites (or Stremio / summary when there are none): pick a theme.
-        firstRun && state.job == FormJob.ADD && !themeDone && (state.popular != null || state.stremioOffer || state.result != null) -> {
-            ThemePickScreen(settingsVm.settings.collectAsState().value.theme, onPick = { t -> settingsVm.update { it.withTheme(t) } }, onDone = { themeDone = true })
-            return
-        }
-        state.popular != null -> { FavouritesScreen(state, vm::pickFavourites); return }
-        state.stremioOffer -> {
+        OnboardingStage.COUNTRIES -> { CountriesScreen(state, vm::chooseCountries); return }
+        OnboardingStage.FAVOURITES -> { FavouritesScreen(state, vm::pickFavourites); return }
+        OnboardingStage.STREMIO -> {
             OnboardingStremioScreen(
                 flow = settingsVm.stremio,
                 onLinked = vm::completeStremioOnboarding,
@@ -195,23 +189,24 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
             )
             return
         }
-        state.result != null -> {
+        OnboardingStage.DONE -> {
             if (state.job == FormJob.RESTORE) LaunchedEffect(Unit) { settingsVm.cancelRestore() } // its logins are done with
             PlaylistDoneScreen(state, onFinish = { if (state.job != FormJob.EDIT) vm.done() else vm.back() }, onBack = if (firstRun) vm::done else null)
             return
         }
-        firstRun && page == SetupPage.WELCOME -> {
+        OnboardingStage.WELCOME -> {
             WelcomeScreen(phoneForm, onRemote = { page = SetupPage.FORM }, onRestore = { page = SetupPage.RESTORE }, onFollow = { page = SetupPage.FOLLOWER })
             return
         }
-        firstRun && page == SetupPage.RESTORE -> {
+        OnboardingStage.RESTORE -> {
             RestorePage(settingsVm, state.error, onRestore = { b, logins -> vm.restoreBackup(b, logins, settingsVm::restoreMessage) }) { settingsVm.cancelRestore(); page = SetupPage.WELCOME; vm.clearError() }
             return
         }
-        firstRun && page == SetupPage.FOLLOWER -> {
+        OnboardingStage.FOLLOWER -> {
             FollowerPage(settingsVm.sync, state.error, onPaired = vm::followMaster) { page = SetupPage.WELCOME; vm.clearError() }
             return
         }
+        OnboardingStage.FORM -> Unit
     }
     val isMatflixXtream = type == ProviderType.XTREAM
     val isNewMatflixXtream = isMatflixXtream && editing == null
@@ -612,7 +607,40 @@ fun Field(
 private fun typeName(t: ProviderType) = if (t == ProviderType.M3U) t.name else t.name.lowercase().replaceFirstChar { it.uppercase() }
 
 /** First run's pages. */
-private enum class SetupPage { WELCOME, FORM, RESTORE, FOLLOWER }
+internal enum class SetupPage { WELCOME, FORM, RESTORE, FOLLOWER }
+
+/**
+ * Active onboarding stage for [ProviderFormScreen].
+ * First-time onboarding defaults automatically to Celestial Glass and flows directly from
+ * playlist loading / countries -> favourites -> Stremio -> summary without a theme picker step.
+ */
+internal enum class OnboardingStage {
+    LOADING,
+    COUNTRIES,
+    FAVOURITES,
+    STREMIO,
+    DONE,
+    WELCOME,
+    RESTORE,
+    FOLLOWER,
+    FORM,
+}
+
+internal fun resolveOnboardingStage(
+    firstRun: Boolean,
+    page: SetupPage,
+    state: FormState,
+): OnboardingStage = when {
+    state.busy -> OnboardingStage.LOADING
+    state.countries != null -> OnboardingStage.COUNTRIES
+    state.popular != null -> OnboardingStage.FAVOURITES
+    state.stremioOffer -> OnboardingStage.STREMIO
+    state.result != null -> OnboardingStage.DONE
+    firstRun && page == SetupPage.WELCOME -> OnboardingStage.WELCOME
+    firstRun && page == SetupPage.RESTORE -> OnboardingStage.RESTORE
+    firstRun && page == SetupPage.FOLLOWER -> OnboardingStage.FOLLOWER
+    else -> OnboardingStage.FORM
+}
 
 /** The types this form adds (Plex and Jellyfin are added under Settings › Media servers). */
 private val FORM_TYPES = listOf(ProviderType.XTREAM, ProviderType.M3U, ProviderType.DISPATCHARR, ProviderType.STALKER)

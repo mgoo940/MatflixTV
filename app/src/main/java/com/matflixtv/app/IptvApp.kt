@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.matflixtv.app.data.db.login
@@ -27,9 +28,15 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
         // Once per old playlist: encrypt its login and take it out of saved links (no-op afterwards).
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             com.matflixtv.app.data.support.LogCollector.start(this@IptvApp)
+            runCatching { container.settings.migratePosterSourceDefaultV132() }
+                .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
             container.sync.start()
             container.search // created here, not lazily on the main thread (it registers a Room observer)
-            runCatching { container.betterPosters }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
+            runCatching {
+                if (container.settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
+                    container.betterPosters
+                }
+            }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
             runCatching { container.providerRepository.sealOldRows() }.onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
             // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
             runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }

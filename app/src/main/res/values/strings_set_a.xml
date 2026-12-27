@@ -454,9 +454,9 @@
     <string name="home_row_tonight">Tonight</string>
     <!-- Matflix TV BetterPosters artwork settings -->
     <string name="set_a_poster_source">Poster Source</string>
-    <string name="set_a_poster_source_expl">Prioritise BetterPosters artwork from a linked Stremio account, or use playlist posters only</string>
+    <string name="set_a_poster_source_expl">Use playlist artwork by default, or prioritise BetterPosters artwork from a linked Stremio account</string>
     <string name="set_a_poster_source_better">BetterPosters First</string>
-    <string name="set_a_poster_source_playlist">Playlist Only</string>
+    <string name="set_a_poster_source_playlist">Playlist Artwork</string>
     <string name="set_a_poster_status_detected">BetterPosters detected</string>
     <string name="set_a_poster_status_not_installed">BetterPosters not installed</string>
     <string name="set_a_poster_status_not_connected">Stremio account not connected</string>

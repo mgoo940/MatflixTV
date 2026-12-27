@@ -165,10 +165,10 @@ enum class LastChannelOnStart(@StringRes val labelRes: Int) {
     HOME_PREVIEW(R.string.set_b_last_channel_home_preview),
 }
 
-/** Settings › Appearance › Movies & Series › Poster Source: prioritise Stremio BetterPosters artwork or use playlist artwork only. */
+/** Settings › Appearance › Movies & Series › Poster Source: use playlist artwork by default or prioritise Stremio BetterPosters. */
 enum class PosterSource(@StringRes val labelRes: Int) {
-    BETTER_POSTERS_FIRST(R.string.set_a_poster_source_better),
     PLAYLIST_ONLY(R.string.set_a_poster_source_playlist),
+    BETTER_POSTERS_FIRST(R.string.set_a_poster_source_better),
 }
 
 /** An arrow key while live TV plays full screen (#21). */
@@ -385,7 +385,7 @@ data class AppSettings(
     val epgTextSize: EpgTextSize = EpgTextSize.MEDIUM,
     val logoSize: LogoSize = LogoSize.MEDIUM,
     val guideDisplay: GuideChannelDisplay = GuideChannelDisplay.BOTH,
-    val posterSource: PosterSource = PosterSource.BETTER_POSTERS_FIRST,
+    val posterSource: PosterSource = PosterSource.PLAYLIST_ONLY,
     val vodSort: VodSort = VodSort.PLAYLIST,
     /** Parental controls (App behaviour); [parentalPin] and [parentalWord] are hashes (Pin.hash), never the PIN itself. */
     val parentalOn: Boolean = false,

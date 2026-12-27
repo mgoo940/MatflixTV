@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Structured What's New modal copy and per-release changelog entries -->
+    <string name="whats_new_heading">What\'s New in Matflix TV %1$s</string>
+    <string name="whats_new_version_badge">Version %1$s</string>
+    <string name="whats_new_continue">Continue</string>
+    <string name="whats_new_scroll_hint">Use ▲ ▼ to scroll</string>
+
+    <!-- Release 1.3.2 -->
+    <string name="whats_new_1_3_2_intro">This update brings new features, improved live TV playback, smarter channel matching and a more reliable viewing experience.</string>
+    <string name="whats_new_1_3_2_footer">Thank you for using Matflix TV. Enjoy a smarter, smoother entertainment experience!</string>
+
+    <string name="whats_new_1_3_2_sec_movies_series">Movies &amp; Series</string>
+    <string-array name="whats_new_1_3_2_items_movies_series">
+        <item>Watch movie and TV series trailers directly within Matflix TV.</item>
+        <item>Next episode prompts towards the end of the current episode.</item>
+        <item>Improved trailer playback and navigation.</item>
+    </string-array>
+
+    <string name="whats_new_1_3_2_sec_live_tv">Live TV &amp; Catch-up</string>
+    <string-array name="whats_new_1_3_2_items_live_tv">
+        <item>Expanded catch-up availability within the UK Sky TV category.</item>
+        <item>Improved regional BBC and ITV channel matching.</item>
+    </string-array>
+
+    <string name="whats_new_1_3_2_sec_loading">Improved Channel Loading</string>
+    <string-array name="whats_new_1_3_2_items_loading">
+        <item>New loading indicators across homepage previews, TV Guide previews and fullscreen playback.</item>
+        <item>Connection troubleshooting and VPN guidance during prolonged loading.</item>
+    </string-array>
+
+    <string name="whats_new_1_3_2_sec_setup">Improved Setup Experience</string>
+    <string-array name="whats_new_1_3_2_items_setup">
+        <item>Popular channel selection now prioritises UK Sky TV channels.</item>
+        <item>Improved favourite channel matching.</item>
+        <item>Improved onboarding stability.</item>
+    </string-array>
+
+    <string name="whats_new_1_3_2_sec_stremio">Stremio Integration</string>
+    <string-array name="whats_new_1_3_2_items_stremio">
+        <item>Notifications when your linked Stremio session expires.</item>
+    </string-array>
+
+    <string name="whats_new_1_3_2_sec_stability">Stability &amp; Performance</string>
+    <string-array name="whats_new_1_3_2_items_stability">
+        <item>Improved background task management.</item>
+        <item>Optimised resource usage on Fire TV and Android TV devices.</item>
+        <item>General bug fixes, reliability improvements and interface refinements.</item>
+    </string-array>
+</resources>

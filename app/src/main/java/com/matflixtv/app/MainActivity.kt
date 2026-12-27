@@ -649,10 +649,17 @@ class MainActivity : ComponentActivity() {
                         while (app.stack.value.last() is Screen.Player && app.back()) Unit
                         selectTab(Tab.LIVE); searchChannel(ch)
                     }, onMatch = app::openMatch)
-                    com.matflixtv.app.ui.settings.PairingPrompt((application as IptvApp).container.sync)
-                    com.matflixtv.app.ui.ParentalPrompt((application as IptvApp).container.parental, settings)
-                    com.matflixtv.app.data.update.UpdatePrompt((application as IptvApp).container.updater, (application as IptvApp).container.background)
-                    com.matflixtv.app.data.update.WhatsNewPrompt((application as IptvApp).container.updater)
+                    val container = (application as IptvApp).container
+                    val activeRecordingPrompt by container.recordings.prompt.collectAsState()
+                    val activePairingPrompt by container.sync.pairing.collectAsState()
+                    val activeParentalPrompt by container.parental.request.collectAsState()
+                    val activeUpdatePromptOpen by container.updater.prompt.collectAsState()
+                    val activeUpdateAvailable by container.updater.available.collectAsState()
+                    val activeSubPrompt by app.subscriptionPrompt.collectAsState()
+                    val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
+                    com.matflixtv.app.ui.settings.PairingPrompt(container.sync)
+                    com.matflixtv.app.ui.ParentalPrompt(container.parental, settings)
+                    com.matflixtv.app.data.update.UpdatePrompt(container.updater, container.background)
                     val subAccounts by app.subscriptionAccounts.collectAsState()
                     val subPendingRenewals by app.subscriptionPendingRenewals.collectAsState()
                     LaunchedEffect(top, subAccounts, subPendingRenewals) {
@@ -660,13 +667,23 @@ class MainActivity : ComponentActivity() {
                     }
                     com.matflixtv.app.ui.subscription.SubscriptionPromptHost(app, top)
                     com.matflixtv.app.ui.settings.StremioSessionPromptHost(
-                        manager = (application as IptvApp).container.stremioSession,
+                        manager = container.stremioSession,
                         top = top,
                         onReconnect = { providerId ->
                             while (app.stack.value.last() is Screen.Player && app.back()) Unit
                             settingsVm.stremioReconnectProviderId = providerId
                             app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
                         },
+                    )
+                    com.matflixtv.app.data.update.WhatsNewPrompt(
+                        updater = container.updater,
+                        top = top,
+                        hasSubscriptionPrompt = activeSubPrompt != null && com.matflixtv.app.ui.subscription.isSubscriptionPromptAllowedScreen(top),
+                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasUpdatePrompt = activeUpdatePromptOpen && activeUpdateAvailable != null,
+                        hasParentalPrompt = activeParentalPrompt != null,
+                        hasPairingPrompt = activePairingPrompt != null,
+                        hasRecordingPrompt = activeRecordingPrompt != null,
                     )
                     if (exitHint) com.matflixtv.app.ui.InfoBar(
                         buildAnnotatedString {

@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -108,6 +109,7 @@ class BetterPostersTest {
 
         val prefs = newPrefs("bp_core")
         val settings = SettingsRepository(prefs)
+        settings.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
         val providerDao = FakeProviderDao(listOf(stremioProvider()))
         val stremioAuth = StremioAuth(http, json, api = baseUrl, link = baseUrl)
         val repo = BetterPostersRepository(
@@ -170,6 +172,7 @@ class BetterPostersTest {
 
         val prefs = newPrefs("bp_periodic")
         val settings = SettingsRepository(prefs)
+        settings.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
         val providerDao = FakeProviderDao(listOf(stremioProvider()))
         val stremioAuth = StremioAuth(http, json, api = baseUrl, link = baseUrl)
         val repo = BetterPostersRepository(
@@ -249,6 +252,7 @@ class BetterPostersTest {
 
         val prefs = newPrefs("bp_iptv")
         val settings = SettingsRepository(prefs)
+        settings.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
         val repo = BetterPostersRepository(
             cacheDir = cacheDir,
             providerDao = FakeProviderDao(listOf(stremioProvider())),
@@ -277,6 +281,74 @@ class BetterPostersTest {
 
         assertTrue("Cinemeta requests must use literal search= path syntax", seenCinemetaPaths.isNotEmpty())
         assertTrue(seenCinemetaPaths.none { it.contains("search%3D", ignoreCase = true) })
+    }
+
+    @Test
+    fun playlistArtworkDefaultAvoidsBetterPostersRequestsAndCancelsInFlightOnSwitch() = runBlocking {
+        var baseUrl = ""
+        val totalRequests = AtomicInteger(0)
+        val slowLookupStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                totalRequests.incrementAndGet()
+                val path = request.path.orEmpty()
+                return when (path) {
+                    "/api/addonCollectionGet" -> MockResponse().setBody(
+                        """{"result":{"addons":[{"transportUrl":"$baseUrl/bp/manifest.json","manifest":${betterPostersManifestJson()}}]}}""",
+                    )
+                    "/bp/meta/movie/tt9999999.json" -> {
+                        slowLookupStarted.complete(Unit)
+                        MockResponse()
+                            .setBodyDelay(3_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .setBody("""{"meta":{"id":"tt9999999","poster":"https://images.btttr.cc/tt9999999.jpg"}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        baseUrl = server.url("").toString().trimEnd('/')
+
+        val prefs = newPrefs("bp_default_playlist")
+        val settings = SettingsRepository(prefs)
+        val repo = BetterPostersRepository(
+            cacheDir = tmp.newFolder("cache_default_playlist"),
+            providerDao = FakeProviderDao(listOf(stremioProvider())),
+            stremioAuth = StremioAuth(http, json, api = baseUrl, link = baseUrl),
+            http = http,
+            settings = settings,
+            json = json,
+            scope = scope,
+            cinemetaManifestUrl = "$baseUrl/cinemeta/manifest.json",
+            discoveryRefreshMs = 60_000L,
+            discoveryRetryMs = 60_000L,
+        )
+
+        // With default Playlist Artwork selected, no BetterPosters discovery or lookups occur.
+        kotlinx.coroutines.delay(150)
+        assertEquals(PosterSource.PLAYLIST_ONLY, repo.state.value.source)
+        assertFalse(repo.state.value.active)
+        assertNull(repo.resolvePoster(Kind.MOVIE, "tt9999999", "Slow Movie", 2025))
+        assertEquals("Expected zero network calls while Playlist Artwork is selected", 0, totalRequests.get())
+
+        // Manually switching to BetterPosters activates discovery without needing a playlist refresh.
+        val genBeforeEnable = repo.state.value.generation
+        settings.update { it.copy(posterSource = PosterSource.BETTER_POSTERS_FIRST) }
+        val detected = withTimeout(5_000) { repo.state.first { it.active } }
+        assertTrue(detected.generation > genBeforeEnable)
+
+        // Start a slow lookup, then switch back to Playlist Artwork: in-flight request is cancelled cleanly.
+        val lookupJob = async(Dispatchers.IO) {
+            repo.resolvePoster(Kind.MOVIE, "tt9999999", "Slow Movie", 2025)
+        }
+        withTimeout(3_000) { slowLookupStarted.await() }
+        val genBeforeDisable = repo.state.value.generation
+        settings.update { it.copy(posterSource = PosterSource.PLAYLIST_ONLY) }
+        val disabled = withTimeout(5_000) { repo.state.first { it.source == PosterSource.PLAYLIST_ONLY } }
+        assertFalse(disabled.active)
+        assertTrue(disabled.generation > genBeforeDisable)
+        assertNull(withTimeout(2_000) { lookupJob.await() })
+        assertEquals(0, repo.inFlightCount())
     }
 
     private class FakeProviderDao(initial: List<ProviderEntity>) : ProviderDao() {

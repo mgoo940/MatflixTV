@@ -58,17 +58,41 @@ fun UpdatePrompt(updater: Updater, background: CoroutineScope) {
     }
 }
 
-/** "What's new": this version's release notes after an update. Up/Down scroll the notes; at the end, Down moves to OK. */
+/**
+ * "What's new": centered modal showing this version's structured release notes once after a
+ * genuine upgrade. Automatically defers while onboarding or other critical dialogs are active.
+ */
 @Composable
-fun WhatsNewPrompt(updater: Updater) {
-    val notes by updater.whatsNew.collectAsState()
+fun WhatsNewPrompt(
+    updater: Updater,
+    top: com.matflixtv.app.ui.Screen = com.matflixtv.app.ui.Screen.Home,
+    hasSubscriptionPrompt: Boolean = false,
+    hasStremioPrompt: Boolean = false,
+    hasUpdatePrompt: Boolean = false,
+    hasParentalPrompt: Boolean = false,
+    hasPairingPrompt: Boolean = false,
+    hasRecordingPrompt: Boolean = false,
+) {
+    val notes by updater.whatsNewRelease.collectAsState()
     val scope = rememberCoroutineScope()
-    val text = notes ?: return
-    val close = { scope.launch { updater.closeWhatsNew() }; Unit }
-    MenuFrame(stringResource(R.string.set_b_whats_new, com.matflixtv.app.BuildConfig.VERSION_NAME), onDismiss = close) { first ->
-        ScrollText(text, Modifier.focusRequester(first))
-        MenuItem(stringResource(R.string.set_b_ok), Modifier.padding(top = 8.dp)) { close() }
+    val release = notes ?: return
+    if (
+        !canShowWhatsNewDialog(
+            top = top,
+            hasSubscriptionPrompt = hasSubscriptionPrompt,
+            hasStremioPrompt = hasStremioPrompt,
+            hasUpdatePrompt = hasUpdatePrompt,
+            hasParentalPrompt = hasParentalPrompt,
+            hasPairingPrompt = hasPairingPrompt,
+            hasRecordingPrompt = hasRecordingPrompt,
+        )
+    ) {
+        return
     }
+    WhatsNewDialog(
+        notes = release,
+        onDismiss = { scope.launch { updater.closeWhatsNew() } },
+    )
 }
 
 /** Pop-up text that Up/Down scroll while it's focused; at either end the key moves focus on (e.g. to OK). */

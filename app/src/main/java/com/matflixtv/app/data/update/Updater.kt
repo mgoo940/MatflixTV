@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.matflixtv.app.BuildConfig
@@ -193,6 +194,68 @@ internal fun selectLatestProductionUpdate(
 private class HttpStatusException(val code: Int) : IOException("HTTP $code")
 private class UntrustedUpdateUrlException(message: String) : IOException(message)
 
+internal enum class WhatsNewAction {
+    SHOW_UPGRADE,
+    FRESH_INSTALL,
+    ALREADY_SEEN,
+    DOWNGRADE,
+}
+
+/**
+ * Determines whether the What's New modal should be presented for the current installation.
+ *
+ * Fresh installations (no tracked prior version and no existing configured playlist + package
+ * update) never display What's New. Genuine upgrades from tracked previous versions (including
+ * 1.3.1's `notes_seen` key) return [WhatsNewAction.SHOW_UPGRADE] until acknowledged, while
+ * downgrades always return [WhatsNewAction.DOWNGRADE].
+ */
+internal fun evaluateWhatsNewAction(
+    currentVersion: String,
+    currentVersionCode: Int,
+    lastInstalledVersion: String?,
+    lastInstalledVersionCode: Int?,
+    notesSeenVersion: String?,
+    notesSeenCode: Int?,
+    hasExistingProvider: Boolean,
+    packageWasUpdated: Boolean,
+): WhatsNewAction {
+    val normalizedCurrent = ReleaseNotesCatalog.normalizeVersionKey(currentVersion)
+    val normalizedLast = lastInstalledVersion?.let(ReleaseNotesCatalog::normalizeVersionKey)?.takeIf { it.isNotEmpty() }
+    val normalizedSeen = notesSeenVersion?.let(ReleaseNotesCatalog::normalizeVersionKey)?.takeIf { it.isNotEmpty() }
+
+    val isDowngrade =
+        (lastInstalledVersionCode != null && lastInstalledVersionCode > currentVersionCode) ||
+            (normalizedLast != null && isNewer(normalizedLast, normalizedCurrent)) ||
+            (notesSeenCode != null && notesSeenCode > currentVersionCode) ||
+            (normalizedSeen != null && isNewer(normalizedSeen, normalizedCurrent))
+    if (isDowngrade) return WhatsNewAction.DOWNGRADE
+
+    val alreadySeen =
+        (notesSeenCode != null && notesSeenCode == currentVersionCode && (normalizedSeen == null || normalizedSeen == normalizedCurrent)) ||
+            (normalizedSeen != null && normalizedSeen == normalizedCurrent && (notesSeenCode == null || notesSeenCode == currentVersionCode))
+    if (alreadySeen) return WhatsNewAction.ALREADY_SEEN
+
+    val upgradedFromTrackedVersion =
+        (lastInstalledVersionCode != null && lastInstalledVersionCode < currentVersionCode) ||
+            (normalizedLast != null && isNewer(normalizedCurrent, normalizedLast))
+    val upgradedFromLegacySeen =
+        (notesSeenCode != null && notesSeenCode < currentVersionCode) ||
+            (normalizedSeen != null && isNewer(normalizedCurrent, normalizedSeen))
+    val upgradedFromLegacyConfiguredInstall =
+        normalizedLast == null &&
+            lastInstalledVersionCode == null &&
+            normalizedSeen == null &&
+            notesSeenCode == null &&
+            hasExistingProvider &&
+            packageWasUpdated
+
+    if (upgradedFromTrackedVersion || upgradedFromLegacySeen || upgradedFromLegacyConfiguredInstall) {
+        return WhatsNewAction.SHOW_UPGRADE
+    }
+
+    return WhatsNewAction.FRESH_INSTALL
+}
+
 /**
  * Verified one-click updates from Matflix TV GitHub Releases (`mgoo940/MatflixTV`):
  * downloads `Matflix-TV.apk` over strictly verified HTTPS URLs/redirects, verifies package ID,
@@ -208,12 +271,23 @@ class Updater(
     private val currentVersion: String = BuildConfig.VERSION_NAME,
     private val apkVerifier: ApkVerifier = AndroidApkVerifier(context),
     private val urlPolicy: UpdateUrlPolicy = ProductionUpdateUrlPolicy,
+    private val currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    private val packageWasUpdatedProvider: () -> Boolean = {
+        val pkg = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
+        pkg != null && pkg.firstInstallTime > 0L && pkg.lastUpdateTime > pkg.firstInstallTime
+    },
     /** Writes an automatic credential-free backup and returns its status message, before download (#195). */
     private val backup: suspend () -> String? = { null },
 ) {
     companion object {
         /** Enabled for verified Matflix TV releases from mgoo940/MatflixTV. */
         const val AUTO_UPDATES_ENABLED = true
+
+        internal val KEY_NOTES_SEEN = stringPreferencesKey("notes_seen")
+        internal val KEY_NOTES_SEEN_CODE = intPreferencesKey("notes_seen_code")
+        internal val KEY_LAST_INSTALLED_VERSION = stringPreferencesKey("last_installed_version")
+        internal val KEY_LAST_INSTALLED_VERSION_CODE = intPreferencesKey("last_installed_version_code")
+        internal val KEY_ACTIVE_PROVIDER_ID = longPreferencesKey("active_provider_id")
     }
 
     val available = MutableStateFlow<Update?>(null)
@@ -223,9 +297,14 @@ class Updater(
     val progress = MutableStateFlow<String?>(null)
     val error = MutableStateFlow<String?>(null)
     private val laterUntil = longPreferencesKey("update_later_until")
-    private val notesSeen = stringPreferencesKey("notes_seen")
+    private val notesSeen = KEY_NOTES_SEEN
+    private val notesSeenCode = KEY_NOTES_SEEN_CODE
+    private val lastInstalledVersion = KEY_LAST_INSTALLED_VERSION
+    private val lastInstalledVersionCode = KEY_LAST_INSTALLED_VERSION_CODE
     @Volatile private var lastCheck = 0L
-    /** This version's release notes, shown once after an update; null when closed. */
+    /** Structured release notes for this version, shown once after an upgrade; null when closed. */
+    val whatsNewRelease = MutableStateFlow<ReleaseNotes?>(null)
+    /** Legacy plain-text mirror of [whatsNewRelease] for diagnostics and backwards compatibility. */
     val whatsNew = MutableStateFlow<String?>(null)
 
     private fun fetchReleases(): List<GhRelease> =
@@ -292,13 +371,68 @@ class Updater(
         }
     }
 
-    /** After an update (not a fresh install), fetches this version's release notes once. Offline: tries next launch. */
+    /**
+     * Evaluates version state and prepares What's New release notes strictly after a genuine
+     * upgrade from an earlier installed version. Never triggers on fresh installs or downgrades.
+     */
     suspend fun checkWhatsNew() = withContext(Dispatchers.IO) {
         if (!AUTO_UPDATES_ENABLED) return@withContext
-        val v = currentVersion
-        if (prefs.data.first()[notesSeen] == v) return@withContext
-        val pkg = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
-        val body = if (pkg == null || pkg.firstInstallTime == pkg.lastUpdateTime) "" else try {
+        val v = ReleaseNotesCatalog.normalizeVersionKey(currentVersion)
+        val stored = prefs.data.first()
+        val action = evaluateWhatsNewAction(
+            currentVersion = v,
+            currentVersionCode = currentVersionCode,
+            lastInstalledVersion = stored[lastInstalledVersion],
+            lastInstalledVersionCode = stored[lastInstalledVersionCode],
+            notesSeenVersion = stored[notesSeen],
+            notesSeenCode = stored[notesSeenCode],
+            hasExistingProvider = stored[KEY_ACTIVE_PROVIDER_ID] != null,
+            packageWasUpdated = packageWasUpdatedProvider(),
+        )
+
+        when (action) {
+            WhatsNewAction.FRESH_INSTALL -> {
+                whatsNewRelease.value = null
+                whatsNew.value = null
+                prefs.edit {
+                    it[lastInstalledVersion] = v
+                    it[lastInstalledVersionCode] = currentVersionCode
+                    it[notesSeen] = v
+                    it[notesSeenCode] = currentVersionCode
+                }
+                return@withContext
+            }
+            WhatsNewAction.DOWNGRADE -> {
+                whatsNewRelease.value = null
+                whatsNew.value = null
+                prefs.edit {
+                    it[lastInstalledVersion] = v
+                    it[lastInstalledVersionCode] = currentVersionCode
+                }
+                return@withContext
+            }
+            WhatsNewAction.ALREADY_SEEN -> {
+                if (stored[lastInstalledVersion] != v || stored[lastInstalledVersionCode] != currentVersionCode) {
+                    prefs.edit {
+                        it[lastInstalledVersion] = v
+                        it[lastInstalledVersionCode] = currentVersionCode
+                    }
+                }
+                return@withContext
+            }
+            WhatsNewAction.SHOW_UPGRADE -> Unit
+        }
+
+        // Prefer resource-backed structured release notes for reliability and offline support.
+        val bundled = ReleaseNotesCatalog.forVersion(context, v)
+        if (bundled != null) {
+            whatsNewRelease.value = bundled
+            whatsNew.value = formatReleaseNotesPlainText(bundled)
+            return@withContext
+        }
+
+        // Fallback for future releases without bundled notes yet: fetch from GitHub Releases.
+        val remoteBody = try {
             val rel = fetchReleaseByTag("v$v")
             if (rel != null && isProductionRelease(rel)) rel.body.orEmpty() else ""
         } catch (e: Exception) {
@@ -306,13 +440,55 @@ class Updater(
             Log.i("Updater", "Release notes check failed: $e")
             return@withContext
         }
-        if (body.isBlank()) prefs.edit { it[notesSeen] = v } else whatsNew.value = plainNotes(body, max = Int.MAX_VALUE)
+
+        val parsed = if (remoteBody.isBlank()) {
+            null
+        } else {
+            parseReleaseNotesMarkdown(
+                version = v,
+                heading = context.getString(R.string.whats_new_heading, v),
+                markdown = remoteBody,
+            )
+        }
+        if (parsed == null) {
+            prefs.edit {
+                it[notesSeen] = v
+                it[notesSeenCode] = currentVersionCode
+                it[lastInstalledVersion] = v
+                it[lastInstalledVersionCode] = currentVersionCode
+            }
+        } else {
+            whatsNewRelease.value = parsed
+            whatsNew.value = plainNotes(remoteBody, max = Int.MAX_VALUE)
+        }
     }
 
+    /** Dismisses the What's New dialog and persists acknowledgement so it will not reappear for this version. */
     suspend fun closeWhatsNew() {
+        val v = ReleaseNotesCatalog.normalizeVersionKey(currentVersion)
+        whatsNewRelease.value = null
         whatsNew.value = null
-        prefs.edit { it[notesSeen] = currentVersion }
+        prefs.edit {
+            it[notesSeen] = v
+            it[notesSeenCode] = currentVersionCode
+            it[lastInstalledVersion] = v
+            it[lastInstalledVersionCode] = currentVersionCode
+        }
     }
+
+    private fun formatReleaseNotesPlainText(notes: ReleaseNotes): String = buildString {
+        appendLine(notes.heading)
+        notes.intro?.let { appendLine(it) }
+        notes.sections.forEach { section ->
+            appendLine()
+            appendLine(section.title)
+            section.items.forEach { appendLine("- $it") }
+        }
+        notes.footer?.let {
+            appendLine()
+            append(it)
+        }
+    }.trim()
 
     /** Asks GitHub for the latest production Matflix TV release; returns detailed [UpdateCheckResult]. */
     suspend fun checkResult(manual: Boolean = false): UpdateCheckResult = withContext(Dispatchers.IO) {

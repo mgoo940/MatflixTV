@@ -279,8 +279,13 @@ class AppContainer(context: Context) {
             synchronized(betterPostersRefreshLock) {
                 if (betterPostersRefreshJob?.isActive != true) {
                     betterPostersRefreshJob = background.launch {
-                        runCatching { betterPosters.refresh(force = true) }
-                            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                        runCatching {
+                            if (settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
+                                betterPosters.refresh(force = true)
+                            } else {
+                                betterPosters.cancelInFlightLookups()
+                            }
+                        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                     }
                 }
             }

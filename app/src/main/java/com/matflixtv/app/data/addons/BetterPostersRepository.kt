@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -60,7 +61,7 @@ enum class BetterPostersStatus {
 
 /** Observable BetterPosters readiness and active configuration fingerprint. */
 data class BetterPostersState(
-    val source: PosterSource = PosterSource.BETTER_POSTERS_FIRST,
+    val source: PosterSource = PosterSource.PLAYLIST_ONLY,
     val status: BetterPostersStatus = BetterPostersStatus.NOT_CONNECTED,
     val configFingerprint: String? = null,
     val generation: Int = 0,
@@ -155,13 +156,29 @@ class BetterPostersRepository(
             }.collect { (providers, source) ->
                 latestProviders = providers
                 val prev = _state.value
-                if (prev.source != source) {
+                val sourceChanged = prev.source != source
+                if (sourceChanged) {
+                    if (source != PosterSource.BETTER_POSTERS_FIRST) {
+                        cancelInFlightLookups()
+                    }
                     _state.value = prev.copy(source = source, generation = prev.generation + 1)
                 }
                 val sig = providerSignature(providers)
-                if (sig != lastProviderSig) {
+                val sigChanged = sig != lastProviderSig
+                if (source == PosterSource.BETTER_POSTERS_FIRST) {
+                    if (sigChanged) {
+                        lastProviderSig = sig
+                    }
+                    if (sigChanged || sourceChanged || isDiscoveryStale()) {
+                        discover(providers, force = sigChanged || activeAddon == null)
+                    }
+                } else if (sigChanged) {
+                    // Playlist Artwork selected: avoid Stremio add-on discovery network requests.
                     lastProviderSig = sig
-                    discover(providers, force = true)
+                    lastDiscoveryAt = 0L
+                    if (!hasConnectedStremio(providers)) {
+                        applyDiscoveredAddon(null, BetterPostersStatus.NOT_CONNECTED)
+                    }
                 }
                 updatePeriodicDiscovery(providers, source)
             }
@@ -170,10 +187,21 @@ class BetterPostersRepository(
 
     /** Refreshes Stremio add-on discovery (e.g. when opening Settings › Appearance or after Stremio config changes). */
     suspend fun refresh(force: Boolean = false) {
+        if (!force && _state.value.source != PosterSource.BETTER_POSTERS_FIRST) return
         if (!force && !isDiscoveryStale()) return
         val providers = runCatching { providerDao.all() }.getOrElse { latestProviders }
         latestProviders = providers
         discover(providers, force = force)
+    }
+
+    /** Cancels all active in-flight BetterPosters and Cinemeta lookups when switching back to Playlist Artwork. */
+    fun cancelInFlightLookups() {
+        val toCancel = synchronized(inFlightLock) {
+            val active = inFlight.values.map { it.deferred }
+            inFlight.clear()
+            active
+        }
+        toCancel.forEach { it.cancel() }
     }
 
     /**
@@ -310,6 +338,9 @@ class BetterPostersRepository(
         try {
             entry.deferred.start()
             return entry.deferred.await()
+        } catch (e: CancellationException) {
+            if (coroutineContext.isActive) return null
+            throw e
         } finally {
             var cancelJob = false
             synchronized(inFlightLock) {
@@ -445,9 +476,17 @@ class BetterPostersRepository(
     private suspend fun fetchJson(url: String): JsonElement = withTimeout(LOOKUP_TIMEOUT_MS) {
         withContext(Dispatchers.IO) {
             val req = Request.Builder().url(url).header("Accept", "application/json").build()
-            lookupHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw HttpStatusException(resp.code)
-                json.parseToJsonElement(resp.body?.string().orEmpty())
+            val call = lookupHttp.newCall(req)
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) call.cancel()
+            }
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) throw HttpStatusException(resp.code)
+                    json.parseToJsonElement(resp.body?.string().orEmpty())
+                }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
     }
