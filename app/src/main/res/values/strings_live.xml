@@ -205,5 +205,8 @@
     <string name="live_4k_timeshift_unavailable">Live pause and rewind are unavailable on 4K channels.</string>
     <string name="live_4k_recording_unavailable">Recording is unavailable on 4K channels.</string>
     <string name="live_preview_loading">Loading channel…</string>
+    <string name="live_loading_slow_title">Connection taking longer than expected</string>
+    <string name="live_loading_slow_vpn_body">Please check that your VPN is enabled and connected before reporting connection issues to Matflix TV Support.</string>
+    <string name="live_loading_slow_still_connecting">Still attempting to connect...</string>
     <string name="live_timeshift_low_storage">Live pause is unavailable because device storage is low.</string>
 </resources>

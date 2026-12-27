@@ -258,10 +258,22 @@ object CatchUpMatcher {
     private val SKY_TV_WORD_RX = Regex("""\bSKY\s+TV\b""")
     private val SKY_UK_WORD_RX = Regex("""\bSKY\s+UK\b""")
     private val SKY_SPECIALTY_RX = Regex("""\b(SPORTS?|CINEMA|MOVIES?|BOX\s+OFFICE|PPV|KIDS|NEWS|MUSIC|DOCS?|DOCUMENTAR\w*)\b""")
-    private val QUALITY_4K_RX = Regex("""(?i)\b(4k|uhd|2160p)\b""")
-    private val QUALITY_FHD_RX = Regex("""(?i)\b(fhd|1080p)\b""")
+    private val QUALITY_4K_RX = Regex("""(?i)\b(4k|uhd|2160p|3840p|4320p)\b""")
+    private val QUALITY_FHD_RX = Regex("""(?i)\b(fhd|1080p|1080i)\b""")
     private val QUALITY_HD_RX = Regex("""(?i)\b(hd|720p)\b""")
     private val QUALITY_SD_RX = Regex("""(?i)\b(sd|480p)\b""")
+
+    /**
+     * Lightweight channel identity summary for non-catch-up matching (such as onboarding popular
+     * channel selection). Reuses [CatchUpMatcher]'s Sky/EPG number stripping, UK alias dictionary,
+     * and explicit UK Sky TV regional exceptions without depending on catch-up settings or archives.
+     */
+    internal data class PopularChannelIdentity(
+        val compactKey: String?,
+        val quality: String?,
+        val hasTimeshift: Boolean,
+        val isUkSkyTvCategory: Boolean,
+    )
 
     private fun normaliseCountry(code: String?): String? = when (code?.trim()?.uppercase(Locale.ROOT)) {
         "UK", "GB", "ENG", "GBR" -> "UK"
@@ -550,6 +562,87 @@ object CatchUpMatcher {
     /** Conservative local fallback when stripping quality/country tokens leaves no base name. */
     private fun fallbackBaseKey(name: String): String =
         NON_ALNUM_RX.replace(name.trim().lowercase(Locale.ROOT), " ").trim()
+
+    /**
+     * Strips a genuine leading Sky/EPG channel number prefix (whether before or after a country prefix
+     * such as `"101 U&Dave HD"` or `"UK: 101 U&Dave HD"`) while leaving the rest of the name intact for
+     * standard logo-key normalisation (`&` -> `and`, accents, brackets).
+     */
+    internal fun stripLeadingChannelNumberPreservingCountry(
+        name: String,
+        allowUkNumericAlias: Boolean = false,
+    ): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return trimmed
+        val prefix = PREFIX_COUNTRY_RX.find(trimmed)
+        if (prefix != null) {
+            val head = trimmed.substring(0, prefix.range.last + 1)
+            val tail = trimmed.substring(prefix.range.last + 1).trim()
+            val strippedTail = stripLeadingChannelNumberPrefix(tail, allowUkNumericAlias = allowUkNumericAlias)
+            return "$head$strippedTail"
+        }
+        return stripLeadingChannelNumberPrefix(trimmed, allowUkNumericAlias = allowUkNumericAlias)
+    }
+
+    /**
+     * Computes a canonical popular-channel matching identity using [CatchUpMatcher]'s Sky/EPG number
+     * stripping, UK channel alias table, and explicit UK Sky TV regional exceptions without depending
+     * on catch-up settings or archive availability.
+     *
+     * Safety invariants:
+     * - Timeshift variants (`+1`, `+2`, `+24`) always report [PopularChannelIdentity.hasTimeshift] = true
+     *   and return a null [PopularChannelIdentity.compactKey].
+     * - Unrelated regional channels (e.g. `BBC One Scotland`, `ITV 1 Granada`) preserve their regional
+     *   token in [PopularChannelIdentity.compactKey] so they never collapse into a national channel.
+     * - Only the three recognised UK Sky TV regional exceptions (`BBC One London`, `BBC Two Network
+     *   (England & Scotland)`, `ITV 1 London`) resolve to their canonical national identity.
+     */
+    internal fun popularChannelIdentity(
+        name: String,
+        categoryName: String?,
+        categoryCountry: String?,
+    ): PopularChannelIdentity {
+        val normalized = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC)
+        val quality = when {
+            QUALITY_4K_RX.containsMatchIn(normalized) -> "uhd"
+            QUALITY_FHD_RX.containsMatchIn(normalized) || QUALITY_HD_RX.containsMatchIn(normalized) -> "hd"
+            else -> null
+        }
+        val profile = profileOf(
+            Candidate(
+                id = 0L,
+                providerId = 0L,
+                name = normalized,
+                tvgId = null,
+                categoryName = categoryName,
+                categoryCountry = categoryCountry,
+                archiveDays = null,
+                streamUrl = "",
+            ),
+        )
+        if (profile.timeshift != null) {
+            return PopularChannelIdentity(
+                compactKey = null,
+                quality = quality,
+                hasTimeshift = true,
+                isUkSkyTvCategory = profile.isUkSkyTvCategory,
+            )
+        }
+        val compactKey = when {
+            profile.explicitUkSkyException != null ->
+                profile.explicitUkSkyException.donorBaseKey.replace(" ", "")
+            profile.region != null ->
+                (profile.baseKey + " " + profile.region).replace(" ", "").replace("_", "")
+            else ->
+                profile.baseKey.replace(" ", "")
+        }.takeIf { it.isNotEmpty() }
+        return PopularChannelIdentity(
+            compactKey = compactKey,
+            quality = quality,
+            hasTimeshift = false,
+            isUkSkyTvCategory = profile.isUkSkyTvCategory,
+        )
+    }
 
     /**
      * Evaluates whether [donor] is a high-confidence catch-up source for [target].

@@ -3,6 +3,7 @@ package com.matflixtv.app.data.catalogue
 import com.matflixtv.app.data.db.PopularRow
 import com.matflixtv.app.data.logos.compactKey
 import com.matflixtv.app.data.logos.logoKey
+import com.matflixtv.app.data.repo.CatchUpMatcher
 
 /** The categories of assets/popular_channels.txt, in the order shown. */
 enum class PopularKind { ENTERTAINMENT, SPORTS, NEWS, KIDS, MOVIES, DOCUMENTARIES, MUSIC }
@@ -24,6 +25,14 @@ fun parsePopular(text: String): List<PopularChannel> {
     }.toList()
 }
 
+private data class PopularCandidateMatch(
+    val row: PopularRow,
+    val country: String?,
+    val primaryKey: String?,
+    val fallbackKey: String?,
+    val quality: String?,
+)
+
 /**
  * The [table]'s channels that [rows] (in the playlist's order) has, by country: the TV's country first, then the ones with
  * most matches. A channel's country is its own prefix's ("UK: BBC One"), else its category's. Without one it counts for the TV's country,
@@ -37,18 +46,64 @@ fun findPopular(rows: List<PopularRow>, table: List<PopularChannel>, tvCountry: 
         ?: key.takeIf { it.length >= 4 }?.let { k -> byCountry.values.mapNotNull { it[k] }.singleOrNull() }
     val best = HashMap<PopularChannel, Pair<Int, Long>>() // rank, channel
     // The names on every core (47k take 20 s on one of a Chromecast's); the choosing below in the playlist's order.
-    val named = rows.parallelStream().map<Triple<PopularRow, String?, com.matflixtv.app.data.logos.LogoKey>?> { r ->
-        val country = if (isHeaderChannel(r.name)) return@map null else iso(detectCountry(r.name)) ?: iso(r.country)
-        if (country != null && country !in byCountry) null else logoKey(r.name)?.let { Triple(r, country, it) }
+    val named = rows.parallelStream().map<PopularCandidateMatch?> { r ->
+        if (isHeaderChannel(r.name)) return@map null
+        val prefixCountry = iso(detectCountry(r.name))
+        val catCountry = iso(r.country)
+        val isUkCat = CatchUpMatcher.isUkCategory(r.categoryName)
+        val country = prefixCountry ?: catCountry ?: if (isUkCat) "GB" else null
+        if (country != null && country !in byCountry) return@map null
+
+        val isUkContext = country == "GB" || (country == null && isUkCat)
+        val ukIdentity = if (isUkContext) {
+            CatchUpMatcher.popularChannelIdentity(r.name, r.categoryName, r.country)
+        } else {
+            null
+        }
+        // Timeshift channels (+1, +2, +24) must never be selected as a primary popular channel.
+        if (ukIdentity?.hasTimeshift == true) return@map null
+
+        val strippedForLogo = CatchUpMatcher.stripLeadingChannelNumberPreservingCountry(
+            r.name,
+            allowUkNumericAlias = isUkContext,
+        )
+        val lk = logoKey(strippedForLogo)
+        val logoCompact = lk?.key?.replace("-", "")?.takeIf { it.isNotEmpty() }
+        val primaryKey = ukIdentity?.compactKey ?: logoCompact
+        val fallbackKey = if (ukIdentity?.compactKey != null && logoCompact != ukIdentity.compactKey) logoCompact else null
+        if (primaryKey == null && fallbackKey == null) return@map null
+
+        // Preserve UHD/4K classification whenever detected by either path so 4K never outranks standard/HD copies.
+        val quality = when {
+            ukIdentity?.quality == "uhd" || lk?.quality == "uhd" -> "uhd"
+            ukIdentity?.quality == "hd" || lk?.quality == "hd" -> "hd"
+            else -> null
+        }
+        PopularCandidateMatch(r, country, primaryKey, fallbackKey, quality)
     }.collect(java.util.stream.Collectors.toList())
     for (n in named) {
-        val (r, country, k) = n ?: continue
-        val key = k.key.replace("-", "")
-        val hit = (if (country != null) byCountry[country]?.get(key) else unplaced(key)) ?: continue
-        val skyTier = if (hit.country == "GB") r.categoryName?.let { com.matflixtv.app.ui.live.ukSkyTvMatchTier(it) } else null
-        // UK channels prefer visible UK | SKY TV copies (HD/FHD first, then other non-4K), then fall back
-        // to the best matching copy from another eligible category (HD/FHD, non-4K, then 4K last).
-        val rank = when (k.quality) {
+        if (n == null) continue
+        val r = n.row
+        val country = n.country
+        fun lookup(key: String?): PopularChannel? = key?.let { k ->
+            if (country != null) byCountry[country]?.get(k) else unplaced(k)
+        }
+        val hit = lookup(n.primaryKey) ?: lookup(n.fallbackKey) ?: continue
+        val skyTier = if (hit.country == "GB") {
+            r.categoryName?.let { catName ->
+                com.matflixtv.app.ui.live.ukSkyTvMatchTier(catName)
+                    ?: if (CatchUpMatcher.isUkSkyTvCategory(catName)) 2 else null
+            }
+        } else {
+            null
+        }
+        // Exact UK selection priority:
+        // 1. HD/FHD channel from UK | SKY TV (ranks 0..1)
+        // 2. Other non-4K channel from UK | SKY TV (ranks 2..3)
+        // 3. HD/FHD equivalent from another eligible category (rank 4)
+        // 4. Other eligible standard-quality equivalents (rank 5)
+        // 5. 4K equivalents only as fallback (ranks 6..8)
+        val rank = when (n.quality) {
             "hd" -> when (skyTier) {
                 1 -> 0
                 2 -> 1

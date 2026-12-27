@@ -220,10 +220,11 @@ abstract class ChannelDao {
     )
     abstract suspend fun searchable(providerId: Long): List<SearchRow>
 
-    /** Visible channels in visible (or no) categories, in the playlist's order. */
+    /** Visible, unlocked channels in visible, unlocked (or no) categories, in the playlist's order. */
     @Query(
         """SELECT ch.id, ch.name, c.country, c.name AS categoryName FROM channel ch LEFT JOIN category c ON c.id = ch.categoryId
-           WHERE ch.providerId = :providerId AND ch.hidden = 0 AND ch.mergedInto IS NULL AND coalesce(c.hidden, 0) = 0
+           WHERE ch.providerId = :providerId AND ch.hidden = 0 AND ch.mergedInto IS NULL
+             AND ch.parentalLock = 0 AND coalesce(c.hidden, 0) = 0 AND coalesce(c.locked, 0) = 0 AND coalesce(c.parentalLock, 0) = 0
            ORDER BY c.sortOrder, ch.id"""
     )
     abstract suspend fun popularRows(providerId: Long): List<PopularRow>

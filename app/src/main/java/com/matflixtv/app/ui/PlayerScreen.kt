@@ -326,7 +326,32 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
             })
             if (overlay) LiveOverlay(liveVm, showClock, onGuide = onGuide, onPick = { liveVm.switchTo(it); overlay = false }, onMenuOpen = { menuOpen = it })
         }
-        if (player.buffering.collectAsState().value && error == null) Spinner(Modifier.align(Alignment.Center), size = 40.dp)
+        val lockedChannel = liveVm?.lockedChannel?.collectAsState()?.value
+        if (live) {
+            val liveLoadState by player.previewLoadState.collectAsState()
+            val rawLiveLoadingStage = com.matflixtv.app.ui.live.rememberLiveLoadingStage(
+                state = liveLoadState,
+                isFullscreen = true,
+                visible = true,
+                heldForFullScreen = false,
+                previewingUrl = null,
+                hasTerminalError = error != null || lockedChannel != null,
+            )
+            // Keep interactive LiveOverlay menus unobstructed by downgrading expanded notices to a minimal spinner while open.
+            val liveLoadingStage = if (overlay && rawLiveLoadingStage != com.matflixtv.app.ui.live.LiveLoadingStage.NONE) {
+                com.matflixtv.app.ui.live.LiveLoadingStage.INITIAL_SPINNER
+            } else {
+                rawLiveLoadingStage
+            }
+            com.matflixtv.app.ui.live.LiveLoadingOverlay(
+                stage = liveLoadingStage,
+                channelLabel = name,
+                compactForPreview = false,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        } else if (player.buffering.collectAsState().value && error == null) {
+            Spinner(Modifier.align(Alignment.Center), size = 40.dp)
+        }
         // Playing behind live, the badge shows only for a while after a key or the overlay (#79): the overlay's LIVE button still tells.
         var recent by remember { mutableStateOf(true) }
         LaunchedEffect(lastKey, overlay) { recent = true; delay(5_000); recent = false }
@@ -348,7 +373,8 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         error?.let {
             Text(it, color = Color.White, modifier = Modifier.align(Alignment.Center).background(Color(0xCC000000)).padding(24.dp))
         }
-        liveVm?.lockedChannel?.collectAsState()?.value?.let { ch ->
+        if (liveVm != null && lockedChannel != null) {
+            val ch = lockedChannel
             val app = liveVm.settings.collectAsState().value.unlockFor == com.matflixtv.app.data.parental.UnlockFor.APP
             Text(androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.live_parental_locked, ch.displayName(liveVm.strip.collectAsState().value)) +
                 (if (app) "\n" + androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.live_parental_locked_app) else "") +

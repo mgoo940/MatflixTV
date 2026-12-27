@@ -101,5 +101,87 @@ class PopularChannelsTest {
         val fallback = findPopular(noSkyCategory, table, "GB").single().picks.single { it.name == "Channel 4" }
         assertEquals(51L, fallback.channelId)
     }
+
+    @Test fun ukSkyTvWithLeadingNumbersAliasesAndRegionalExceptionsBeatsUkEntertainment() {
+        val playlist = listOf(
+            // UK Entertainment appears earlier in playlist order with FHD copies
+            PopularRow(100L, "BBC One FHD", "GB", "UK Entertainment"),
+            PopularRow(101L, "BBC Two FHD", "GB", "UK Entertainment"),
+            PopularRow(102L, "ITV 1 FHD", "GB", "UK Entertainment"),
+            PopularRow(103L, "Channel 4 FHD", "GB", "UK Entertainment"),
+            PopularRow(104L, "Channel 5 FHD", "GB", "UK Entertainment"),
+            PopularRow(105L, "U&Dave FHD", "GB", "UK Entertainment"),
+            PopularRow(106L, "5USA FHD", "GB", "UK Entertainment"),
+            PopularRow(107L, "5 Star FHD", "GB", "UK Entertainment"),
+            PopularRow(108L, "ITV 2 FHD", "GB", "UK Entertainment"),
+            // UK | SKY TV copies with Sky EPG prefixes, regional descriptions, and numeric aliases
+            PopularRow(200L, "101 BBC One HD London", "GB", "UK | SKY TV"),
+            PopularRow(201L, "102 BBC Two Network (England & Scotland)", "GB", "UK | SKY TV"),
+            PopularRow(202L, "103 ITV 1 London", "GB", "UK | SKY TV"),
+            PopularRow(203L, "104 Channel 4 HD", "GB", "UK | SKY TV"),
+            PopularRow(204L, "105 5 HD", "GB", "UK | SKY TV"),
+            PopularRow(205L, "111 U&Dave HD", "GB", "UK | SKY TV"),
+            PopularRow(206L, "141 5USA HD", "GB", "UK | SKY TV"),
+            PopularRow(207L, "128 Five Star HD", "GB", "UK | SKY TV"),
+            PopularRow(208L, "118 ITV 2 HD", "GB", "UK | SKY TV"),
+        )
+        val picks = findPopular(playlist, table, "GB").single().picks
+        val byName = picks.associateBy { it.name }
+
+        // Exactly one pick per popular channel identity, with actual UK | SKY TV channelId saved
+        assertEquals(picks.size, byName.size)
+        assertEquals(200L, byName.getValue("BBC One").channelId)
+        assertEquals(201L, byName.getValue("BBC Two").channelId)
+        assertEquals(202L, byName.getValue("ITV1").channelId)
+        assertEquals(203L, byName.getValue("Channel 4").channelId)
+        assertEquals(204L, byName.getValue("Channel 5").channelId)
+        assertEquals(205L, byName.getValue("Dave").channelId)
+        assertEquals(206L, byName.getValue("5USA").channelId)
+        assertEquals(207L, byName.getValue("5 Star").channelId)
+        assertEquals(208L, byName.getValue("ITV2").channelId)
+    }
+
+    @Test fun rejectsPlusOneUnrelatedRegionalVariantsAndCrossNumberConfusion() {
+        val candidates = listOf(
+            // Timeshift variants must never match primary channels
+            PopularRow(300L, "104 Channel 4 +1 HD", "GB", "UK | SKY TV"),
+            PopularRow(301L, "203 ITV 1 +1 HD", "GB", "UK | SKY TV"),
+            PopularRow(302L, "105 5 +1 HD", "GB", "UK | SKY TV"),
+            // Unrelated regional channels must never collapse into national BBC One / ITV1
+            PopularRow(303L, "101 BBC One Scotland HD", "GB", "UK | SKY TV"),
+            PopularRow(304L, "101 BBC One Wales HD", "GB", "UK | SKY TV"),
+            PopularRow(305L, "103 ITV 1 Granada HD", "GB", "UK | SKY TV"),
+            // Unrelated international channel with numeric alias must never match UK Channel 5
+            PopularRow(306L, "105 5 HD", "FR", "FR | Cinema"),
+        )
+        assertTrue(findPopular(candidates, table, "GB").isEmpty())
+
+        // Recognised UK | SKY UK variation still wins over UK Entertainment when category country is null
+        val skyUkVariation = listOf(
+            PopularRow(400L, "Channel 5 FHD", "GB", "UK Entertainment"),
+            PopularRow(401L, "105 5 HD", null, "UK | SKY UK"),
+        )
+        val pick = findPopular(skyUkVariation, table, "GB").single().picks.single { it.name == "Channel 5" }
+        assertEquals(401L, pick.channelId)
+    }
+
+    @Test fun enforcesExactFiveTierSelectionPriority() {
+        // Tier 1 (UK Sky HD/FHD) > Tier 2 (UK Sky non-4K) > Tier 3 (Other HD/FHD) > Tier 4 (Other non-4K) > Tier 5 (4K)
+        val allFiveTiers = listOf(
+            PopularRow(501L, "BBC One 4K", "GB", "UK | Entertainment"),
+            PopularRow(502L, "101 BBC One 4K London", "GB", "UK | SKY TV"),
+            PopularRow(503L, "BBC One SD", "GB", "UK | Entertainment"),
+            PopularRow(504L, "BBC One FHD", "GB", "UK | Entertainment"),
+            PopularRow(505L, "101 BBC One London", "GB", "UK | SKY TV"),
+            PopularRow(506L, "101 BBC One HD London", "GB", "UK | SKY TV"),
+        )
+        assertEquals(506L, findPopular(allFiveTiers, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+        assertEquals(505L, findPopular(allFiveTiers.filter { it.id != 506L }, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+        assertEquals(504L, findPopular(allFiveTiers.filter { it.id !in setOf(505L, 506L) }, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+        assertEquals(503L, findPopular(allFiveTiers.filter { it.id !in setOf(504L, 505L, 506L) }, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+        assertEquals(502L, findPopular(allFiveTiers.filter { it.id in setOf(501L, 502L) }, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+        assertEquals(501L, findPopular(allFiveTiers.filter { it.id == 501L }, table, "GB").single().picks.single { it.name == "BBC One" }.channelId)
+    }
 }
+
 

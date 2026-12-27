@@ -84,13 +84,13 @@ internal fun keptBitmapCount(): Int = synchronized(keptLock) { kept.size }
 private const val KEPT = 3 // a full-screen one is 8 MB
 
 /** Delay before showing the live preview loading overlay so fast channel switches stay seamless. */
-internal const val PREVIEW_LOADER_DELAY_MS = 3_000L
+internal const val PREVIEW_LOADER_DELAY_MS = LIVE_LOADER_STAGE1_DELAY_MS
 
 /**
  * Pure decision rule for whether a live preview window should dim the frozen previous frame and
  * show the subtle loading indicator. Never fires before [PREVIEW_LOADER_DELAY_MS], never flashes
  * during preview <-> fullscreen transfers of an already-rendered stream, and clears immediately on
- * first video frame, audio-only radio detection, terminal error, or stop.
+ * first video frame, audio-only radio detection, terminal error, pause, or stop.
  */
 internal fun shouldShowPreviewLoader(
     state: com.matflixtv.app.player.PreviewLoadState,
@@ -98,12 +98,14 @@ internal fun shouldShowPreviewLoader(
     visible: Boolean,
     heldForFullScreen: Boolean,
     previewingUrl: String?,
-): Boolean {
-    if (!visible || heldForFullScreen || !delayElapsed) return false
-    if (!state.active || state.firstFrameRendered || state.isRadio || state.failed) return false
-    if (previewingUrl != null && state.url != null && previewingUrl != state.url) return false
-    return true
-}
+): Boolean = computeLiveLoadingStage(
+    state = state,
+    elapsedMs = if (delayElapsed) LIVE_LOADER_STAGE1_DELAY_MS else 0L,
+    isFullscreen = false,
+    visible = visible,
+    heldForFullScreen = heldForFullScreen,
+    previewingUrl = previewingUrl,
+) != LiveLoadingStage.NONE
 
 /** Draws the guide background as it appears at [origin] of a [screen]-sized backdrop, into a bitmap of [size]. */
 internal fun backgroundBitmap(colors: ThemeColors, density: androidx.compose.ui.unit.Density, size: Size, origin: Offset, screenSize: Size): ImageBitmap =
@@ -152,60 +154,27 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        // Delayed live preview loading indicator: preserves seamless switching for the first 2 seconds, then dims the
-        // frozen previous frame and shows a non-focusable loading overlay until the first video frame renders.
+        // Two-stage live preview loading indicator: preserves seamless switching for 0–3 s, shows the
+        // loading overlay at 3–10 s, and expands with slow-connection / VPN guidance at 10 s+ until
+        // playback starts or resumes (sharing elapsed time with fullscreen live playback).
         val loadState by vm.player.previewLoadState.collectAsState()
         val previewChannel by vm.previewingChannel.collectAsState()
         val previewPlayingUrl by vm.player.playingUrl.collectAsState()
-        var loaderDelayElapsed by remember { mutableStateOf(false) }
-        androidx.compose.runtime.LaunchedEffect(loadState.generation, loadState.url, loadState.active) {
-            loaderDelayElapsed = false
-            if (loadState.active && !loadState.firstFrameRendered && !loadState.isRadio && !loadState.failed) {
-                kotlinx.coroutines.delay(PREVIEW_LOADER_DELAY_MS)
-                loaderDelayElapsed = true
-            }
-        }
-        val showPreviewLoader = shouldShowPreviewLoader(
+        val previewLoadingStage = rememberLiveLoadingStage(
             state = loadState,
-            delayElapsed = loaderDelayElapsed,
+            isFullscreen = false,
             visible = visible,
             heldForFullScreen = holdForFullScreen,
             previewingUrl = previewPlayingUrl,
         )
-        if (showPreviewLoader) {
+        if (previewLoadingStage != LiveLoadingStage.NONE) {
             val strip by vm.strip.collectAsState()
             val channelLabel = previewChannel?.let { com.matflixtv.app.data.catalogue.displayName(it.name, it.customName, strip) }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xA6000000)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                ) {
-                    com.matflixtv.app.ui.Spinner(size = 24.dp, color = Color.White)
-                    Text(
-                        text = stringResource(R.string.live_preview_loading),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!channelLabel.isNullOrBlank()) {
-                        Text(
-                            text = channelLabel,
-                            fontSize = 12.sp,
-                            color = Color(0xCCFFFFFF),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
+            LiveLoadingOverlay(
+                stage = previewLoadingStage,
+                channelLabel = channelLabel,
+                compactForPreview = true,
+            )
         }
         // Fade the picture into the background (mockup: left and bottom edges) by drawing the matching patch of
         // background over it with a transparency gradient. Static, so it's rasterised once.

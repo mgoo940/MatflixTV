@@ -63,6 +63,9 @@ data class PreviewLoadState(
     val firstFrameRendered: Boolean = false,
     val isRadio: Boolean = false,
     val failed: Boolean = false,
+    val startedAtMs: Long = 0L,
+    val buffering: Boolean = false,
+    val paused: Boolean = false,
 )
 
 /** Redacted runtime diagnostics snapshot for the shared player (never contains URLs or credentials). */
@@ -127,6 +130,10 @@ class PlayerManager(private val context: Context) {
 
     /** Monotonic generation counter to ignore stale async callbacks during rapid channel switching. */
     private var loadGen = 0L
+
+    /** Injectable monotonic clock for live loading/buffering elapsed-time tracking across preview and fullscreen. */
+    @androidx.annotation.VisibleForTesting
+    internal var monotonicClockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
 
     /** Rebuilt when the audio decoder changes: read it at use time, don't keep a reference. */
     var player: ExoPlayer = build(audioDecoder, bufferSeconds)
@@ -264,8 +271,8 @@ class PlayerManager(private val context: Context) {
         // video channels whose audio starts before the first video frame must keep waiting for onRenderedFirstFrame().
         if (!vod && !hasAnyVideoTrack && a != null) {
             val cur = _previewLoadState.value
-            if (cur.active && cur.generation == loadGen && !cur.isRadio) {
-                _previewLoadState.value = cur.copy(isRadio = true)
+            if (cur.active && cur.generation == loadGen && (!cur.isRadio || cur.startedAtMs != 0L || cur.buffering)) {
+                _previewLoadState.value = cur.copy(isRadio = true, buffering = false, startedAtMs = 0L)
             }
         }
         // Every track the stream offers and whether this box can decode it: shows why a stream starts audio-only.
@@ -333,10 +340,63 @@ class PlayerManager(private val context: Context) {
                     startedAt = 0
                 }
                 _buffering.value = state == Player.STATE_BUFFERING
+                if (!vod) {
+                    val cur = _previewLoadState.value
+                    if (cur.active && cur.generation == loadGen) {
+                        when (state) {
+                            Player.STATE_BUFFERING -> if (player.playWhenReady && !cur.isRadio) {
+                                val startMs = if (cur.startedAtMs > 0L) cur.startedAtMs else monotonicClockMs()
+                                _previewLoadState.value = cur.copy(
+                                    buffering = true,
+                                    paused = false,
+                                    failed = false,
+                                    startedAtMs = startMs,
+                                )
+                            } else if (!player.playWhenReady && (cur.buffering || cur.startedAtMs != 0L || !cur.paused)) {
+                                _previewLoadState.value = cur.copy(buffering = false, paused = true, startedAtMs = 0L)
+                            }
+                            Player.STATE_READY -> {
+                                val clearStart = cur.firstFrameRendered || cur.isRadio || !player.playWhenReady
+                                _previewLoadState.value = cur.copy(
+                                    buffering = false,
+                                    failed = false,
+                                    paused = !player.playWhenReady,
+                                    startedAtMs = if (clearStart) 0L else cur.startedAtMs,
+                                )
+                            }
+                            Player.STATE_ENDED -> {
+                                _previewLoadState.value = cur.copy(buffering = false, startedAtMs = 0L)
+                            }
+                        }
+                    }
+                }
                 holdGuide(state == Player.STATE_BUFFERING || state == Player.STATE_READY)
                 if (state == Player.STATE_ENDED) {
                     if (vod) url?.let { _ended.tryEmit(it) }
                     else if (catchUpActive) handleCatchUpStreamEnded()
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (vod) return
+                val cur = _previewLoadState.value
+                if (!cur.active || cur.generation != loadGen) return
+                if (!playWhenReady) {
+                    if (!cur.paused || cur.buffering || cur.startedAtMs != 0L) {
+                        _previewLoadState.value = cur.copy(paused = true, buffering = false, startedAtMs = 0L)
+                    }
+                } else {
+                    val bufferingNow = player.playbackState == Player.STATE_BUFFERING && !cur.isRadio
+                    val waitingFirstFrame = !cur.firstFrameRendered && !cur.isRadio && player.playbackState != Player.STATE_ENDED
+                    val nextStart = when {
+                        bufferingNow || waitingFirstFrame -> if (cur.startedAtMs > 0L) cur.startedAtMs else monotonicClockMs()
+                        else -> 0L
+                    }
+                    _previewLoadState.value = cur.copy(
+                        paused = false,
+                        buffering = bufferingNow,
+                        startedAtMs = nextStart,
+                    )
                 }
             }
 
@@ -359,8 +419,15 @@ class PlayerManager(private val context: Context) {
                 firstFrameClock.reset()
                 startupDecoderClock.reset()
                 val cur = _previewLoadState.value
-                if (cur.active && cur.generation == loadGen && (!cur.firstFrameRendered || cur.failed)) {
-                    _previewLoadState.value = cur.copy(firstFrameRendered = true, failed = false)
+                if (cur.active && cur.generation == loadGen) {
+                    val stillBuffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
+                    _previewLoadState.value = cur.copy(
+                        firstFrameRendered = true,
+                        failed = false,
+                        buffering = stillBuffering,
+                        paused = !player.playWhenReady,
+                        startedAtMs = if (stillBuffering) cur.startedAtMs else 0L,
+                    )
                 }
                 if (attachedAt > 0) Log.i(TAG, "first frame ${android.os.SystemClock.elapsedRealtime() - attachedAt} ms after attach")
                 attachedAt = 0
@@ -491,7 +558,7 @@ class PlayerManager(private val context: Context) {
         if (!scheduleRetry() && giveUp?.invoke() != true && !waitForConnection(error)) {
             val cur = _previewLoadState.value
             if (cur.active && cur.generation == loadGen) {
-                _previewLoadState.value = cur.copy(failed = true)
+                _previewLoadState.value = cur.copy(failed = true, buffering = false, startedAtMs = 0L)
             }
             _errors.tryEmit(error)
         }
@@ -690,8 +757,19 @@ class PlayerManager(private val context: Context) {
         loadGen++
         live4kNotified = false
         _timeshiftLowStorage.value = false
+        val loadStartMs = monotonicClockMs()
         _previewLoadState.value = if (!vod) {
-            PreviewLoadState(generation = loadGen, url = url, active = true, firstFrameRendered = false, isRadio = false, failed = false)
+            PreviewLoadState(
+                generation = loadGen,
+                url = url,
+                active = true,
+                firstFrameRendered = false,
+                isRadio = false,
+                failed = false,
+                startedAtMs = loadStartMs,
+                buffering = true,
+                paused = false,
+            )
         } else {
             PreviewLoadState(generation = loadGen, url = null, active = false)
         }

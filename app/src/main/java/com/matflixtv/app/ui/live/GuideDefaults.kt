@@ -41,8 +41,10 @@ internal fun ukSkyTvMatchTier(name: String): Int? = when (guideCategoryTokens(na
 
     listOf("uk", "sky"),
     listOf("sky", "uk"),
+    listOf("uk", "sky", "uk"),
     listOf("gb", "sky"),
-    listOf("sky", "gb") -> 2
+    listOf("sky", "gb"),
+    listOf("gb", "sky", "uk") -> 2
 
     else -> null
 }
