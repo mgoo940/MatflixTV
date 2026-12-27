@@ -63,8 +63,7 @@ import com.matflixtv.app.ui.theme.LocalTheme
 import kotlinx.coroutines.launch
 
 private val ModalScrimColor = Color(0xBD040814)
-private val ModalCardTint = Color(0x16FFFFFF)
-private val ModalCardBorder = Color(0x22FFFFFF)
+private val ModalSectionDivider = Color(0x1CFFFFFF)
 private val ModalDividerColor = Color(0x26FFFFFF)
 private val ModalIntroColor = Color(0xFFD6E2F5)
 private val ModalBodyColor = Color(0xFFEAF0FA)
@@ -172,10 +171,10 @@ fun WhatsNewDialog(
 
     val handleScrollKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { event ->
         val step = when (event.key) {
-            Key.DirectionDown -> 170f
-            Key.PageDown -> 320f
-            Key.DirectionUp -> -170f
-            Key.PageUp -> -320f
+            Key.DirectionDown -> 140f
+            Key.PageDown -> 280f
+            Key.DirectionUp -> -140f
+            Key.PageUp -> -280f
             else -> null
         }
         when {
@@ -207,7 +206,7 @@ fun WhatsNewDialog(
             contentAlignment = Alignment.Center,
         ) {
             val modalMaxHeight = (maxHeight * 0.80f).coerceAtLeast(360.dp)
-            val dialogShape = RoundedCornerShape(20.dp)
+            val dialogShape = RoundedCornerShape(16.dp)
 
             Column(
                 modifier = Modifier
@@ -219,38 +218,18 @@ fun WhatsNewDialog(
                     .border(1.5.dp, theme.accent.copy(alpha = 0.48f), dialogShape)
                     .testTag("whats_new_modal_dialog"),
             ) {
-                // Fixed header with Matflix TV branding, version badge, heading and intro
+                // Compact fixed header with Matflix TV branding, version heading, and intro
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 28.dp, end = 28.dp, top = 22.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AppLogo(Modifier.height(38.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(theme.accent.copy(alpha = 0.18f))
-                                .border(1.dp, theme.accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.whats_new_version_badge, notes.version),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                            )
-                        }
-                    }
+                    AppLogo(Modifier.height(28.dp))
 
                     Text(
                         text = notes.heading,
-                        fontSize = 23.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                         modifier = Modifier.testTag("whats_new_heading"),
@@ -259,8 +238,8 @@ fun WhatsNewDialog(
                     notes.intro?.takeIf { it.isNotBlank() }?.let { intro ->
                         Text(
                             text = intro,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
                             color = ModalIntroColor,
                         )
                     }
@@ -273,29 +252,42 @@ fun WhatsNewDialog(
                         .background(ModalDividerColor),
                 )
 
-                // Scrollable structured release notes body
+                // Scrollable structured release notes body using compact headings and subtle dividers
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false)
                         .verticalScroll(scrollState)
-                        .padding(horizontal = 28.dp, vertical = 16.dp)
+                        .padding(horizontal = 22.dp, vertical = 10.dp)
                         .testTag("whats_new_scroll_body"),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    notes.sections.forEach { section ->
-                        ReleaseNoteSectionCard(section = section, accent = theme.accent)
+                    notes.sections.forEachIndexed { index, section ->
+                        if (index > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(ModalSectionDivider),
+                            )
+                        }
+                        ReleaseNoteSectionBlock(section = section, accent = theme.accent)
                     }
 
                     notes.footer?.takeIf { it.isNotBlank() }?.let { footer ->
-                        Spacer(Modifier.height(2.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(ModalSectionDivider),
+                        )
                         Text(
                             text = footer,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
                             fontWeight = FontWeight.Medium,
                             color = ModalIntroColor,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            modifier = Modifier.padding(top = 2.dp),
                         )
                     }
                 }
@@ -307,25 +299,25 @@ fun WhatsNewDialog(
                         .background(ModalDividerColor),
                 )
 
-                // Fixed bottom action bar — Continue stays always visible and focused
+                // Compact fixed bottom action bar — Continue stays always visible and focused
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 28.dp, vertical = 16.dp),
+                        .padding(horizontal = 22.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (scrollState.maxValue > 0) {
                         Text(
                             text = stringResource(R.string.whats_new_scroll_hint),
-                            fontSize = 13.sp,
+                            fontSize = 11.sp,
                             color = theme.muted,
                         )
                     } else {
                         Spacer(Modifier.size(1.dp))
                     }
 
-                    val buttonShape = RoundedCornerShape(12.dp)
+                    val buttonShape = RoundedCornerShape(10.dp)
                     FocusBox(
                         onClick = onDismiss,
                         modifier = Modifier
@@ -335,23 +327,23 @@ fun WhatsNewDialog(
                     ) { focused ->
                         Box(
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .widthIn(min = 164.dp)
+                                .heightIn(min = 38.dp)
+                                .widthIn(min = 120.dp)
                                 .clip(buttonShape)
                                 .background(
                                     if (focused) theme.accent else theme.accent.copy(alpha = 0.72f),
                                 )
                                 .border(
-                                    width = if (focused) 2.5.dp else 1.dp,
+                                    width = if (focused) 2.dp else 1.dp,
                                     color = if (focused) Color.White else Color.White.copy(alpha = 0.35f),
                                     shape = buttonShape,
                                 )
-                                .padding(horizontal = 28.dp, vertical = 12.dp),
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = stringResource(R.string.whats_new_continue),
-                                fontSize = 16.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                             )
@@ -364,27 +356,23 @@ fun WhatsNewDialog(
 }
 
 @Composable
-private fun ReleaseNoteSectionCard(
+private fun ReleaseNoteSectionBlock(
     section: ReleaseNoteSection,
     accent: Color,
 ) {
-    val cardShape = RoundedCornerShape(14.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(cardShape)
-            .background(ModalCardTint)
-            .border(1.dp, ModalCardBorder, cardShape)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(22.dp)
                     .clip(CircleShape)
                     .background(accent.copy(alpha = 0.20f))
                     .border(1.dp, accent.copy(alpha = 0.50f), CircleShape),
@@ -393,37 +381,37 @@ private fun ReleaseNoteSectionCard(
                 ReleaseNoteSectionIcon(
                     icon = section.icon,
                     tint = Color.White,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(12.dp),
                 )
             }
             Text(
                 text = section.title,
-                fontSize = 16.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
             )
         }
 
         Column(
-            modifier = Modifier.padding(start = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(start = 30.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             section.items.forEach { item ->
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     Box(
                         modifier = Modifier
-                            .padding(top = 7.dp)
-                            .size(5.dp)
+                            .padding(top = 6.dp)
+                            .size(4.dp)
                             .clip(CircleShape)
                             .background(accent),
                     )
                     Text(
                         text = item,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
                         color = ModalBodyColor,
                     )
                 }

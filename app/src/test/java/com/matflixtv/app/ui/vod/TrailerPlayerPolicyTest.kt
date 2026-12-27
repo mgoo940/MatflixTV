@@ -22,10 +22,31 @@ class TrailerPlayerPolicyTest {
         assertTrue(body.contains("origin=https%3A%2F%2Fcom.matflixtv.app"))
         assertTrue(body.contains("widget_referrer=https%3A%2F%2Fcom.matflixtv.app"))
         assertTrue(body.contains("controls=1"))
+        assertTrue(body.contains("cc_load_policy=0"))
         assertTrue(body.contains("enablejsapi=1"))
         assertTrue(body.contains("playsinline=1"))
         assertTrue(body.contains("onYouTubeIframeAPIReady"))
         assertTrue(body.contains("onPlaybackConfirmed"))
+    }
+
+    @Test
+    fun buildYoutubeEmbedHtmlDisablesCaptionsByDefaultOnceWithoutFightingManualToggle() {
+        val html = buildYoutubeEmbedHtml("dQw4w9WgXcQ")
+        assertNotNull(html)
+        val body = html!!
+
+        // Official YouTube embed parameter requests captions off by default while keeping controls enabled.
+        assertTrue(body.contains("cc_load_policy=0"))
+        assertTrue(body.contains("controls=1"))
+        assertFalse(body.contains("cc_load_policy=1"))
+
+        // One-time initialization guard disables auto-enabled captions via IFrame API and then stops interfering.
+        assertTrue(body.contains("matflixCaptionsInitialized"))
+        assertTrue(body.contains("matflixCaptionsInitClosed"))
+        assertTrue(body.contains("matflixDisableInitialCaptions"))
+        assertTrue(body.contains("onApiChange"))
+        assertTrue(body.contains("setOption('captions', 'track', {})"))
+        assertTrue(body.contains("unloadModule('captions')"))
     }
 
     @Test

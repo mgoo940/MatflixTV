@@ -259,6 +259,7 @@ internal fun buildYoutubeEmbedHtml(
             "?enablejsapi=1" +
             "&autoplay=1" +
             "&controls=1" +
+            "&cc_load_policy=0" +
             "&rel=0" +
             "&playsinline=1" +
             "&fs=0" +
@@ -303,6 +304,9 @@ internal fun buildYoutubeEmbedHtml(
                 var matflixConfirmed = false;
                 var matflixPlayingTicks = 0;
                 var matflixPollTimer = null;
+                var matflixCaptionsInitialized = false;
+                var matflixCaptionsInitClosed = false;
+                var matflixCaptionsCloseTimer = null;
 
                 function matflixNotify(fn, arg) {
                     try {
@@ -318,6 +322,39 @@ internal fun buildYoutubeEmbedHtml(
                         clearInterval(matflixPollTimer);
                         matflixPollTimer = null;
                     }
+                    if (matflixCaptionsCloseTimer !== null) {
+                        clearTimeout(matflixCaptionsCloseTimer);
+                        matflixCaptionsCloseTimer = null;
+                    }
+                }
+
+                function matflixCloseCaptionInitWindow() {
+                    if (matflixCaptionsInitClosed || matflixCaptionsCloseTimer !== null) return;
+                    matflixCaptionsCloseTimer = setTimeout(function() {
+                        matflixCaptionsInitClosed = true;
+                        matflixCaptionsCloseTimer = null;
+                    }, 2500);
+                }
+
+                function matflixDisableInitialCaptions(p) {
+                    if (matflixCaptionsInitialized || matflixCaptionsInitClosed || !p) return;
+                    try {
+                        if (typeof p.getOptions === 'function') {
+                            var opts = p.getOptions();
+                            if (Array.isArray(opts)) {
+                                if (opts.indexOf('captions') !== -1) {
+                                    try { p.setOption('captions', 'track', {}); } catch (e) {}
+                                    try { p.unloadModule('captions'); } catch (e) {}
+                                    matflixCaptionsInitialized = true;
+                                }
+                                if (opts.indexOf('cc') !== -1) {
+                                    try { p.setOption('cc', 'track', {}); } catch (e) {}
+                                    try { p.unloadModule('cc'); } catch (e) {}
+                                    matflixCaptionsInitialized = true;
+                                }
+                            }
+                        }
+                    } catch (e) {}
                 }
 
                 function matflixCheckPlayback() {
@@ -330,6 +367,8 @@ internal fun buildYoutubeEmbedHtml(
                             if (cur > 0.05) {
                                 matflixConfirmed = true;
                                 matflixStopPoll();
+                                matflixDisableInitialCaptions(matflixPlayer);
+                                matflixCloseCaptionInitWindow();
                                 matflixNotify('onPlaybackConfirmed');
                                 return;
                             }
@@ -337,6 +376,8 @@ internal fun buildYoutubeEmbedHtml(
                             if (matflixPlayingTicks >= 6 && loaded > 0) {
                                 matflixConfirmed = true;
                                 matflixStopPoll();
+                                matflixDisableInitialCaptions(matflixPlayer);
+                                matflixCloseCaptionInitWindow();
                                 matflixNotify('onPlaybackConfirmed');
                             }
                         } else {
@@ -357,19 +398,26 @@ internal fun buildYoutubeEmbedHtml(
                                 onReady: function(event) {
                                     var st = -1;
                                     try { st = Number(event.target.getPlayerState()); } catch (e) {}
+                                    matflixDisableInitialCaptions(event.target);
                                     matflixNotify('onReady', st);
                                     matflixStartPoll();
                                     if (st === 1) {
+                                        matflixCloseCaptionInitWindow();
                                         matflixNotify('onStateChange', 1);
                                         matflixCheckPlayback();
                                     } else {
                                         try { event.target.playVideo(); } catch (e) {}
                                     }
                                 },
+                                onApiChange: function(event) {
+                                    matflixDisableInitialCaptions(event.target);
+                                },
                                 onStateChange: function(event) {
                                     var st = Number(event.data);
                                     matflixNotify('onStateChange', st);
                                     if (st === 1) {
+                                        matflixDisableInitialCaptions(event.target);
+                                        matflixCloseCaptionInitWindow();
                                         matflixStartPoll();
                                         matflixCheckPlayback();
                                     } else if (st === 0) {
@@ -1300,6 +1348,10 @@ private fun DirectTrailerSurface(
     val player = remember(url) {
         runCatching {
             ExoPlayer.Builder(context.applicationContext).build().apply {
+                trackSelectionParameters = trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                    .build()
                 setMediaItem(MediaItem.fromUri(Uri.parse(url)))
                 playWhenReady = true
                 prepare()
