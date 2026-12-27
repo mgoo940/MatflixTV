@@ -78,6 +78,22 @@ object CatchUpMatcher {
         val confidence: Int,
     )
 
+    /**
+     * Explicit hard-coded catch-up donor exceptions for three specific main UK Sky TV regional
+     * channels whose national equivalent in another category of the same playlist provides catch-up.
+     *
+     * Strictly scoped to these three channels — never relaxes regional matching or EPG safeguards
+     * for any other channel.
+     */
+    internal enum class ExplicitUkSkyCatchUpException(val donorBaseKey: String) {
+        BBC_ONE_LONDON("bbc 1"),
+        BBC_TWO_NETWORK_ENGLAND_SCOTLAND("bbc 2"),
+        ITV1_LONDON("itv 1"),
+    }
+
+    internal const val CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION = 75
+    private const val MIN_EXACT_MATCH_CONFIDENCE = 80
+
     internal data class ChannelProfile(
         val candidate: Candidate,
         val baseKey: String,
@@ -90,6 +106,7 @@ object CatchUpMatcher {
         val isUkSkyTvCategory: Boolean,
         val isUkContext: Boolean,
         val usedAmbiguousAlias: Boolean,
+        val explicitUkSkyException: ExplicitUkSkyCatchUpException?,
         val qualityScore: Int,
     )
 
@@ -475,6 +492,14 @@ object CatchUpMatcher {
 
         val baseKey = aliasedKey.ifEmpty { fallbackBaseKey(c.name) }
         val numbers = NUMBER_TOKEN_RX.findAll(baseKey).map { it.groupValues[1] }.toList()
+        val isUkSkyTv = isUkSkyTvCategory(c.categoryName)
+        val explicitException = detectExplicitUkSkyException(
+            isUkSkyTv = isUkSkyTv,
+            timeshift = timeshift,
+            rejoined = rejoined,
+            baseKey = baseKey,
+            region = region,
+        )
 
         return ChannelProfile(
             candidate = c,
@@ -485,11 +510,41 @@ object CatchUpMatcher {
             numbers = numbers,
             tvgKey = tvgKey,
             epgKey = epgKey,
-            isUkSkyTvCategory = isUkSkyTvCategory(c.categoryName),
+            isUkSkyTvCategory = isUkSkyTv,
             isUkContext = isUkContext,
             usedAmbiguousAlias = usedAmbiguousAlias,
+            explicitUkSkyException = explicitException,
             qualityScore = qualityScore(c.name),
         )
+    }
+
+    private fun detectExplicitUkSkyException(
+        isUkSkyTv: Boolean,
+        timeshift: String?,
+        rejoined: String,
+        baseKey: String,
+        region: String?,
+    ): ExplicitUkSkyCatchUpException? {
+        if (!isUkSkyTv || timeshift != null) return null
+        if (baseKey == "bbc 1" && region == "london") {
+            return ExplicitUkSkyCatchUpException.BBC_ONE_LONDON
+        }
+        if (baseKey == "itv 1" && region == "london") {
+            return ExplicitUkSkyCatchUpException.ITV1_LONDON
+        }
+        val foldedFull = rejoined.split(' ')
+            .filter { it.isNotEmpty() && it != "and" }
+            .map { tok ->
+                when (tok) {
+                    "bbc2" -> "bbc 2"
+                    else -> WORD_NUMBER_MAP[tok] ?: tok
+                }
+            }
+            .joinToString(" ")
+        if (foldedFull == "bbc 2 network england scotland" || foldedFull == "bbc 2 network scotland england") {
+            return ExplicitUkSkyCatchUpException.BBC_TWO_NETWORK_ENGLAND_SCOTLAND
+        }
+        return null
     }
 
     /** Conservative local fallback when stripping quality/country tokens leaves no base name. */
@@ -498,7 +553,8 @@ object CatchUpMatcher {
 
     /**
      * Evaluates whether [donor] is a high-confidence catch-up source for [target].
-     * Returns confidence score (82..100) or `null` if rejected.
+     * Returns confidence score (`82..100` for normal exact matches, `75` for the three explicit
+     * UK Sky TV regional exceptions) or `null` if rejected.
      */
     internal fun matchConfidence(target: ChannelProfile, donor: ChannelProfile): Int? {
         if (target.candidate.id == donor.candidate.id) return null
@@ -509,6 +565,20 @@ object CatchUpMatcher {
         // Never bypass parental controls by linking a locked donor into an unlocked recipient.
         if (donor.candidate.parentalLocked && !target.candidate.parentalLocked) return null
 
+        // 1. Evaluate strict exact/regional match first so exact regional donors always take priority.
+        val exactConfidence = matchExactConfidence(target, donor)
+        if (exactConfidence != null) return exactConfidence
+
+        // 2. Fallback strictly for the three explicit UK Sky TV regional exceptions to their
+        //    national UK equivalent donor within the same playlist.
+        val exception = target.explicitUkSkyException ?: return null
+        if (isExplicitUkSkyExceptionDonor(exception, donor)) {
+            return CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION
+        }
+        return null
+    }
+
+    private fun matchExactConfidence(target: ChannelProfile, donor: ChannelProfile): Int? {
         // Hard structural guards — never mismatch time-shift, region, country, or channel numbers.
         if (target.timeshift != donor.timeshift) return null
         if (target.region != donor.region) return null
@@ -553,6 +623,16 @@ object CatchUpMatcher {
         }
     }
 
+    private fun isExplicitUkSkyExceptionDonor(
+        exception: ExplicitUkSkyCatchUpException,
+        donor: ChannelProfile,
+    ): Boolean {
+        if (!donor.isUkContext) return false
+        if (donor.timeshift != null) return false
+        if (donor.region != null) return false
+        return donor.baseKey == exception.donorBaseKey
+    }
+
     /**
      * Computes high-confidence catch-up links for all non-catch-up channels of a single provider using
      * O(1)-amortised hash indices by normalised base name, TVG ID, and EPG ID.
@@ -586,6 +666,7 @@ object CatchUpMatcher {
 
             val pool = LinkedHashSet<ChannelProfile>(4)
             if (target.baseKey.length >= 2) byBaseKey[target.baseKey]?.let(pool::addAll)
+            target.explicitUkSkyException?.let { ex -> byBaseKey[ex.donorBaseKey]?.let(pool::addAll) }
             target.tvgKey?.let { byTvgKey[it]?.let(pool::addAll) }
             target.epgKey?.let { byEpgKey[it]?.let(pool::addAll) }
             if (pool.isEmpty()) continue
@@ -613,7 +694,7 @@ object CatchUpMatcher {
 
     /**
      * Returns the subset of channel IDs that participate in at least one structurally compatible
-     * `(target, donor)` candidate pair, so SQLite programme-window queries only inspect channels
+     * exact `(target, donor)` candidate pair, so SQLite programme-window queries only inspect channels
      * that actually need schedule-conflict verification.
      */
     internal fun candidateChannelIdsForScheduleCheck(candidates: List<Candidate>): Set<Long> {
@@ -643,7 +724,8 @@ object CatchUpMatcher {
             target.tvgKey?.let { byTvgKey[it]?.let(pool::addAll) }
             target.epgKey?.let { byEpgKey[it]?.let(pool::addAll) }
             for (donor in pool) {
-                if (matchConfidence(target, donor) != null) {
+                val conf = matchConfidence(target, donor) ?: continue
+                if (conf >= MIN_EXACT_MATCH_CONFIDENCE) {
                     needed.add(target.candidate.id)
                     needed.add(donor.candidate.id)
                 }
@@ -658,7 +740,13 @@ object CatchUpMatcher {
         currentBest: ChannelProfile,
         currentBestConfidence: Int,
     ): Boolean {
-        // 1. Strongly prioritise main UK Sky TV donors whenever both are high-confidence matches.
+        // 0. Always prioritise exact / exact-regional matches over explicit regional fallback exceptions.
+        val candidateIsExact = candidateConfidence >= MIN_EXACT_MATCH_CONFIDENCE
+        val currentIsExact = currentBestConfidence >= MIN_EXACT_MATCH_CONFIDENCE
+        if (candidateIsExact != currentIsExact) {
+            return candidateIsExact
+        }
+        // 1. Strongly prioritise main UK Sky TV donors whenever both are in the same match tier.
         if (candidate.isUkSkyTvCategory != currentBest.isUkSkyTvCategory) {
             return candidate.isUkSkyTvCategory
         }
@@ -932,6 +1020,6 @@ class CatchUpLinker(
 
     companion object {
         /** Bump whenever catch-up matching rules change so upgraded installs refresh cached links automatically. */
-        const val MATCHER_VERSION = 3
+        const val MATCHER_VERSION = 4
     }
 }

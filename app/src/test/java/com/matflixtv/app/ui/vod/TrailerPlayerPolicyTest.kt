@@ -10,17 +10,22 @@ import org.junit.Test
 class TrailerPlayerPolicyTest {
 
     @Test
-    fun buildYoutubeEmbedHtmlUsesOfficialIframeApiAndHttpsOrigin() {
+    fun buildYoutubeEmbedHtmlUsesOfficialIframeApiStrictReferrerAndHttpsOrigin() {
         val html = buildYoutubeEmbedHtml("dQw4w9WgXcQ")
         assertNotNull(html)
         val body = html!!
         assertTrue(body.contains("https://www.youtube.com/iframe_api"))
-        assertTrue(body.contains("videoId: 'dQw4w9WgXcQ'"))
-        assertTrue(body.contains("origin: '$TRAILER_EMBED_ORIGIN'"))
-        assertTrue(body.contains("controls: 1"))
-        assertTrue(body.contains("enablejsapi: 1"))
-        assertTrue(body.contains("playsinline: 1"))
+        assertTrue(body.contains("https://www.youtube.com/embed/dQw4w9WgXcQ?"))
+        assertTrue(body.contains("referrer\" content=\"strict-origin-when-cross-origin\""))
+        assertTrue(body.contains("referrerpolicy=\"strict-origin-when-cross-origin\""))
+        assertTrue(body.contains("allow=\"accelerometer; autoplay;"))
+        assertTrue(body.contains("origin=https%3A%2F%2Fcom.matflixtv.app"))
+        assertTrue(body.contains("widget_referrer=https%3A%2F%2Fcom.matflixtv.app"))
+        assertTrue(body.contains("controls=1"))
+        assertTrue(body.contains("enablejsapi=1"))
+        assertTrue(body.contains("playsinline=1"))
         assertTrue(body.contains("onYouTubeIframeAPIReady"))
+        assertTrue(body.contains("onPlaybackConfirmed"))
     }
 
     @Test
@@ -36,6 +41,44 @@ class TrailerPlayerPolicyTest {
     }
 
     @Test
+    fun startupPhaseKeepsTimeoutAndLoaderActiveUntilPlaybackIsConfirmed() {
+        // Initialising -> onReady (-1) moves to PLAYER_READY, NOT PLAYING
+        val afterReady = reduceYoutubeStartupPhase(TrailerStartupPhase.INITIALIZING, playerState = -1, playbackConfirmed = false)
+        assertEquals(TrailerStartupPhase.PLAYER_READY, afterReady)
+        assertTrue(shouldKeepStartupTimeoutActive(afterReady))
+        assertTrue(shouldShowLoadingOverlay(afterReady))
+
+        // BUFFERING (3) must NOT cancel startup timeout or hide loading overlay
+        val afterBuffering = reduceYoutubeStartupPhase(afterReady, playerState = 3, playbackConfirmed = false)
+        assertEquals(TrailerStartupPhase.BUFFERING, afterBuffering)
+        assertTrue(shouldKeepStartupTimeoutActive(afterBuffering))
+        assertTrue(shouldShowLoadingOverlay(afterBuffering))
+
+        // Unconfirmed PLAYING (1) stays BUFFERING until playback progress is verified
+        val unconfirmedPlaying = reduceYoutubeStartupPhase(afterBuffering, playerState = 1, playbackConfirmed = false)
+        assertEquals(TrailerStartupPhase.BUFFERING, unconfirmedPlaying)
+        assertTrue(shouldKeepStartupTimeoutActive(unconfirmedPlaying))
+        assertTrue(shouldShowLoadingOverlay(unconfirmedPlaying))
+
+        // Confirmed playback transitions to PLAYING, dismissing loader and cancelling startup timeout
+        val confirmed = reduceYoutubeStartupPhase(unconfirmedPlaying, playerState = 1, playbackConfirmed = true)
+        assertEquals(TrailerStartupPhase.PLAYING, confirmed)
+        assertFalse(shouldKeepStartupTimeoutActive(confirmed))
+        assertFalse(shouldShowLoadingOverlay(confirmed))
+
+        // Mid-playback pause (2) or rebuffering (3) stays in PLAYING without re-arming startup timeout
+        assertEquals(TrailerStartupPhase.PLAYING, reduceYoutubeStartupPhase(confirmed, playerState = 2, playbackConfirmed = false))
+        assertEquals(TrailerStartupPhase.PLAYING, reduceYoutubeStartupPhase(confirmed, playerState = 3, playbackConfirmed = false))
+
+        // Autoplay-blocked prompt hides loader and stops startup timeout while user chooses Play / Open / Cancel
+        assertFalse(shouldShowLoadingOverlay(TrailerStartupPhase.AUTOPLAY_BLOCKED))
+        assertFalse(shouldKeepStartupTimeoutActive(TrailerStartupPhase.AUTOPLAY_BLOCKED))
+
+        // FAILED state is terminal
+        assertEquals(TrailerStartupPhase.FAILED, reduceYoutubeStartupPhase(TrailerStartupPhase.FAILED, playerState = 1, playbackConfirmed = true))
+    }
+
+    @Test
     fun classifyYoutubeEmbedErrorDistinguishesOwnerEmbedBlocksFromPlaybackErrors() {
         assertEquals(TrailerFallbackReason.EMBED_DISABLED, classifyYoutubeEmbedError(101))
         assertEquals(TrailerFallbackReason.EMBED_DISABLED, classifyYoutubeEmbedError(150))
@@ -47,12 +90,29 @@ class TrailerPlayerPolicyTest {
     }
 
     @Test
+    fun mainFrameNavigationAllowsOnlyEmbedOriginAndBlocksFullWebsiteHijack() {
+        assertTrue(isAllowedTrailerMainFrameNavigation("com.matflixtv.app", "/"))
+        assertTrue(isAllowedTrailerMainFrameNavigation("www.youtube.com", "/embed/dQw4w9WgXcQ"))
+        assertTrue(isAllowedTrailerMainFrameNavigation("www.youtube-nocookie.com", "/embed/dQw4w9WgXcQ"))
+
+        assertFalse(isAllowedTrailerMainFrameNavigation("www.youtube.com", "/watch"))
+        assertFalse(isAllowedTrailerMainFrameNavigation("www.youtube.com", "/"))
+        assertFalse(isAllowedTrailerMainFrameNavigation("example.com", "/embed/abc"))
+        assertFalse(isAllowedTrailerMainFrameNavigation(null, "/embed/abc"))
+
+        assertTrue(isYoutubeEmbedFrameRequest("www.youtube.com", "/embed/dQw4w9WgXcQ"))
+        assertFalse(isYoutubeEmbedFrameRequest("www.youtube.com", "/favicon.ico"))
+    }
+
+    @Test
     fun isAllowedTrailerNavigationHostAllowsYoutubeEmbedAssetsAndBlocksUnrelatedHosts() {
         assertTrue(isAllowedTrailerNavigationHost("www.youtube.com"))
         assertTrue(isAllowedTrailerNavigationHost("youtube.com"))
         assertTrue(isAllowedTrailerNavigationHost("www.youtube-nocookie.com"))
         assertTrue(isAllowedTrailerNavigationHost("i.ytimg.com"))
         assertTrue(isAllowedTrailerNavigationHost("r3---sn-abc.googlevideo.com"))
+        assertTrue(isAllowedTrailerNavigationHost("youtubei.googleapis.com"))
+        assertTrue(isAllowedTrailerNavigationHost("googleads.g.doubleclick.net"))
         assertTrue(isAllowedTrailerNavigationHost("com.matflixtv.app"))
 
         assertFalse(isAllowedTrailerNavigationHost(null))

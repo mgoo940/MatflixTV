@@ -2,17 +2,26 @@ package com.matflixtv.app.ui.vod
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -22,6 +31,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,7 +45,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.tv.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,7 +55,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -75,12 +83,14 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import androidx.tv.material3.Text
 import com.matflixtv.app.R
 import com.matflixtv.app.data.addons.TrailerKind
 import com.matflixtv.app.data.addons.TrailerTarget
 import com.matflixtv.app.ui.Spinner
 import com.matflixtv.app.ui.theme.LocalTheme
 import kotlinx.coroutines.delay
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -100,15 +110,31 @@ enum class TrailerFallbackReason {
     EMBED_DISABLED,
     /** Device lacks a working Android System WebView / embedded playback engine. */
     DEVICE_UNSUPPORTED,
-    /** Network, HTML5, or media decoder failure during embedded playback. */
+    /** Network, HTML5, renderer, timeout, or media decoder failure during embedded playback. */
     PLAYBACK_ERROR,
 }
 
+/**
+ * Explicit startup lifecycle distinguishing player initialisation, buffering, autoplay blocking,
+ * and confirmed active playback so a stalled WebView or player never leaves a silent black screen.
+ */
+internal enum class TrailerStartupPhase {
+    INITIALIZING,
+    PLAYER_READY,
+    BUFFERING,
+    AUTOPLAY_BLOCKED,
+    PLAYING,
+    FAILED,
+}
+
 internal const val TRAILER_EMBED_ORIGIN = "https://com.matflixtv.app"
+internal const val TRAILER_EMBED_BASE_URL = "https://com.matflixtv.app/"
 private const val TRAILER_BRIDGE_NAME = "MatflixTrailer"
 private const val TRAILER_SEEK_SECONDS = 10
 private const val TRAILER_HUD_TIMEOUT_MS = 4_000L
+private const val TRAILER_AUTOPLAY_GRACE_MS = 3_000L
 private const val TRAILER_YOUTUBE_TIMEOUT_MS = 12_000L
+private const val TRAILER_MANUAL_PLAY_TIMEOUT_MS = 8_000L
 private const val TRAILER_DIRECT_TIMEOUT_MS = 15_000L
 private const val TRAILER_LOG_TAG = "TrailerPlayer"
 
@@ -123,7 +149,10 @@ private val ALLOWED_TRAILER_HOST_SUFFIXES = setOf(
     "ytimg.com",
     "ggpht.com",
     "google.com",
+    "googleapis.com",
     "gstatic.com",
+    "googlesyndication.com",
+    "doubleclick.net",
 )
 
 internal fun isValidYoutubeVideoId(videoId: String?): Boolean =
@@ -139,8 +168,40 @@ internal fun classifyYoutubeEmbedError(errorCode: Int): TrailerFallbackReason = 
 }
 
 /**
- * Restricts embedded trailer WebView navigation to official YouTube/Google embed assets and the
- * local app origin so links inside the player cannot hijack the WebView to arbitrary pages.
+ * Pure reducer for YouTube IFrame API startup states.
+ *
+ * `onReady` and `BUFFERING (3)` NEVER promote the phase to [TrailerStartupPhase.PLAYING];
+ * only explicit playback confirmation (`playbackConfirmed == true`) completes startup and
+ * cancels the startup timeout.
+ */
+internal fun reduceYoutubeStartupPhase(
+    current: TrailerStartupPhase,
+    playerState: Int,
+    playbackConfirmed: Boolean = false,
+): TrailerStartupPhase {
+    if (current == TrailerStartupPhase.FAILED) return current
+    if (playbackConfirmed) return TrailerStartupPhase.PLAYING
+    return when (playerState) {
+        1, 3 -> if (current == TrailerStartupPhase.PLAYING) TrailerStartupPhase.PLAYING else TrailerStartupPhase.BUFFERING
+        -1, 2, 5 -> if (current == TrailerStartupPhase.PLAYING) TrailerStartupPhase.PLAYING else TrailerStartupPhase.PLAYER_READY
+        else -> current
+    }
+}
+
+/** Startup timeout remains active until actual playback is confirmed or manual/fallback UI is shown. */
+internal fun shouldKeepStartupTimeoutActive(phase: TrailerStartupPhase): Boolean =
+    phase == TrailerStartupPhase.INITIALIZING ||
+        phase == TrailerStartupPhase.PLAYER_READY ||
+        phase == TrailerStartupPhase.BUFFERING
+
+/** Loading/buffering overlay stays visible until playback starts, autoplay prompts, or fallback opens. */
+internal fun shouldShowLoadingOverlay(phase: TrailerStartupPhase): Boolean =
+    phase == TrailerStartupPhase.INITIALIZING ||
+        phase == TrailerStartupPhase.PLAYER_READY ||
+        phase == TrailerStartupPhase.BUFFERING
+
+/**
+ * Checks whether a host belongs to the official YouTube/Google embed ecosystem or our app origin.
  */
 internal fun isAllowedTrailerNavigationHost(host: String?): Boolean {
     val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
@@ -151,9 +212,39 @@ internal fun isAllowedTrailerNavigationHost(host: String?): Boolean {
 }
 
 /**
- * Builds the minimal HTML host page for the official YouTube IFrame Player API.
- * Loaded via [WebView.loadDataWithBaseURL] with [TRAILER_EMBED_ORIGIN] so YouTube receives an
- * HTTPS Referer/origin header and preserves official controls, branding, ads, and restrictions.
+ * Restricts **main-frame** WebView navigation to our local embed origin and YouTube `/embed/` URLs
+ * so clicking links inside the player cannot navigate the fullscreen WebView away to the full
+ * YouTube website, while subframe navigations remain unrestricted for YouTube player assets.
+ */
+internal fun isAllowedTrailerMainFrameNavigation(host: String?, path: String?): Boolean {
+    val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+    if (h == "com.matflixtv.app") return true
+    if (h == "www.youtube.com" || h == "youtube.com" || h == "www.youtube-nocookie.com" || h == "youtube-nocookie.com") {
+        val p = path?.lowercase(Locale.ROOT).orEmpty()
+        return p.startsWith("/embed/")
+    }
+    return false
+}
+
+internal fun isYoutubeEmbedFrameRequest(host: String?, path: String?): Boolean {
+    val h = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+    if (h == "www.youtube.com" || h == "youtube.com" || h == "www.youtube-nocookie.com" || h == "youtube-nocookie.com") {
+        return path?.lowercase(Locale.ROOT).orEmpty().startsWith("/embed/")
+    }
+    return false
+}
+
+/**
+ * Builds the host HTML page for the official YouTube IFrame Player API.
+ *
+ * - Declares `<meta name="referrer" content="strict-origin-when-cross-origin" />` and
+ *   `referrerpolicy="strict-origin-when-cross-origin"` on the official YouTube embed `<iframe>`
+ *   so Android WebView / Fire OS 7 sends the HTTPS client `Referer` / `origin` required by YouTube.
+ * - Uses the official `https://www.youtube.com/iframe_api` script attached to the existing `#player`
+ *   iframe, preserving YouTube controls, branding, ads, embedding restrictions, and age restrictions.
+ * - Confirms actual playback (`onPlaybackConfirmed`) only after `YT.PlayerState.PLAYING` is active
+ *   with verified playback progress so `onReady` / `BUFFERING` can never dismiss the loader onto a
+ *   stalled black screen.
  */
 internal fun buildYoutubeEmbedHtml(
     videoId: String,
@@ -162,11 +253,23 @@ internal fun buildYoutubeEmbedHtml(
     val id = videoId.trim()
     if (!isValidYoutubeVideoId(id)) return null
     val safeOrigin = origin.trim().takeIf { it.startsWith("https://") } ?: TRAILER_EMBED_ORIGIN
+    val encodedOrigin = URLEncoder.encode(safeOrigin, "UTF-8")
+    val embedSrc =
+        "https://www.youtube.com/embed/$id" +
+            "?enablejsapi=1" +
+            "&autoplay=1" +
+            "&controls=1" +
+            "&rel=0" +
+            "&playsinline=1" +
+            "&fs=0" +
+            "&origin=$encodedOrigin" +
+            "&widget_referrer=$encodedOrigin"
     return """
         <!DOCTYPE html>
         <html>
         <head>
             <meta charset="utf-8" />
+            <meta name="referrer" content="strict-origin-when-cross-origin" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
             <style>
                 html, body {
@@ -178,15 +281,29 @@ internal fun buildYoutubeEmbedHtml(
                     overflow: hidden;
                 }
                 #player {
-                    width: 100%;
-                    height: 100%;
+                    position: fixed;
+                    inset: 0;
+                    width: 100vw;
+                    height: 100vh;
+                    border: 0;
+                    background: #000;
                 }
             </style>
         </head>
         <body>
-            <div id="player"></div>
+            <iframe
+                id="player"
+                src="$embedSrc"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                referrerpolicy="strict-origin-when-cross-origin"
+                frameborder="0"
+            ></iframe>
             <script>
                 var matflixPlayer = null;
+                var matflixConfirmed = false;
+                var matflixPlayingTicks = 0;
+                var matflixPollTimer = null;
+
                 function matflixNotify(fn, arg) {
                     try {
                         if (window.$TRAILER_BRIDGE_NAME && typeof window.$TRAILER_BRIDGE_NAME[fn] === 'function') {
@@ -195,40 +312,89 @@ internal fun buildYoutubeEmbedHtml(
                         }
                     } catch (e) {}
                 }
+
+                function matflixStopPoll() {
+                    if (matflixPollTimer !== null) {
+                        clearInterval(matflixPollTimer);
+                        matflixPollTimer = null;
+                    }
+                }
+
+                function matflixCheckPlayback() {
+                    if (matflixConfirmed || !matflixPlayer) return;
+                    try {
+                        var st = matflixPlayer.getPlayerState();
+                        if (st === 1) {
+                            var cur = Number(matflixPlayer.getCurrentTime() || 0);
+                            var loaded = Number(matflixPlayer.getVideoLoadedFraction() || 0);
+                            if (cur > 0.05) {
+                                matflixConfirmed = true;
+                                matflixStopPoll();
+                                matflixNotify('onPlaybackConfirmed');
+                                return;
+                            }
+                            matflixPlayingTicks++;
+                            if (matflixPlayingTicks >= 6 && loaded > 0) {
+                                matflixConfirmed = true;
+                                matflixStopPoll();
+                                matflixNotify('onPlaybackConfirmed');
+                            }
+                        } else {
+                            matflixPlayingTicks = 0;
+                        }
+                    } catch (e) {}
+                }
+
+                function matflixStartPoll() {
+                    if (matflixConfirmed || matflixPollTimer !== null) return;
+                    matflixPollTimer = setInterval(matflixCheckPlayback, 250);
+                }
+
                 function onYouTubeIframeAPIReady() {
                     try {
                         matflixPlayer = new YT.Player('player', {
-                            width: '100%',
-                            height: '100%',
-                            videoId: '$id',
-                            playerVars: {
-                                autoplay: 1,
-                                controls: 1,
-                                rel: 0,
-                                playsinline: 1,
-                                fs: 0,
-                                enablejsapi: 1,
-                                origin: '$safeOrigin'
-                            },
                             events: {
                                 onReady: function(event) {
-                                    matflixNotify('onReady');
-                                    try { event.target.playVideo(); } catch (e) {}
+                                    var st = -1;
+                                    try { st = Number(event.target.getPlayerState()); } catch (e) {}
+                                    matflixNotify('onReady', st);
+                                    matflixStartPoll();
+                                    if (st === 1) {
+                                        matflixNotify('onStateChange', 1);
+                                        matflixCheckPlayback();
+                                    } else {
+                                        try { event.target.playVideo(); } catch (e) {}
+                                    }
                                 },
                                 onStateChange: function(event) {
-                                    matflixNotify('onStateChange', event.data);
+                                    var st = Number(event.data);
+                                    matflixNotify('onStateChange', st);
+                                    if (st === 1) {
+                                        matflixStartPoll();
+                                        matflixCheckPlayback();
+                                    } else if (st === 0) {
+                                        matflixStopPoll();
+                                    }
                                 },
                                 onError: function(event) {
-                                    matflixNotify('onError', event.data);
+                                    matflixStopPoll();
+                                    matflixNotify('onError', Number(event.data));
                                 }
                             }
                         });
                     } catch (e) {
+                        matflixStopPoll();
                         matflixNotify('onError', -2);
                     }
                 }
+
                 window.matflixPlay = function() {
-                    try { if (matflixPlayer) matflixPlayer.playVideo(); } catch (e) {}
+                    try {
+                        if (matflixPlayer) {
+                            matflixStartPoll();
+                            matflixPlayer.playVideo();
+                        }
+                    } catch (e) {}
                 };
                 window.matflixPause = function() {
                     try { if (matflixPlayer) matflixPlayer.pauseVideo(); } catch (e) {}
@@ -238,7 +404,10 @@ internal fun buildYoutubeEmbedHtml(
                         if (!matflixPlayer) return;
                         var st = matflixPlayer.getPlayerState();
                         if (st === 1 || st === 3) matflixPlayer.pauseVideo();
-                        else matflixPlayer.playVideo();
+                        else {
+                            matflixStartPoll();
+                            matflixPlayer.playVideo();
+                        }
                     } catch (e) {}
                 };
                 window.matflixSeekBy = function(deltaSeconds) {
@@ -251,6 +420,7 @@ internal fun buildYoutubeEmbedHtml(
                         matflixPlayer.seekTo(next, true);
                     } catch (e) {}
                 };
+                window.addEventListener('unload', matflixStopPoll);
             </script>
             <script src="https://www.youtube.com/iframe_api" async onerror="matflixNotify('onError', -1)"></script>
         </body>
@@ -263,6 +433,18 @@ private interface TrailerControls {
     fun play()
     fun pause()
     fun seekBy(deltaSeconds: Int)
+    fun triggerManualPlay() = play()
+}
+
+/** Redacted diagnostic logger: records phase, state/error codes, and kind only (never URLs or credentials). */
+private fun logTrailerInfo(event: String, detail: String = "") {
+    if (detail.isEmpty()) Log.i(TRAILER_LOG_TAG, event)
+    else Log.i(TRAILER_LOG_TAG, "$event ($detail)")
+}
+
+private fun logTrailerWarn(event: String, detail: String = "") {
+    if (detail.isEmpty()) Log.w(TRAILER_LOG_TAG, event)
+    else Log.w(TRAILER_LOG_TAG, "$event ($detail)")
 }
 
 /**
@@ -270,8 +452,8 @@ private interface TrailerControls {
  *
  * - YouTube trailers use the official YouTube IFrame Player API inside an on-demand [WebView].
  * - Direct video URL trailers use an isolated, on-demand Media3 [ExoPlayer] instance.
- * - Intentionally isolated from [com.matflixtv.app.player.PlayerManager], WatchProgress,
- *   Continue Watching, Play Next Episode, and preferred sources.
+ * - Intentionally isolated from main player state, watch history, Continue Watching,
+ *   Play Next Episode, and preferred sources.
  * - Single Back press exits immediately and all resources are released on exit.
  */
 @OptIn(ExperimentalComposeUiApi::class)
@@ -285,11 +467,17 @@ internal fun TrailerPlayerOverlay(
     val currentOnClose by rememberUpdatedState(onClose)
     DisposableEffect(Unit) {
         TrailerPlaybackState.active = true
-        onDispose { TrailerPlaybackState.active = false }
+        logTrailerInfo("overlay_open", "kind=${target.kind}")
+        onDispose {
+            TrailerPlaybackState.active = false
+            logTrailerInfo("overlay_close", "kind=${target.kind}")
+        }
     }
 
-    var ready by remember(target) { mutableStateOf(false) }
-    var isPlaying by remember(target) { mutableStateOf(true) }
+    var phase by remember(target) { mutableStateOf(TrailerStartupPhase.INITIALIZING) }
+    var isPlaying by remember(target) { mutableStateOf(false) }
+    var lastYoutubeState by remember(target) { mutableIntStateOf(-99) }
+    var manualPlayAttempt by remember(target) { mutableIntStateOf(0) }
     var fallbackReason by remember(target) { mutableStateOf<TrailerFallbackReason?>(null) }
     var hudVisible by remember(target) { mutableStateOf(false) }
     var hudPing by remember(target) { mutableIntStateOf(0) }
@@ -297,6 +485,7 @@ internal fun TrailerPlayerOverlay(
 
     val overlayFocus = remember { FocusRequester() }
     val playPauseFocus = remember { FocusRequester() }
+    val manualPlayFocus = remember { FocusRequester() }
     val fallbackPrimaryFocus = remember { FocusRequester() }
 
     fun pingHud(show: Boolean = true) {
@@ -304,22 +493,29 @@ internal fun TrailerPlayerOverlay(
         hudPing++
     }
 
-    // Single Back press immediately exits the trailer player (and also closes the fallback dialog).
+    fun failWith(reason: TrailerFallbackReason, diagnostic: String) {
+        if (fallbackReason != null) return
+        logTrailerWarn("fallback_triggered", "kind=${target.kind} reason=$reason phase=$phase $diagnostic")
+        phase = TrailerStartupPhase.FAILED
+        fallbackReason = reason
+    }
+
+    // Single Back press immediately exits the trailer player (and also closes autoplay/fallback prompts).
     BackHandler(enabled = true) { currentOnClose() }
 
-    // Initial focus capture so remote keys route directly to the trailer overlay.
-    LaunchedEffect(target, fallbackReason) {
+    // Focus routing for overlay, manual Play prompt, and fallback dialog.
+    LaunchedEffect(target, phase, fallbackReason) {
         withFrameNanos { }
-        if (fallbackReason != null) {
-            runCatching { fallbackPrimaryFocus.requestFocus() }
-        } else {
-            runCatching { overlayFocus.requestFocus() }
+        when {
+            fallbackReason != null -> runCatching { fallbackPrimaryFocus.requestFocus() }
+            phase == TrailerStartupPhase.AUTOPLAY_BLOCKED -> runCatching { manualPlayFocus.requestFocus() }
+            !hudVisible -> runCatching { overlayFocus.requestFocus() }
         }
     }
 
     // Focus the Play/Pause button when the top control strip opens; restore overlay focus when hidden.
-    LaunchedEffect(hudVisible, fallbackReason) {
-        if (fallbackReason != null) return@LaunchedEffect
+    LaunchedEffect(hudVisible, phase, fallbackReason) {
+        if (fallbackReason != null || phase == TrailerStartupPhase.AUTOPLAY_BLOCKED) return@LaunchedEffect
         withFrameNanos { }
         if (hudVisible) {
             runCatching { playPauseFocus.requestFocus() }
@@ -328,22 +524,44 @@ internal fun TrailerPlayerOverlay(
         }
     }
 
-    // Auto-hide the HUD during active playback so the trailer remains unobstructed.
-    LaunchedEffect(hudVisible, hudPing, isPlaying, ready, fallbackReason) {
+    // Auto-hide the HUD during confirmed active playback so the trailer remains unobstructed.
+    LaunchedEffect(hudVisible, hudPing, isPlaying, phase, fallbackReason) {
         if (!hudVisible || fallbackReason != null) return@LaunchedEffect
-        if (ready && isPlaying) {
+        if (phase == TrailerStartupPhase.PLAYING && isPlaying) {
             delay(TRAILER_HUD_TIMEOUT_MS)
             hudVisible = false
         }
     }
 
-    // Startup timeout prevents an indefinite loading spinner on unreachable streams or broken WebViews.
-    LaunchedEffect(target, ready, fallbackReason) {
-        if (ready || fallbackReason != null) return@LaunchedEffect
-        val timeoutMs = if (target.kind == TrailerKind.YOUTUBE) TRAILER_YOUTUBE_TIMEOUT_MS else TRAILER_DIRECT_TIMEOUT_MS
+    // Autoplay-blocked detection: if YT.Player fired onReady and stayed unstarted/cued/paused
+    // without entering BUFFERING or PLAYING, offer an accessible manual Play prompt.
+    LaunchedEffect(target, phase, manualPlayAttempt) {
+        if (target.kind != TrailerKind.YOUTUBE || phase != TrailerStartupPhase.PLAYER_READY || manualPlayAttempt > 0) {
+            return@LaunchedEffect
+        }
+        delay(TRAILER_AUTOPLAY_GRACE_MS)
+        if (phase == TrailerStartupPhase.PLAYER_READY && fallbackReason == null) {
+            logTrailerWarn("autoplay_blocked", "lastYtState=$lastYoutubeState")
+            phase = TrailerStartupPhase.AUTOPLAY_BLOCKED
+        }
+    }
+
+    // Startup timeout stays active across INITIALIZING, PLAYER_READY, and BUFFERING until actual
+    // playback is confirmed — never leaving the user indefinitely on a blank black screen.
+    val timeoutActive = shouldKeepStartupTimeoutActive(phase) && fallbackReason == null
+    LaunchedEffect(target, timeoutActive, manualPlayAttempt) {
+        if (!timeoutActive) return@LaunchedEffect
+        val timeoutMs = when {
+            manualPlayAttempt > 0 -> TRAILER_MANUAL_PLAY_TIMEOUT_MS
+            target.kind == TrailerKind.YOUTUBE -> TRAILER_YOUTUBE_TIMEOUT_MS
+            else -> TRAILER_DIRECT_TIMEOUT_MS
+        }
         delay(timeoutMs)
-        if (!ready && fallbackReason == null) {
-            fallbackReason = TrailerFallbackReason.PLAYBACK_ERROR
+        if (shouldKeepStartupTimeoutActive(phase) && fallbackReason == null) {
+            failWith(
+                TrailerFallbackReason.PLAYBACK_ERROR,
+                "startup_timeout=${timeoutMs}ms lastYtState=$lastYoutubeState manualAttempt=$manualPlayAttempt",
+            )
         }
     }
 
@@ -363,7 +581,9 @@ internal fun TrailerPlayerOverlay(
                     }
                     return@onPreviewKeyEvent true
                 }
-                if (fallbackReason != null) return@onPreviewKeyEvent false
+                if (fallbackReason != null || phase == TrailerStartupPhase.AUTOPLAY_BLOCKED) {
+                    return@onPreviewKeyEvent false
+                }
 
                 when (code) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> {
@@ -453,34 +673,79 @@ internal fun TrailerPlayerOverlay(
         )
 
         // Mount the underlying player strictly while no fallback error is active so resources are
-        // released immediately if playback fails or embedding is blocked.
+        // released immediately if playback fails, times out, or embedding is blocked.
         if (fallbackReason == null) {
             when (target.kind) {
                 TrailerKind.YOUTUBE -> YoutubeTrailerSurface(
                     target = target,
-                    onReady = { ready = true },
-                    onPlayingChanged = { playing ->
-                        ready = true
-                        isPlaying = playing
+                    onPlayerReady = { initialState ->
+                        lastYoutubeState = initialState
+                        logTrailerInfo("yt_ready", "state=$initialState phase=$phase")
+                        phase = reduceYoutubeStartupPhase(phase, initialState, playbackConfirmed = false)
                     },
-                    onEnded = { currentOnClose() },
-                    onFallback = { reason -> fallbackReason = reason },
+                    onYoutubeStateChanged = { state ->
+                        lastYoutubeState = state
+                        logTrailerInfo("yt_state", "state=$state phase=$phase")
+                        when (state) {
+                            0 -> currentOnClose() // YT.PlayerState.ENDED
+                            1 -> {
+                                isPlaying = true
+                                phase = reduceYoutubeStartupPhase(phase, state, playbackConfirmed = false)
+                            }
+                            2 -> {
+                                isPlaying = false
+                                phase = reduceYoutubeStartupPhase(phase, state, playbackConfirmed = false)
+                            }
+                            3 -> {
+                                phase = reduceYoutubeStartupPhase(phase, state, playbackConfirmed = false)
+                            }
+                            -1, 5 -> {
+                                isPlaying = false
+                                phase = reduceYoutubeStartupPhase(phase, state, playbackConfirmed = false)
+                            }
+                        }
+                    },
+                    onPlaybackConfirmed = {
+                        logTrailerInfo("yt_playback_confirmed", "prevPhase=$phase")
+                        isPlaying = true
+                        phase = reduceYoutubeStartupPhase(phase, 1, playbackConfirmed = true)
+                    },
+                    onFallback = { reason, detail -> failWith(reason, detail) },
                     onRegisterControls = { controlsRef[0] = it },
                     onBackKey = { currentOnClose() },
                 )
                 TrailerKind.DIRECT_URL -> DirectTrailerSurface(
                     url = target.url,
-                    onReady = { ready = true },
-                    onPlayingChanged = { playing -> isPlaying = playing },
+                    onBuffering = {
+                        if (phase != TrailerStartupPhase.PLAYING && phase != TrailerStartupPhase.FAILED) {
+                            phase = TrailerStartupPhase.BUFFERING
+                        }
+                    },
+                    onPlaybackConfirmed = {
+                        logTrailerInfo("direct_playback_confirmed", "prevPhase=$phase")
+                        isPlaying = true
+                        phase = TrailerStartupPhase.PLAYING
+                    },
+                    onPlayingChanged = { playing ->
+                        isPlaying = playing
+                        if (playing && phase != TrailerStartupPhase.FAILED) {
+                            phase = TrailerStartupPhase.PLAYING
+                        }
+                    },
                     onEnded = { currentOnClose() },
-                    onFallback = { reason -> fallbackReason = reason },
+                    onFallback = { reason, detail -> failWith(reason, detail) },
                     onRegisterControls = { controlsRef[0] = it },
                 )
             }
         }
 
-        // Loading indicator while the embedded trailer buffers its first frame.
-        if (!ready && fallbackReason == null) {
+        // Loading / buffering indicator stays visible until actual playback is confirmed.
+        if (shouldShowLoadingOverlay(phase) && fallbackReason == null) {
+            val statusRes = if (phase == TrailerStartupPhase.BUFFERING) {
+                R.string.vod_trailer_buffering
+            } else {
+                R.string.vod_trailer_loading
+            }
             Box(
                 Modifier
                     .fillMaxSize()
@@ -495,7 +760,7 @@ internal fun TrailerPlayerOverlay(
                     )
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = stringResource(R.string.vod_trailer_loading),
+                        text = stringResource(statusRes),
                         color = Color.White,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -515,10 +780,63 @@ internal fun TrailerPlayerOverlay(
             }
         }
 
+        // Accessible manual Play prompt when WebView/device blocks autoplay after YT.Player init.
+        if (phase == TrailerStartupPhase.AUTOPLAY_BLOCKED && fallbackReason == null) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 36.dp)
+                    .testTag("trailer_autoplay_prompt"),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = 360.dp, max = 560.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xEB14171F))
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 24.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.vod_trailer_autoplay_blocked),
+                        color = Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Btn(
+                            text = stringResource(R.string.vod_trailer_manual_play),
+                            modifier = Modifier
+                                .focusRequester(manualPlayFocus)
+                                .testTag("trailer_manual_play_btn"),
+                        ) {
+                            logTrailerInfo("manual_play_clicked", "attempt=${manualPlayAttempt + 1}")
+                            phase = TrailerStartupPhase.BUFFERING
+                            manualPlayAttempt++
+                            controlsRef[0]?.triggerManualPlay()
+                        }
+                        Btn(
+                            text = stringResource(R.string.vod_trailer_open_youtube),
+                            modifier = Modifier.testTag("trailer_manual_open_external_btn"),
+                        ) {
+                            onOpenExternal(target)
+                        }
+                        Btn(
+                            text = stringResource(R.string.vod_cancel),
+                            modifier = Modifier.testTag("trailer_manual_cancel_btn"),
+                        ) {
+                            currentOnClose()
+                        }
+                    }
+                }
+            }
+        }
+
         // Top-anchored TV remote control strip so YouTube's bottom player controls, timeline,
         // and branding remain completely unobstructed.
         AnimatedVisibility(
-            visible = hudVisible && fallbackReason == null,
+            visible = hudVisible && phase == TrailerStartupPhase.PLAYING && fallbackReason == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter),
@@ -598,10 +916,10 @@ internal fun TrailerPlayerOverlay(
 @Composable
 private fun YoutubeTrailerSurface(
     target: TrailerTarget,
-    onReady: () -> Unit,
-    onPlayingChanged: (Boolean) -> Unit,
-    onEnded: () -> Unit,
-    onFallback: (TrailerFallbackReason) -> Unit,
+    onPlayerReady: (Int) -> Unit,
+    onYoutubeStateChanged: (Int) -> Unit,
+    onPlaybackConfirmed: () -> Unit,
+    onFallback: (TrailerFallbackReason, String) -> Unit,
     onRegisterControls: (TrailerControls?) -> Unit,
     onBackKey: () -> Unit,
 ) {
@@ -609,10 +927,14 @@ private fun YoutubeTrailerSurface(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val disposed = remember(target) { AtomicBoolean(false) }
+    val loaded = remember(target) { AtomicBoolean(false) }
+    val posterBitmap = remember(target) {
+        runCatching { Bitmap.createBitmap(1, 1, Bitmap.Config.RGB_565).apply { eraseColor(AndroidColor.BLACK) } }.getOrNull()
+    }
 
-    val currentOnReady by rememberUpdatedState(onReady)
-    val currentOnPlayingChanged by rememberUpdatedState(onPlayingChanged)
-    val currentOnEnded by rememberUpdatedState(onEnded)
+    val currentOnPlayerReady by rememberUpdatedState(onPlayerReady)
+    val currentOnStateChanged by rememberUpdatedState(onYoutubeStateChanged)
+    val currentOnPlaybackConfirmed by rememberUpdatedState(onPlaybackConfirmed)
     val currentOnFallback by rememberUpdatedState(onFallback)
     val currentOnBackKey by rememberUpdatedState(onBackKey)
 
@@ -620,30 +942,72 @@ private fun YoutubeTrailerSurface(
         target.youtubeId?.let { buildYoutubeEmbedHtml(it) }
     }
     if (embedHtml == null) {
-        LaunchedEffect(target) { currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR) }
+        LaunchedEffect(target) { currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR, "invalid_youtube_id") }
         return
     }
 
     val webView = remember(target, embedHtml) {
         createYoutubeTrailerWebView(
             context = context,
-            embedHtml = embedHtml,
+            posterBitmap = posterBitmap,
             mainHandler = mainHandler,
             disposed = disposed,
-            onReady = { currentOnReady() },
-            onPlayingChanged = { currentOnPlayingChanged(it) },
-            onEnded = { currentOnEnded() },
-            onErrorCode = { code -> currentOnFallback(classifyYoutubeEmbedError(code)) },
+            onReady = { st -> currentOnPlayerReady(st) },
+            onStateChange = { st -> currentOnStateChanged(st) },
+            onPlaybackConfirmed = { currentOnPlaybackConfirmed() },
+            onErrorCode = { code ->
+                logTrailerWarn("yt_error", "code=$code")
+                currentOnFallback(classifyYoutubeEmbedError(code), "yt_error=$code")
+            },
+            onRenderCrash = { didCrash ->
+                logTrailerWarn("webview_render_gone", "didCrash=$didCrash")
+                currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR, "render_gone=$didCrash")
+            },
             onBackKey = { currentOnBackKey() },
         )
     }
 
     if (webView == null) {
-        LaunchedEffect(target) { currentOnFallback(TrailerFallbackReason.DEVICE_UNSUPPORTED) }
+        LaunchedEffect(target) {
+            currentOnFallback(TrailerFallbackReason.DEVICE_UNSUPPORTED, "webview_init_failed")
+        }
         return
     }
 
     DisposableEffect(webView) {
+        // Defer loading until the WebView is attached and laid out at fullscreen dimensions so the
+        // embedded YouTube iframe never initializes inside a 0x0 viewport.
+        val attachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.post {
+                    if (!disposed.get() && loaded.compareAndSet(false, true)) {
+                        logTrailerInfo(
+                            "webview_load",
+                            "hwAccel=${v.isHardwareAccelerated} size=${v.width}x${v.height}",
+                        )
+                        runCatching {
+                            webView.loadDataWithBaseURL(
+                                TRAILER_EMBED_BASE_URL,
+                                embedHtml,
+                                "text/html",
+                                "utf-8",
+                                null,
+                            )
+                        }.onFailure { err ->
+                            currentOnFallback(
+                                TrailerFallbackReason.DEVICE_UNSUPPORTED,
+                                "load_failed=${err.javaClass.simpleName}",
+                            )
+                        }
+                    }
+                }
+            }
+
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        }
+        webView.addOnAttachStateChangeListener(attachListener)
+        if (webView.isAttachedToWindow) attachListener.onViewAttachedToWindow(webView)
+
         onRegisterControls(
             object : TrailerControls {
                 override fun togglePlay() {
@@ -660,6 +1024,24 @@ private fun YoutubeTrailerSurface(
 
                 override fun seekBy(deltaSeconds: Int) {
                     if (!disposed.get()) runCatching { webView.evaluateJavascript("window.matflixSeekBy && window.matflixSeekBy($deltaSeconds);", null) }
+                }
+
+                override fun triggerManualPlay() {
+                    if (disposed.get()) return
+                    // User explicitly clicked the manual Play button: invoke official playVideo()
+                    // and dispatch a user-initiated center tap to satisfy WebView user-gesture gates.
+                    play()
+                    runCatching {
+                        val cx = (webView.width / 2f).coerceAtLeast(1f)
+                        val cy = (webView.height / 2f).coerceAtLeast(1f)
+                        val downTime = SystemClock.uptimeMillis()
+                        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                        val up = MotionEvent.obtain(downTime, downTime + 40L, MotionEvent.ACTION_UP, cx, cy, 0)
+                        webView.dispatchTouchEvent(down)
+                        webView.dispatchTouchEvent(up)
+                        down.recycle()
+                        up.recycle()
+                    }
                 }
             },
         )
@@ -679,9 +1061,11 @@ private fun YoutubeTrailerSurface(
         lifecycle.addObserver(observer)
         onDispose {
             disposed.set(true)
+            webView.removeOnAttachStateChangeListener(attachListener)
             lifecycle.removeObserver(observer)
             onRegisterControls(null)
             destroyTrailerWebView(webView)
+            runCatching { posterBitmap?.recycle() }
         }
     }
 
@@ -696,16 +1080,24 @@ private fun YoutubeTrailerSurface(
 @SuppressLint("SetJavaScriptEnabled")
 private fun createYoutubeTrailerWebView(
     context: Context,
-    embedHtml: String,
+    posterBitmap: Bitmap?,
     mainHandler: Handler,
     disposed: AtomicBoolean,
-    onReady: () -> Unit,
-    onPlayingChanged: (Boolean) -> Unit,
-    onEnded: () -> Unit,
+    onReady: (Int) -> Unit,
+    onStateChange: (Int) -> Unit,
+    onPlaybackConfirmed: () -> Unit,
     onErrorCode: (Int) -> Unit,
+    onRenderCrash: (Boolean) -> Unit,
     onBackKey: () -> Unit,
 ): WebView? = runCatching {
     TrailerWebView(context, onBackKey).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        // Use the Activity's native GPU hardware-accelerated path without allocating a software
+        // or extra full-screen FBO layer (which causes black video frames on Fire OS 7).
+        setLayerType(View.LAYER_TYPE_NONE, null)
         setBackgroundColor(AndroidColor.BLACK)
         keepScreenOn = true
         isFocusable = false
@@ -725,12 +1117,30 @@ private fun createYoutubeTrailerWebView(
             builtInZoomControls = false
             displayZoomControls = false
         }
-        webChromeClient = WebChromeClient()
+        // Embedded YouTube iframe runs in a third-party origin context relative to TRAILER_EMBED_ORIGIN;
+        // enabling third-party cookies avoids stalled player/consent handshakes on Android WebView.
+        runCatching {
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(this@apply, true)
+            }
+        }
+        webChromeClient = object : WebChromeClient() {
+            override fun getDefaultVideoPoster(): Bitmap? = posterBitmap?.takeIf { !it.isRecycled }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    logTrailerWarn("webview_console_error", "line=${consoleMessage.lineNumber()}")
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
+        }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val host = request?.url?.host
-                // Prevent embedded links from navigating away from the trailer player.
-                return !isAllowedTrailerNavigationHost(host)
+                // Never block subframe navigations needed by YouTube's embed iframe and player assets.
+                if (request?.isForMainFrame == false) return false
+                val uri = request?.url
+                return !isAllowedTrailerMainFrameNavigation(uri?.host, uri?.path)
             }
 
             override fun onReceivedError(
@@ -738,9 +1148,39 @@ private fun createYoutubeTrailerWebView(
                 request: WebResourceRequest?,
                 error: WebResourceError?,
             ) {
-                if (request?.isForMainFrame == true && !disposed.get()) {
+                val isMain = request?.isForMainFrame == true
+                val isEmbed = isYoutubeEmbedFrameRequest(request?.url?.host, request?.url?.path)
+                if ((isMain || isEmbed) && !disposed.get()) {
+                    val code = error?.errorCode ?: -3
+                    logTrailerWarn("webview_resource_error", "main=$isMain embed=$isEmbed code=$code")
                     mainHandler.post { if (!disposed.get()) onErrorCode(-3) }
                 }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                val status = errorResponse?.statusCode ?: return
+                val isMain = request?.isForMainFrame == true
+                val isEmbed = isYoutubeEmbedFrameRequest(request?.url?.host, request?.url?.path)
+                if ((isMain || isEmbed) && status >= 400 && !disposed.get()) {
+                    logTrailerWarn("webview_http_error", "main=$isMain embed=$isEmbed status=$status")
+                    mainHandler.post { if (!disposed.get()) onErrorCode(-4) }
+                }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    true
+                }
+                if (!disposed.get()) {
+                    mainHandler.post { if (!disposed.get()) onRenderCrash(didCrash) }
+                }
+                return true
             }
         }
         addJavascriptInterface(
@@ -748,16 +1188,15 @@ private fun createYoutubeTrailerWebView(
                 mainHandler = mainHandler,
                 disposed = disposed,
                 onReady = onReady,
-                onPlayingChanged = onPlayingChanged,
-                onEnded = onEnded,
+                onStateChange = onStateChange,
+                onPlaybackConfirmed = onPlaybackConfirmed,
                 onErrorCode = onErrorCode,
             ),
             TRAILER_BRIDGE_NAME,
         )
-        loadDataWithBaseURL(TRAILER_EMBED_ORIGIN, embedHtml, "text/html", "utf-8", null)
     }
 }.onFailure { err ->
-    Log.w(TRAILER_LOG_TAG, "Unable to initialize embedded YouTube WebView: ${err.javaClass.simpleName}")
+    logTrailerWarn("webview_init_exception", "type=${err.javaClass.simpleName}")
 }.getOrNull()
 
 private fun destroyTrailerWebView(webView: WebView) {
@@ -793,29 +1232,27 @@ private class TrailerWebView(
 private class YoutubeTrailerBridge(
     private val mainHandler: Handler,
     private val disposed: AtomicBoolean,
-    private val onReady: () -> Unit,
-    private val onPlayingChanged: (Boolean) -> Unit,
-    private val onEnded: () -> Unit,
+    private val onReady: (Int) -> Unit,
+    private val onStateChange: (Int) -> Unit,
+    private val onPlaybackConfirmed: () -> Unit,
     private val onErrorCode: (Int) -> Unit,
 ) {
     @JavascriptInterface
-    fun onReady() {
+    fun onReady(initialState: Int) {
         if (disposed.get()) return
-        mainHandler.post { if (!disposed.get()) onReady() }
+        mainHandler.post { if (!disposed.get()) onReady(initialState) }
     }
 
     @JavascriptInterface
     fun onStateChange(state: Int) {
         if (disposed.get()) return
-        mainHandler.post {
-            if (disposed.get()) return@post
-            when (state) {
-                0 -> onEnded() // YT.PlayerState.ENDED
-                1 -> onPlayingChanged(true) // YT.PlayerState.PLAYING
-                2 -> onPlayingChanged(false) // YT.PlayerState.PAUSED
-                3 -> onReady() // YT.PlayerState.BUFFERING
-            }
-        }
+        mainHandler.post { if (!disposed.get()) onStateChange(state) }
+    }
+
+    @JavascriptInterface
+    fun onPlaybackConfirmed() {
+        if (disposed.get()) return
+        mainHandler.post { if (!disposed.get()) onPlaybackConfirmed() }
     }
 
     @JavascriptInterface
@@ -828,16 +1265,18 @@ private class YoutubeTrailerBridge(
 @Composable
 private fun DirectTrailerSurface(
     url: String,
-    onReady: () -> Unit,
+    onBuffering: () -> Unit,
+    onPlaybackConfirmed: () -> Unit,
     onPlayingChanged: (Boolean) -> Unit,
     onEnded: () -> Unit,
-    onFallback: (TrailerFallbackReason) -> Unit,
+    onFallback: (TrailerFallbackReason, String) -> Unit,
     onRegisterControls: (TrailerControls?) -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
-    val currentOnReady by rememberUpdatedState(onReady)
+    val currentOnBuffering by rememberUpdatedState(onBuffering)
+    val currentOnPlaybackConfirmed by rememberUpdatedState(onPlaybackConfirmed)
     val currentOnPlayingChanged by rememberUpdatedState(onPlayingChanged)
     val currentOnEnded by rememberUpdatedState(onEnded)
     val currentOnFallback by rememberUpdatedState(onFallback)
@@ -850,31 +1289,40 @@ private fun DirectTrailerSurface(
                 prepare()
             }
         }.onFailure { err ->
-            Log.w(TRAILER_LOG_TAG, "Unable to initialize direct trailer player: ${err.javaClass.simpleName}")
+            logTrailerWarn("direct_init_exception", "type=${err.javaClass.simpleName}")
         }.getOrNull()
     }
 
     if (player == null) {
-        LaunchedEffect(url) { currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR) }
+        LaunchedEffect(url) { currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR, "exo_init_failed") }
         return
     }
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                logTrailerInfo("direct_state", "state=$playbackState")
                 when (playbackState) {
-                    Player.STATE_READY -> currentOnReady()
+                    Player.STATE_BUFFERING -> currentOnBuffering()
+                    Player.STATE_READY -> if (player.isPlaying) currentOnPlaybackConfirmed()
                     Player.STATE_ENDED -> currentOnEnded()
                 }
             }
 
+            override fun onRenderedFirstFrame() {
+                currentOnPlaybackConfirmed()
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 currentOnPlayingChanged(isPlaying)
+                if (isPlaying && player.playbackState == Player.STATE_READY) {
+                    currentOnPlaybackConfirmed()
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.w(TRAILER_LOG_TAG, "Direct trailer playback failed: ${error.errorCodeName}")
-                currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR)
+                logTrailerWarn("direct_error", "code=${error.errorCodeName}")
+                currentOnFallback(TrailerFallbackReason.PLAYBACK_ERROR, "exo_error=${error.errorCodeName}")
             }
         }
         player.addListener(listener)

@@ -101,6 +101,9 @@
     <string name="vod_btn_watch_trailer">"▶  Watch Trailer"</string>
     <string name="vod_trailer_no_app">No compatible app found to play this trailer.</string>
     <string name="vod_trailer_loading">Loading trailer…</string>
+    <string name="vod_trailer_buffering">Buffering trailer…</string>
+    <string name="vod_trailer_autoplay_blocked">Automatic playback did not start on this device.</string>
+    <string name="vod_trailer_manual_play">"▶  Play Trailer"</string>
     <string name="vod_trailer_play">"▶  Play"</string>
     <string name="vod_trailer_pause">"❚❚  Pause"</string>
     <string name="vod_trailer_rewind">↺ 10s</string>

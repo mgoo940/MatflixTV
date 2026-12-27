@@ -674,10 +674,10 @@ class CatchUpLinkerTest {
     }
 
     @Test
-    fun matcherVersion3RecomputesAndLinksUkAliasChannelsOnUpgrade() = runTest {
-        assertEquals(3, CatchUpLinker.MATCHER_VERSION)
+    fun matcherVersion4RecomputesAndLinksUkAliasAndExceptionChannelsOnUpgrade() = runTest {
+        assertEquals(4, CatchUpLinker.MATCHER_VERSION)
         val prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
-            File(tmp.newFolder(), "catchup_v3_upgrade.preferences_pb")
+            File(tmp.newFolder(), "catchup_v4_upgrade.preferences_pb")
         }
         val upgradedLinker = CatchUpLinker(db, prefs = prefs, now = { 1_700_000_000_000L })
 
@@ -704,6 +704,39 @@ class CatchUpLinkerTest {
                 ),
                 ChannelEntity(
                     providerId = providerId,
+                    categoryId = cats.getValue("sky").id,
+                    remoteId = "sky_101_lon",
+                    name = "101 BBC One HD London",
+                    logo = "http://logo/101",
+                    number = 101,
+                    tvgId = "bbcone.london.uk",
+                    streamUrl = "http://live/sky101",
+                    archiveDays = null,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("sky").id,
+                    remoteId = "sky_102_net",
+                    name = "102 BBC Two Network (England & Scotland)",
+                    logo = "http://logo/102",
+                    number = 102,
+                    tvgId = "bbctwo.england.uk",
+                    streamUrl = "http://live/sky102",
+                    archiveDays = null,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("sky").id,
+                    remoteId = "sky_103_lon",
+                    name = "103 ITV 1 London",
+                    logo = "http://logo/103",
+                    number = 103,
+                    tvgId = "itv1.london.uk",
+                    streamUrl = "http://live/sky103",
+                    archiveDays = null,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
                     categoryId = cats.getValue("ent").id,
                     remoteId = "ent_ch5",
                     name = "Channel 5 FHD",
@@ -711,6 +744,39 @@ class CatchUpLinkerTest {
                     number = 5,
                     tvgId = null,
                     streamUrl = "http://live/ch5",
+                    archiveDays = 7,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("ent").id,
+                    remoteId = "ent_bbc1",
+                    name = "BBC One FHD",
+                    logo = null,
+                    number = 1,
+                    tvgId = "bbcone.uk",
+                    streamUrl = "http://live/bbc1",
+                    archiveDays = 7,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("ent").id,
+                    remoteId = "ent_bbc2",
+                    name = "BBC Two FHD",
+                    logo = null,
+                    number = 2,
+                    tvgId = "bbctwo.uk",
+                    streamUrl = "http://live/bbc2",
+                    archiveDays = 7,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("ent").id,
+                    remoteId = "ent_itv1",
+                    name = "ITV 1 FHD",
+                    logo = null,
+                    number = 3,
+                    tvgId = "itv1.uk",
+                    streamUrl = "http://live/itv1",
                     archiveDays = 7,
                 ),
             ),
@@ -723,5 +789,166 @@ class CatchUpLinkerTest {
             channels.getValue("ent_ch5").id,
             upgradedLinker.resolveDonor(channels.getValue("sky_105"), autoLinkEnabled = true)?.id,
         )
+        assertEquals(
+            channels.getValue("ent_bbc1").id,
+            upgradedLinker.resolveDonor(channels.getValue("sky_101_lon"), autoLinkEnabled = true)?.id,
+        )
+        assertEquals(
+            channels.getValue("ent_bbc2").id,
+            upgradedLinker.resolveDonor(channels.getValue("sky_102_net"), autoLinkEnabled = true)?.id,
+        )
+        assertEquals(
+            channels.getValue("ent_itv1").id,
+            upgradedLinker.resolveDonor(channels.getValue("sky_103_lon"), autoLinkEnabled = true)?.id,
+        )
+        // Auto-link toggle off disables exception links cleanly
+        assertNull(upgradedLinker.resolveDonor(channels.getValue("sky_101_lon"), autoLinkEnabled = false))
+        // Original channel metadata remains completely untouched
+        val reloaded101 = db.channelDao().get(channels.getValue("sky_101_lon").id)!!
+        assertEquals("101 BBC One HD London", reloaded101.name)
+        assertEquals(101, reloaded101.number)
+        assertEquals("http://live/sky101", reloaded101.streamUrl)
+        assertEquals("http://logo/101", reloaded101.logo)
+    }
+
+    @Test
+    fun matchesThreeExplicitUkSkyRegionalExceptionsIncludingFormattingAndDifferingEpgIds() {
+        val decisions = CatchUpMatcher.computeLinks(
+            listOf(
+                // Exact three target names + minor formatting/case/quality variations
+                cand(
+                    101,
+                    "101 BBC One HD London",
+                    categoryName = "UK | SKY TV",
+                    categoryCountry = null,
+                    epgXmltvId = "bbcone.london.uk",
+                    recentProgrammeTitles = setOf("bbc london news", "eastenders"),
+                ),
+                cand(
+                    111,
+                    "101 bbc 1 london fhd",
+                    categoryName = "UK | SKY UK",
+                    categoryCountry = null,
+                    epgXmltvId = "bbc1lon.uk",
+                ),
+                cand(
+                    102,
+                    "102 BBC Two Network (England & Scotland)",
+                    categoryName = "UK | SKY TV",
+                    categoryCountry = null,
+                    epgXmltvId = "bbctwo.england.uk",
+                    recentProgrammeTitles = setOf("newsnight", "regional report"),
+                ),
+                cand(
+                    112,
+                    "102 BBC 2 HD Network (England and Scotland)",
+                    categoryName = "UK | SKY TV",
+                    categoryCountry = null,
+                    epgXmltvId = "bbc2net.uk",
+                ),
+                cand(
+                    103,
+                    "103 ITV 1 London",
+                    categoryName = "UK | SKY TV",
+                    categoryCountry = null,
+                    epgXmltvId = "itv1.london.uk",
+                    recentProgrammeTitles = setOf("itv news london", "coronation street"),
+                ),
+                cand(
+                    113,
+                    "103 ITV1 HD London",
+                    categoryName = "UK | SKY TV",
+                    categoryCountry = null,
+                    epgXmltvId = "itv1lon.uk",
+                ),
+
+                // National catch-up donors in UK Entertainment with differing national EPG IDs
+                cand(
+                    2001,
+                    "BBC One FHD",
+                    categoryName = "UK Entertainment",
+                    categoryCountry = null,
+                    archiveDays = 7,
+                    epgXmltvId = "bbcone.uk",
+                    recentProgrammeTitles = setOf("bbc news at six", "the one show"),
+                ),
+                cand(
+                    2002,
+                    "BBC Two FHD",
+                    categoryName = "UK Entertainment",
+                    categoryCountry = null,
+                    archiveDays = 7,
+                    epgXmltvId = "bbctwo.uk",
+                    recentProgrammeTitles = setOf("university challenge", "only connect"),
+                ),
+                cand(
+                    2003,
+                    "ITV 1 FHD",
+                    categoryName = "UK Entertainment",
+                    categoryCountry = null,
+                    archiveDays = 7,
+                    epgXmltvId = "itv1.uk",
+                    recentProgrammeTitles = setOf("itv evening news", "emmerdale"),
+                ),
+            ),
+        )
+        val byChannel = decisions.associateBy { it.channelId }
+        assertEquals(2001L, byChannel[101L]?.donorChannelId)
+        assertEquals(CatchUpMatcher.CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION, byChannel[101L]?.confidence)
+        assertEquals(2001L, byChannel[111L]?.donorChannelId)
+        assertEquals(2002L, byChannel[102L]?.donorChannelId)
+        assertEquals(CatchUpMatcher.CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION, byChannel[102L]?.confidence)
+        assertEquals(2002L, byChannel[112L]?.donorChannelId)
+        assertEquals(2003L, byChannel[103L]?.donorChannelId)
+        assertEquals(CatchUpMatcher.CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION, byChannel[103L]?.confidence)
+        assertEquals(2003L, byChannel[113L]?.donorChannelId)
+    }
+
+    @Test
+    fun explicitExceptionsPrioritiseNativeCatchUpExactRegionalMatchesAndKeepStrictSafeguards() {
+        val decisions = CatchUpMatcher.computeLinks(
+            listOf(
+                // 1. Target with an exact regional donor available -> exact regional match MUST win even over Sky TV national donor
+                cand(101, "101 BBC One HD London", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(201, "BBC One London HD", categoryName = "UK Entertainment", archiveDays = 5),
+                cand(202, "BBC One FHD", categoryName = "UK | SKY TV", archiveDays = 7),
+
+                // 2. Native catch-up channel is never overridden
+                cand(103, "103 ITV 1 London", categoryName = "UK | SKY TV", archiveDays = 3),
+                cand(203, "ITV 1 FHD", categoryName = "UK Entertainment", archiveDays = 7),
+
+                // 3. Unrelated regional channels MUST stay strictly rejected
+                cand(301, "101 BBC One Scotland HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(302, "101 BBC One Wales HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(303, "102 BBC Two Scotland HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(304, "102 BBC Two Wales HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(305, "103 ITV 1 Granada HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(306, "103 ITV 1 Meridian HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(307, "103 ITV 1 London +1 HD", categoryName = "UK | SKY TV", archiveDays = null),
+                cand(308, "BBC One London HD", categoryName = "UK | GENERAL", archiveDays = null),
+                cand(204, "BBC Two FHD", categoryName = "UK Entertainment", archiveDays = 7),
+
+                // 4. Parental-locked national donor MUST NOT link to unlocked UK Sky TV exception channel (separate provider to isolate)
+                cand(401, "101 BBC One HD London", providerId = 2L, categoryName = "UK | SKY TV", archiveDays = null, parentalLocked = false),
+                cand(402, "BBC One FHD", providerId = 2L, categoryName = "UK Entertainment", archiveDays = 7, parentalLocked = true),
+
+                // 5. Cross-playlist isolation: provider 3 target cannot borrow provider 1 national donor
+                cand(501, "103 ITV 1 London", providerId = 3L, categoryName = "UK | SKY TV", archiveDays = null),
+            ),
+        )
+        val byChannel = decisions.associateBy { it.channelId }
+        assertEquals("Exact regional donor must take priority over exception donor", 201L, byChannel[101L]?.donorChannelId)
+        assertTrue("Exact match must outscore exception confidence", (byChannel[101L]?.confidence ?: 0) > CatchUpMatcher.CONFIDENCE_EXPLICIT_UK_SKY_EXCEPTION)
+        assertNull("Native catch-up channel must never be re-linked", byChannel[103L])
+        assertNull("BBC One Scotland must remain strictly rejected", byChannel[301L])
+        assertNull("BBC One Wales must remain strictly rejected", byChannel[302L])
+        assertNull("BBC Two Scotland must remain strictly rejected", byChannel[303L])
+        assertNull("BBC Two Wales must remain strictly rejected", byChannel[304L])
+        assertNull("ITV 1 Granada must remain strictly rejected", byChannel[305L])
+        assertNull("ITV 1 Meridian must remain strictly rejected", byChannel[306L])
+        assertNull("ITV 1 London +1 timeshift must remain strictly rejected", byChannel[307L])
+        assertNull("Non-Sky-TV BBC One London must not match generic BBC One", byChannel[308L]?.takeIf { it.donorChannelId == 202L })
+        assertNull("Parental-locked donor must not link to unlocked exception target", byChannel[401L])
+        assertNull("Cross-provider donor must not link", byChannel[501L])
     }
 }
