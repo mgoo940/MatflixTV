@@ -88,6 +88,8 @@ object CatchUpMatcher {
         val tvgKey: String?,
         val epgKey: String?,
         val isUkSkyTvCategory: Boolean,
+        val isUkContext: Boolean,
+        val usedAmbiguousAlias: Boolean,
         val qualityScore: Int,
     )
 
@@ -177,6 +179,61 @@ object CatchUpMatcher {
         "five" to "5",
     )
 
+    /**
+     * Curated UK channel alias dictionary strictly for internal catch-up source matching.
+     * Applied after leading Sky channel number / quality / region / timeshift normalisation
+     * and BEFORE extracting numerical channel identities so equivalent names share one canonical
+     * identity without introducing unrestricted fuzzy matching.
+     */
+    private val UK_CHANNEL_ALIASES = mapOf(
+        "channel 5" to "channel 5",
+        "five" to "channel 5",
+        "channel 4" to "channel 4",
+        "bbc 1" to "bbc 1",
+        "bbc1" to "bbc 1",
+        "bbc 2" to "bbc 2",
+        "bbc2" to "bbc 2",
+        "bbc 3" to "bbc 3",
+        "bbc3" to "bbc 3",
+        "bbc 4" to "bbc 4",
+        "bbc4" to "bbc 4",
+        "itv" to "itv 1",
+        "itv1" to "itv 1",
+        "itv 1" to "itv 1",
+        "itv2" to "itv 2",
+        "itv 2" to "itv 2",
+        "itv3" to "itv 3",
+        "itv 3" to "itv 3",
+        "itv4" to "itv 4",
+        "itv 4" to "itv 4",
+        "5star" to "5star",
+        "5 star" to "5star",
+        "five star" to "5star",
+        "5usa" to "5usa",
+        "5 usa" to "5usa",
+        "five usa" to "5usa",
+        "4seven" to "4seven",
+        "4 seven" to "4seven",
+        "four seven" to "4seven",
+        "sky sports main event" to "sky sports main event",
+        "sky sports me" to "sky sports main event",
+        "sky sports premier league" to "sky sports premier league",
+        "sky sports pl" to "sky sports premier league",
+        "sky sports football" to "sky sports football",
+        "sky sports fb" to "sky sports football",
+        "sky sports f1" to "sky sports f1",
+        "sky sports formula 1" to "sky sports f1",
+    )
+
+    /**
+     * Standalone numeric UK aliases (e.g. `"105 5 HD"` -> `"5"` -> `"channel 5"`, `"104 4 HD"` -> `"4"` -> `"channel 4"`).
+     * Strictly restricted to verified UK category/country context and validated against supporting metadata.
+     */
+    private val UK_AMBIGUOUS_NUMERIC_ALIASES = mapOf(
+        "4" to "channel 4",
+        "5" to "channel 5",
+    )
+
     private val NUMBER_TOKEN_RX = Regex("""\b(\d{1,3})\b""")
     private val NON_ALNUM_RX = Regex("""[^a-z0-9+]+""")
     private val NON_ALNUM_UPPER_RX = Regex("""[^A-Z0-9]+""")
@@ -219,15 +276,25 @@ object CatchUpMatcher {
         return (hasUk && hasSkyTv) || hasSkyUk || isExactUkSky
     }
 
+    /** Returns true when [categoryName] explicitly identifies a UK/GB category (e.g. `UK | SKY TV`, `UK Entertainment`). */
+    internal fun isUkCategory(categoryName: String?): Boolean {
+        val norm = categoryName?.trim()?.uppercase(Locale.ROOT)
+            ?.let { NON_ALNUM_UPPER_RX.replace(it, " ").trim() }
+            ?: return false
+        if (norm.isEmpty()) return false
+        return UK_WORD_RX.containsMatchIn(norm) || SKY_UK_WORD_RX.containsMatchIn(norm)
+    }
+
     /**
      * Conservatively strips a genuine leading EPG / Sky channel number prefix (e.g. `101 BBC One FHD`,
-     * `401 Sky Sports Main Event HD`, `203 ITV1 +1 HD`, `101: BBC One HD`, `[104] Channel 4 HD`)
+     * `105 5 HD`, `401 Sky Sports Main Event HD`, `203 ITV1 +1 HD`, `101: BBC One HD`, `[104] Channel 4 HD`)
      * for matching identity ONLY. Never alters numerical parts of channel names such as `4Music`,
      * `5Star`, `5USA`, `4Seven`, `24/7`, `24 7`, years (`1900..2099`), or `Channel 4` / `BBC One`.
      */
     internal fun stripLeadingChannelNumberPrefix(
         input: String,
         channelNumber: Int? = null,
+        allowUkNumericAlias: Boolean = false,
     ): String {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return trimmed
@@ -236,15 +303,21 @@ object CatchUpMatcher {
         if (trimmed.startsWith("24/7", ignoreCase = true) || trimmed.startsWith("24 7 ")) return trimmed
 
         fun hasSubstantiveRemainder(rem: String): Boolean {
-            val cleaned = NON_ALNUM_RX.replace(rem.lowercase(Locale.ROOT), " ").trim()
-            val meaningful = cleaned.split(' ').filter { tok ->
+            val withoutTs = TIMESHIFT_RX.replace(rem, " ").trim()
+            val cleaned = NON_ALNUM_RX.replace(withoutTs.lowercase(Locale.ROOT), " ").trim()
+            val nonQuality = cleaned.split(' ').filter { tok ->
                 tok.isNotEmpty() &&
                     tok !in QUALITY_TOKENS &&
                     tok != "uk" &&
-                    tok != "gb" &&
-                    tok.any { it in 'a'..'z' }
+                    tok != "gb"
             }
-            return meaningful.isNotEmpty() && meaningful.sumOf { it.count { ch -> ch in 'a'..'z' } } >= 2
+            if (nonQuality.isEmpty()) return false
+            // In UK context, allow standalone "4" or "5" remainders (e.g. "105 5 HD", "104 4 +1 HD").
+            if (allowUkNumericAlias && nonQuality.size == 1 && nonQuality[0] in UK_AMBIGUOUS_NUMERIC_ALIASES) {
+                return true
+            }
+            val letterTokens = nonQuality.filter { tok -> tok.any { it in 'a'..'z' } }
+            return letterTokens.isNotEmpty() && letterTokens.sumOf { it.count { ch -> ch in 'a'..'z' } } >= 2
         }
 
         // Case 1: Explicit bracketed or punctuated channel number prefix ("101: BBC One", "101 - BBC One", "[101] BBC One").
@@ -260,7 +333,7 @@ object CatchUpMatcher {
             }
         }
 
-        // Case 2: Bare whitespace-separated leading EPG number prefix ("101 BBC One FHD", "401 Sky Sports Main Event HD").
+        // Case 2: Bare whitespace-separated leading EPG number prefix ("101 BBC One FHD", "105 5 HD", "401 Sky Sports Main Event HD").
         val bareMatch = BARE_LEADING_NUM_RX.matchEntire(trimmed)
         if (bareMatch != null) {
             val numStr = bareMatch.groupValues[1]
@@ -295,15 +368,22 @@ object CatchUpMatcher {
     internal fun profileOf(c: Candidate): ChannelProfile {
         var working = c.name.trim()
         var prefixCountry: String? = null
+        val catCountry = normaliseCountry(c.categoryCountry)
+        val ukCat = isUkCategory(c.categoryName)
+        val tvgKey = normaliseId(c.tvgId)
+        val epgKey = normaliseId(c.epgXmltvId)
+        val ukIdHint = tvgKey?.endsWith(".uk") == true || epgKey?.endsWith(".uk") == true
 
-        // Handle both "UK: 101 BBC One FHD" and "101 UK: BBC One FHD" / "101 BBC One FHD".
+        // Handle both "UK: 101 BBC One FHD" and "101 UK: BBC One FHD" / "101 BBC One FHD" / "105 5 HD".
         val prefixBefore = PREFIX_COUNTRY_RX.find(working)
         if (prefixBefore != null) {
             prefixCountry = normaliseCountry(prefixBefore.groupValues[1])
             working = working.substring(prefixBefore.range.last + 1).trim()
         }
 
-        working = stripLeadingChannelNumberPrefix(working, c.channelNumber)
+        val preliminaryUkContext = (prefixCountry ?: catCountry) == "UK" ||
+            ((prefixCountry ?: catCountry) == null && (ukCat || ukIdHint))
+        working = stripLeadingChannelNumberPrefix(working, c.channelNumber, allowUkNumericAlias = preliminaryUkContext)
 
         if (prefixCountry == null) {
             val prefixAfter = PREFIX_COUNTRY_RX.find(working)
@@ -313,7 +393,8 @@ object CatchUpMatcher {
             }
         }
 
-        val country = prefixCountry ?: normaliseCountry(c.categoryCountry)
+        val country = prefixCountry ?: catCountry ?: if (ukCat) "UK" else null
+        val isUkContext = country == "UK" || (country == null && (ukCat || ukIdHint))
 
         // Extract explicit time-shift suffix (+1, +2, +24) before cleaning.
         val tsMatch = TIMESHIFT_RX.find(working)
@@ -368,23 +449,45 @@ object CatchUpMatcher {
             }
         }
 
+        val rawBeforeWordFold = withoutRegion.split(' ').filter { it.isNotEmpty() }.joinToString(" ").trim()
+
         // Canonicalise spoken small numbers (BBC One -> bbc 1, ITV Two -> itv 2) while keeping digits distinct.
         val canonicalTokens = withoutRegion.split(' ').filter { it.isNotEmpty() }.map { tok ->
             WORD_NUMBER_MAP[tok] ?: tok
         }
-        val baseKey = canonicalTokens.joinToString(" ").trim()
+        val preAliasKey = canonicalTokens.joinToString(" ").trim()
+
+        // Apply curated UK channel aliases BEFORE extracting numerical identities.
+        var usedAmbiguousAlias = false
+        val aliasedKey = when {
+            // Non-ambiguous UK broadcaster aliases (never applied to explicitly non-UK countries such as US/DE/FR).
+            (country == null || country == "UK") && rawBeforeWordFold in UK_CHANNEL_ALIASES ->
+                UK_CHANNEL_ALIASES.getValue(rawBeforeWordFold)
+            (country == null || country == "UK") && preAliasKey in UK_CHANNEL_ALIASES ->
+                UK_CHANNEL_ALIASES.getValue(preAliasKey)
+            // Ambiguous standalone numbers ("4", "5") strictly restricted to verified UK category/country context.
+            isUkContext && preAliasKey in UK_AMBIGUOUS_NUMERIC_ALIASES -> {
+                usedAmbiguousAlias = true
+                UK_AMBIGUOUS_NUMERIC_ALIASES.getValue(preAliasKey)
+            }
+            else -> preAliasKey
+        }
+
+        val baseKey = aliasedKey.ifEmpty { fallbackBaseKey(c.name) }
         val numbers = NUMBER_TOKEN_RX.findAll(baseKey).map { it.groupValues[1] }.toList()
 
         return ChannelProfile(
             candidate = c,
-            baseKey = baseKey.ifEmpty { fallbackBaseKey(c.name) },
+            baseKey = baseKey,
             country = country,
             region = region,
             timeshift = timeshift,
             numbers = numbers,
-            tvgKey = normaliseId(c.tvgId),
-            epgKey = normaliseId(c.epgXmltvId),
+            tvgKey = tvgKey,
+            epgKey = epgKey,
             isUkSkyTvCategory = isUkSkyTvCategory(c.categoryName),
+            isUkContext = isUkContext,
+            usedAmbiguousAlias = usedAmbiguousAlias,
             qualityScore = qualityScore(c.name),
         )
     }
@@ -411,6 +514,12 @@ object CatchUpMatcher {
         if (target.region != donor.region) return null
         if (target.numbers != donor.numbers) return null
         if (target.country != null && donor.country != null && target.country != donor.country) return null
+
+        // Ambiguous standalone numeric aliases (e.g. "4" -> Channel 4, "5" -> Channel 5) require verified
+        // UK category/country context on both sides and compatible supporting metadata.
+        if ((target.usedAmbiguousAlias || donor.usedAmbiguousAlias) && (!target.isUkContext || !donor.isUkContext)) {
+            return null
+        }
 
         // EPG identity conflict check: if both have explicit resolved EPG IDs and they differ, reject.
         val epgExact = target.epgKey != null && donor.epgKey != null && target.epgKey == donor.epgKey
@@ -823,6 +932,6 @@ class CatchUpLinker(
 
     companion object {
         /** Bump whenever catch-up matching rules change so upgraded installs refresh cached links automatically. */
-        const val MATCHER_VERSION = 2
+        const val MATCHER_VERSION = 3
     }
 }

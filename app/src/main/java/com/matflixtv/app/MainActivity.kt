@@ -435,6 +435,7 @@ class MainActivity : ComponentActivity() {
                         val inSearchTyping = top == Screen.Search && (com.matflixtv.app.data.settings.isNumberKeyCode(keyCode) || e.nativeKeyEvent.unicodeChar != 0)
                         val action = if (
                             !com.matflixtv.app.data.settings.RemoteCaptureState.capturing &&
+                            !com.matflixtv.app.ui.vod.TrailerPlaybackState.active &&
                             !parentalOpen &&
                             !inSearchTyping &&
                             top !is Screen.Setup &&
@@ -448,6 +449,7 @@ class MainActivity : ComponentActivity() {
                         }
                         return@onPreviewKeyEvent false
                     }
+                    if (com.matflixtv.app.ui.vod.TrailerPlaybackState.active) return@onPreviewKeyEvent false
                     when {
                         e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0 -> { backHold[0] = 1; false }
                         e.type == KeyEventType.KeyDown -> {
@@ -548,7 +550,7 @@ class MainActivity : ComponentActivity() {
                             if (settings.externalPlayer && !url.startsWith("smb://")) vod.play(url, top.item, episode, startMs, external = title, sourceProviderId = sourceProviderId, sourceItem = sourceItem)
                             // The live preview's last picture showed until the movie loaded (Celestial Q keeps the preview playing).
                             else { live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId, sourceItem = sourceItem); app.playFullScreen(title, live = false) }
-                        }, onOpen = app::open)
+                        }, onOpen = app::open, onBeforePlayTrailer = { live.player.stop() })
                         Screen.MultiWatch -> MultiWatchHost()
                         is Screen.Player -> Unit // drawn over the screens, below
                         // A theme without a Home page, picked while on it, goes to Live.

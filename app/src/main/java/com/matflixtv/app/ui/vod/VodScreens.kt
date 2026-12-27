@@ -723,6 +723,7 @@ fun VodDetailScreen(
     item: VodItem,
     onPlay: (url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?, sourceItem: VodItem?) -> Unit,
     onOpen: (VodItem) -> Unit,
+    onBeforePlayTrailer: () -> Unit = {},
 ) {
     val details by vm.details.collectAsState()
     val episodeSourcesMap by vm.episodeSources.collectAsState()
@@ -736,12 +737,22 @@ fun VodDetailScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
+    val trailerBtnFocus = remember { FocusRequester() }
     LaunchedEffect(item.detailKey) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
     // Reload clean detail if unified merged series details were evicted on settings/provider invalidation.
     LaunchedEffect(item.detailKey, unifiedVersion) { vm.loadDetail(item) }
     var trailer by remember(item.detailKey) { mutableStateOf<com.matflixtv.app.data.addons.TrailerTarget?>(null) }
+    var activeTrailer by remember(item.detailKey) { mutableStateOf<com.matflixtv.app.data.addons.TrailerTarget?>(null) }
+    var restoreTrailerFocus by remember(item.detailKey) { mutableStateOf(false) }
     LaunchedEffect(item.detailKey, d?.trailer, d?.trailerFromStremio, unifiedVersion) {
         trailer = vm.resolveTrailer(item, d)
+    }
+    LaunchedEffect(restoreTrailerFocus, activeTrailer) {
+        if (restoreTrailerFocus && activeTrailer == null) {
+            withFrameNanos { }
+            runCatching { trailerBtnFocus.requestFocus() }
+            restoreTrailerFocus = false
+        }
     }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
     // #41 Stremio + unified Choose Source menu; dismissed immediately on source invalidation.
@@ -829,10 +840,12 @@ fun VodDetailScreen(
                         Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
                     }
                     trailer?.let { target ->
-                        Btn(stringResource(R.string.vod_btn_watch_trailer), Modifier.testTag("vod_watch_trailer_btn")) {
-                            if (!com.matflixtv.app.player.TrailerLauncher.launch(context, target)) {
-                                android.widget.Toast.makeText(context, R.string.vod_trailer_no_app, android.widget.Toast.LENGTH_LONG).show()
-                            }
+                        Btn(
+                            stringResource(R.string.vod_btn_watch_trailer),
+                            Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
+                        ) {
+                            onBeforePlayTrailer()
+                            activeTrailer = target
                         }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
@@ -899,10 +912,12 @@ fun VodDetailScreen(
                         }
                     }
                     trailer?.let { target ->
-                        Btn(stringResource(R.string.vod_btn_watch_trailer), Modifier.testTag("vod_watch_trailer_btn")) {
-                            if (!com.matflixtv.app.player.TrailerLauncher.launch(context, target)) {
-                                android.widget.Toast.makeText(context, R.string.vod_trailer_no_app, android.widget.Toast.LENGTH_LONG).show()
-                            }
+                        Btn(
+                            stringResource(R.string.vod_btn_watch_trailer),
+                            Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
+                        ) {
+                            onBeforePlayTrailer()
+                            activeTrailer = target
                         }
                     }
                     Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
@@ -990,6 +1005,23 @@ fun VodDetailScreen(
                     }
                 },
             ) { sources = null }
+        }
+        activeTrailer?.let { target ->
+            TrailerPlayerOverlay(
+                target = target,
+                title = shownTitle,
+                onClose = {
+                    activeTrailer = null
+                    restoreTrailerFocus = true
+                },
+                onOpenExternal = { externalTarget ->
+                    activeTrailer = null
+                    restoreTrailerFocus = true
+                    if (!com.matflixtv.app.player.TrailerLauncher.launch(context, externalTarget)) {
+                        android.widget.Toast.makeText(context, R.string.vod_trailer_no_app, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                },
+            )
         }
     }
 }

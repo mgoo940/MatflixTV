@@ -568,4 +568,160 @@ class CatchUpLinkerTest {
             upgradedLinker.resolveDonor(channels.getValue("sky_101"), autoLinkEnabled = true)?.id,
         )
     }
+
+    @Test
+    fun matchesUkChannelAliasesAcrossSkyTvAndOtherUkCategories() {
+        val decisions = CatchUpMatcher.computeLinks(
+            listOf(
+                // Real hardware case: UK | SKY TV "105 5 HD" linking to UK Entertainment "Channel 5 FHD"
+                cand(105, "105 5 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(104, "104 4 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(101, "101 BBC 1 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(102, "102 BBC 2 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(115, "115 BBC 3 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(116, "116 BBC 4 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(103, "103 ITV HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(118, "118 ITV 2 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(119, "119 ITV 3 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(120, "120 ITV 4 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(128, "128 Five Star HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(141, "141 Five USA HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(137, "137 4 Seven HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(401, "401 Sky Sports ME FHD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(402, "402 Sky Sports PL FHD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(403, "403 Sky Sports FB HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(406, "406 Sky Sports Formula 1 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(155, "UK: Five HD", categoryName = "UK | RAW", categoryCountry = null, archiveDays = null),
+                cand(153, "UK: ITV 1 FHD", categoryName = "UK | RAW", categoryCountry = null, archiveDays = null),
+
+                // Donors in UK Entertainment / Sports categories with canonical names
+                cand(2005, "Channel 5 FHD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2004, "Channel 4 FHD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2001, "BBC One FHD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2002, "BBC Two FHD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2015, "BBC Three HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2016, "BBC Four HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2003, "ITV1 FHD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2018, "ITV2 HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2019, "ITV3 HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2020, "ITV4 HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2028, "5STAR HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2041, "5USA HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2037, "4seven HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(2401, "Sky Sports Main Event FHD", categoryName = "UK | SKY SPORTS", categoryCountry = null, archiveDays = 5),
+                cand(2402, "Sky Sports Premier League FHD", categoryName = "UK | SKY SPORTS", categoryCountry = null, archiveDays = 5),
+                cand(2403, "Sky Sports Football FHD", categoryName = "UK | SKY SPORTS", categoryCountry = null, archiveDays = 5),
+                cand(2406, "Sky Sports F1 FHD", categoryName = "UK | SKY SPORTS", categoryCountry = null, archiveDays = 5),
+            ),
+        )
+        val byChannel = decisions.associateBy { it.channelId }
+        assertEquals(2005L, byChannel[105L]?.donorChannelId)
+        assertEquals(2004L, byChannel[104L]?.donorChannelId)
+        assertEquals(2001L, byChannel[101L]?.donorChannelId)
+        assertEquals(2002L, byChannel[102L]?.donorChannelId)
+        assertEquals(2015L, byChannel[115L]?.donorChannelId)
+        assertEquals(2016L, byChannel[116L]?.donorChannelId)
+        assertEquals(2003L, byChannel[103L]?.donorChannelId)
+        assertEquals(2018L, byChannel[118L]?.donorChannelId)
+        assertEquals(2019L, byChannel[119L]?.donorChannelId)
+        assertEquals(2020L, byChannel[120L]?.donorChannelId)
+        assertEquals(2028L, byChannel[128L]?.donorChannelId)
+        assertEquals(2041L, byChannel[141L]?.donorChannelId)
+        assertEquals(2037L, byChannel[137L]?.donorChannelId)
+        assertEquals(2401L, byChannel[401L]?.donorChannelId)
+        assertEquals(2402L, byChannel[402L]?.donorChannelId)
+        assertEquals(2403L, byChannel[403L]?.donorChannelId)
+        assertEquals(2406L, byChannel[406L]?.donorChannelId)
+        assertEquals(2005L, byChannel[155L]?.donorChannelId)
+        assertEquals(2003L, byChannel[153L]?.donorChannelId)
+    }
+
+    @Test
+    fun rejectsUnsafeUkAliasCollisionsAndNonUkStandaloneNumbers() {
+        val decisions = CatchUpMatcher.computeLinks(
+            listOf(
+                // Channel 5 must NOT match 5USA or 5STAR
+                cand(1, "105 5 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(2, "5USA HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(3, "5STAR HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+
+                // Channel 4 must NOT match 4seven
+                cand(4, "104 4 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(5, "4seven HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+
+                // BBC One must NOT match BBC Two
+                cand(6, "101 BBC 1 HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(7, "BBC Two HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+
+                // ITV1 must NOT match ITV1 +1 or ITV2
+                cand(8, "103 ITV HD", categoryName = "UK | SKY TV", categoryCountry = null, archiveDays = null),
+                cand(9, "ITV1 +1 HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+                cand(10, "ITV2 HD", categoryName = "UK Entertainment", categoryCountry = null, archiveDays = 7),
+
+                // Standalone numeric aliases outside UK context must NOT match UK Channel 5 / Channel 4
+                cand(11, "105 5 HD", categoryName = "FR | GENERAL", categoryCountry = "FR", archiveDays = null),
+                cand(12, "5 HD", categoryName = "US | ENTERTAINMENT", categoryCountry = "US", archiveDays = null),
+                cand(13, "Channel 5 FHD", categoryName = "UK Entertainment", categoryCountry = "UK", archiveDays = 7),
+            ),
+        )
+        val byChannel = decisions.associateBy { it.channelId }
+        assertNull("Channel 5 must not match 5USA/5STAR", byChannel[1L]?.takeIf { it.donorChannelId == 2L || it.donorChannelId == 3L })
+        assertNull("Channel 4 must not match 4seven", byChannel[4L])
+        assertNull("BBC 1 must not match BBC Two", byChannel[6L])
+        assertNull("ITV must not match ITV1 +1 or ITV2", byChannel[8L])
+        assertNull("Non-UK standalone 5 must not match UK Channel 5", byChannel[11L])
+        assertNull("US standalone 5 must not match UK Channel 5", byChannel[12L])
+    }
+
+    @Test
+    fun matcherVersion3RecomputesAndLinksUkAliasChannelsOnUpgrade() = runTest {
+        assertEquals(3, CatchUpLinker.MATCHER_VERSION)
+        val prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            File(tmp.newFolder(), "catchup_v3_upgrade.preferences_pb")
+        }
+        val upgradedLinker = CatchUpLinker(db, prefs = prefs, now = { 1_700_000_000_000L })
+
+        val providerId = db.insertTestProvider("Matflix TV")
+        db.categoryDao().upsert(
+            listOf(
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "sky", name = "UK | SKY TV", country = null),
+                CategoryEntity(providerId = providerId, kind = Kind.LIVE, remoteId = "ent", name = "UK Entertainment", country = null),
+            ),
+        )
+        val cats = db.categoryDao().byRemoteIds(providerId, Kind.LIVE).associateBy { it.remoteId }
+        db.channelDao().upsert(
+            listOf(
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("sky").id,
+                    remoteId = "sky_105",
+                    name = "105 5 HD",
+                    logo = null,
+                    number = 105,
+                    tvgId = null,
+                    streamUrl = "http://live/sky105",
+                    archiveDays = null,
+                ),
+                ChannelEntity(
+                    providerId = providerId,
+                    categoryId = cats.getValue("ent").id,
+                    remoteId = "ent_ch5",
+                    name = "Channel 5 FHD",
+                    logo = null,
+                    number = 5,
+                    tvgId = null,
+                    streamUrl = "http://live/ch5",
+                    archiveDays = 7,
+                ),
+            ),
+        )
+        val channels = db.channelDao().byProvider(providerId).associateBy { it.remoteId }
+
+        upgradedLinker.ensureLinked(providerId)
+
+        assertEquals(
+            channels.getValue("ent_ch5").id,
+            upgradedLinker.resolveDonor(channels.getValue("sky_105"), autoLinkEnabled = true)?.id,
+        )
+    }
 }
