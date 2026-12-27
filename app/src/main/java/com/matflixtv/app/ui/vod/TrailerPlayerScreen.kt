@@ -1119,12 +1119,12 @@ private fun createYoutubeTrailerWebView(
         }
         // Embedded YouTube iframe runs in a third-party origin context relative to TRAILER_EMBED_ORIGIN;
         // enabling third-party cookies avoids stalled player/consent handshakes on Android WebView.
-        runCatching {
-            CookieManager.getInstance().apply {
-                setAcceptCookie(true)
-                setAcceptThirdPartyCookies(this@apply, true)
-            }
-        }
+        val trailerWebView = this
+runCatching {
+    val cookieManager = CookieManager.getInstance()
+    cookieManager.setAcceptCookie(true)
+    cookieManager.setAcceptThirdPartyCookies(trailerWebView, true)
+}
         webChromeClient = object : WebChromeClient() {
             override fun getDefaultVideoPoster(): Bitmap? = posterBitmap?.takeIf { !it.isRecycled }
 
