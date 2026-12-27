@@ -126,4 +126,70 @@ class TrailerPlayerPolicyTest {
     fun trailerPlaybackStateDefaultsToInactive() {
         assertFalse(TrailerPlaybackState.active)
     }
+
+    @Test
+    fun youtubeTrailerBridgeDeliversEachEventOnceWithoutRecursionAndRespectsDisposed() {
+        val posted = ArrayDeque<Runnable>()
+        val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val readyEvents = mutableListOf<Int>()
+        val stateEvents = mutableListOf<Int>()
+        var confirmedCount = 0
+        val errorEvents = mutableListOf<Int>()
+
+        val bridge = YoutubeTrailerBridge(
+            postToMain = { posted.addLast(it) },
+            disposed = disposed,
+            onReadyCallback = { readyEvents += it },
+            onStateChangeCallback = { stateEvents += it },
+            onPlaybackConfirmedCallback = { confirmedCount++ },
+            onErrorCallback = { errorEvents += it },
+        )
+
+        // Each JS method must post exactly one runnable and invoke its callback once with zero recursion.
+        bridge.onReady(-1)
+        assertEquals(1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(0, posted.size)
+        assertEquals(listOf(-1), readyEvents)
+
+        bridge.onStateChange(3)
+        assertEquals(1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(0, posted.size)
+        assertEquals(listOf(3), stateEvents)
+
+        bridge.onPlaybackConfirmed()
+        assertEquals(1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(0, posted.size)
+        assertEquals(1, confirmedCount)
+
+        bridge.onError(150)
+        assertEquals(1, posted.size)
+        posted.removeFirst().run()
+        assertEquals(0, posted.size)
+        assertEquals(listOf(150), errorEvents)
+
+        // Queued events must not fire if disposed before running on main thread.
+        bridge.onReady(5)
+        bridge.onStateChange(1)
+        bridge.onPlaybackConfirmed()
+        bridge.onError(101)
+        assertEquals(4, posted.size)
+        disposed.set(true)
+        while (posted.isNotEmpty()) {
+            posted.removeFirst().run()
+        }
+        assertEquals(listOf(-1), readyEvents)
+        assertEquals(listOf(3), stateEvents)
+        assertEquals(1, confirmedCount)
+        assertEquals(listOf(150), errorEvents)
+
+        // New events while disposed must not even post to main thread.
+        bridge.onReady(1)
+        bridge.onStateChange(2)
+        bridge.onPlaybackConfirmed()
+        bridge.onError(2)
+        assertEquals(0, posted.size)
+    }
 }

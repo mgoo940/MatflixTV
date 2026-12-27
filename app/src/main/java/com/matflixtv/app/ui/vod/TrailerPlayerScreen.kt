@@ -1187,10 +1187,10 @@ private fun createYoutubeTrailerWebView(
             YoutubeTrailerBridge(
                 mainHandler = mainHandler,
                 disposed = disposed,
-                onReady = onReady,
-                onStateChange = onStateChange,
-                onPlaybackConfirmed = onPlaybackConfirmed,
-                onErrorCode = onErrorCode,
+                onReadyCallback = onReady,
+                onStateChangeCallback = onStateChange,
+                onPlaybackConfirmedCallback = onPlaybackConfirmed,
+                onErrorCallback = onErrorCode,
             ),
             TRAILER_BRIDGE_NAME,
         )
@@ -1229,36 +1229,52 @@ private class TrailerWebView(
     }
 }
 
-private class YoutubeTrailerBridge(
-    private val mainHandler: Handler,
+internal class YoutubeTrailerBridge(
+    private val postToMain: (Runnable) -> Unit,
     private val disposed: AtomicBoolean,
-    private val onReady: (Int) -> Unit,
-    private val onStateChange: (Int) -> Unit,
-    private val onPlaybackConfirmed: () -> Unit,
-    private val onErrorCode: (Int) -> Unit,
+    private val onReadyCallback: (Int) -> Unit,
+    private val onStateChangeCallback: (Int) -> Unit,
+    private val onPlaybackConfirmedCallback: () -> Unit,
+    private val onErrorCallback: (Int) -> Unit,
 ) {
+    constructor(
+        mainHandler: Handler,
+        disposed: AtomicBoolean,
+        onReadyCallback: (Int) -> Unit,
+        onStateChangeCallback: (Int) -> Unit,
+        onPlaybackConfirmedCallback: () -> Unit,
+        onErrorCallback: (Int) -> Unit,
+    ) : this(
+        postToMain = { runnable -> mainHandler.post(runnable) },
+        disposed = disposed,
+        onReadyCallback = onReadyCallback,
+        onStateChangeCallback = onStateChangeCallback,
+        onPlaybackConfirmedCallback = onPlaybackConfirmedCallback,
+        onErrorCallback = onErrorCallback,
+    )
+
     @JavascriptInterface
     fun onReady(initialState: Int) {
         if (disposed.get()) return
-        mainHandler.post { if (!disposed.get()) onReady(initialState) }
+        postToMain(Runnable { if (!disposed.get()) onReadyCallback(initialState) })
     }
 
     @JavascriptInterface
     fun onStateChange(state: Int) {
         if (disposed.get()) return
-        mainHandler.post { if (!disposed.get()) onStateChange(state) }
+        postToMain(Runnable { if (!disposed.get()) onStateChangeCallback(state) })
     }
 
     @JavascriptInterface
     fun onPlaybackConfirmed() {
         if (disposed.get()) return
-        mainHandler.post { if (!disposed.get()) onPlaybackConfirmed() }
+        postToMain(Runnable { if (!disposed.get()) onPlaybackConfirmedCallback() })
     }
 
     @JavascriptInterface
     fun onError(code: Int) {
         if (disposed.get()) return
-        mainHandler.post { if (!disposed.get()) onErrorCode(code) }
+        postToMain(Runnable { if (!disposed.get()) onErrorCallback(code) })
     }
 }
 
