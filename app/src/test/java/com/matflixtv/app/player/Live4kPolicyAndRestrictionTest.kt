@@ -326,6 +326,7 @@ class Live4kPolicyAndRestrictionTest {
                 description = null,
                 scheduledStart = now - 120 * min,
                 scheduledEnd = now - 60 * min,
+                programmeStart = null,
                 status = RecStatus.DONE,
                 location = "/tmp/completed.ts",
                 bytes = 1_000_000L,
@@ -363,6 +364,7 @@ class Live4kPolicyAndRestrictionTest {
                 description = null,
                 scheduledStart = now,
                 scheduledEnd = now + 60 * min,
+                programmeStart = null,
                 status = RecStatus.SCHEDULED,
             ),
         )
@@ -387,6 +389,7 @@ class Live4kPolicyAndRestrictionTest {
             description = null,
             scheduledStart = now,
             scheduledEnd = now + 60 * min,
+            programmeStart = null,
             status = RecStatus.RECORDING,
         )
         repo.running.value = mapOf(runningRow.id to runningRow)

@@ -83,6 +83,13 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
     private suspend fun work(): Result {
         val c = (applicationContext as IptvApp).container
         c.awaitStartupMaintenance()
+        if (c.duplicatePlaylistRecovery.hasPendingJournal()) {
+            runCatching { c.duplicatePlaylistRecovery.runOnce() }
+            if (c.duplicatePlaylistRecovery.hasPendingJournal()) {
+                Log.w(TAG, "Catalogue sync deferred: duplicate playlist recovery journal still pending")
+                return Result.retry()
+            }
+        }
         val isLaunch = inputData.getBoolean(KEY_ON_LAUNCH, false)
         val s = c.settings.settings.first()
         val nowMs = System.currentTimeMillis()

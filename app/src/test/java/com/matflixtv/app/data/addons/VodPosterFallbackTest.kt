@@ -134,11 +134,11 @@ class VodPosterFallbackTest {
         val registry = UnifiedVodSourceRegistry()
         val iptv = movie(10L, "xt-10", "UK| Dune (2021) 4K", poster = "https://iptv.example/broken.jpg", providerId = 1L)
         val stremio = movie(-10L, "tt1160419", "Dune", poster = "//images.metahub.space/poster/small/tt1160419/img", providerId = 99L)
-        registry.putAll(
+        registry.registerAll(
             mapOf(
                 iptv.detailKey to UnifiedVodGroup(
                     primary = iptv,
-                    iptvSources = listOf(UnifiedSourceOption(PlaybackOrigin.MATFLIX_IPTV, iptv, providerName = "MatflixTV")),
+                    iptvSources = listOf(UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, iptv, providerName = "MatflixTV")),
                     stremioSources = listOf(UnifiedSourceOption(PlaybackOrigin.STREMIO, stremio)),
                 ),
             ),

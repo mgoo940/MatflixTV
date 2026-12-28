@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.withTransaction
 import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.CatchUpLinkEntity
@@ -33,6 +34,8 @@ import com.matflixtv.app.data.subscription.SubscriptionRepository
 import com.matflixtv.app.recording.RecStatus
 import com.matflixtv.app.recording.RecordRuleEntity
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 /** Summary of a one-time duplicate Xtream playlist recovery pass (never contains credentials). */
 data class DuplicateRecoveryReport(
@@ -42,29 +45,88 @@ data class DuplicateRecoveryReport(
     val duplicatesRemoved: Int = 0,
     val deferredGroups: Int = 0,
     val skippedConflicts: Int = 0,
+    val resumedJournalEntries: Int = 0,
+    val pendingJournalEntries: Int = 0,
     val canonicalByDuplicate: Map<Long, Long> = emptyMap(),
 )
 
 /**
- * One-time transactional recovery for installations affected by duplicate Xtream Codes playlists.
+ * Durable post-transaction recovery journal stored in Preferences DataStore.
+ * Strictly stores numeric provider/catalogue ID mappings and stage completion flags — NEVER credentials,
+ * URLs, usernames, passwords, or tokens.
+ */
+@Serializable
+internal data class RecoveryJournal(
+    val pending: List<PendingRecoveryJournalEntry> = emptyList(),
+)
+
+@Serializable
+internal data class PendingRecoveryJournalEntry(
+    val canonicalId: Long,
+    val canonicalName: String,
+    val duplicateIds: List<Long>,
+    val categoryIdMap: Map<Long, Long> = emptyMap(),
+    val channelIdMap: Map<Long, Long> = emptyMap(),
+    val groupIdMap: Map<Long, Long> = emptyMap(),
+    val activeProviderDone: Boolean = false,
+    val settingsDone: Boolean = false,
+    val subscriptionsDone: Boolean = false,
+    val logoPackDone: Boolean = false,
+)
+
+/** Internal deterministic checkpoints for testing crash/process-death interruption at every stage. */
+internal enum class RecoveryStage {
+    AFTER_JOURNAL_WRITE_BEFORE_DB_COMMIT,
+    AFTER_DB_COMMIT_BEFORE_POST_TX,
+    AFTER_ACTIVE_PROVIDER_REMAP,
+    AFTER_SETTINGS_REMAP,
+    AFTER_SUBSCRIPTIONS_CONSOLIDATE,
+    AFTER_LOGO_PACK_CONSOLIDATE,
+    BEFORE_JOURNAL_CLEAR,
+    BEFORE_COMPLETION_MARKER,
+}
+
+/**
+ * One-time transactional + journal-backed recovery for installations affected by duplicate Xtream Codes playlists.
  *
  * - Consolidates only when `(ProviderType.XTREAM, normalisedServerUrl, trimmedUsername)` matches with high confidence.
  * - Never merges distinct usernames, differing schemes/ports/paths, or undecryptable/blank credentials.
- * - Reconciles all dependent user data, catalogue items (by `remoteId`), EPG sources/links, recordings,
- *   rules, reminders, subscriptions, logo packs, and DataStore preferences before deleting duplicate rows.
- * - Persists a completion marker only once all eligible duplicate groups finish cleanly, making interrupted
- *   or deferred runs safe to retry on the next launch.
+ * - Persists a durable, credential-free recovery journal (provider & catalogue ID maps + stage flags) BEFORE
+ *   deleting duplicate provider rows in Room, so process termination after the Room transaction commits cannot lose
+ *   the mappings needed to reconcile DataStore settings, active provider, subscriptions, and logo packs on next launch.
+ * - Every post-transaction step is idempotent and retried on subsequent launches until all external state is reconciled.
+ * - Persists the completion marker ONLY after all Room and external-state reconciliation succeeds and the journal is empty.
  */
-class DuplicatePlaylistRecovery(
+class DuplicatePlaylistRecovery internal constructor(
     private val db: AppDatabase,
     private val prefs: DataStore<Preferences>,
     private val settings: SettingsRepository,
     private val providers: ProviderRepository,
     private val subscriptions: SubscriptionRepository? = null,
     private val logoPack: LogoPackRepository? = null,
+    private val onStageCheckpoint: suspend (RecoveryStage) -> Unit = {},
 ) {
+    constructor(
+        db: AppDatabase,
+        prefs: DataStore<Preferences>,
+        settings: SettingsRepository,
+        providers: ProviderRepository,
+        subscriptions: SubscriptionRepository? = null,
+        logoPack: LogoPackRepository? = null,
+    ) : this(
+        db = db,
+        prefs = prefs,
+        settings = settings,
+        providers = providers,
+        subscriptions = subscriptions,
+        logoPack = logoPack,
+        onStageCheckpoint = {},
+    )
+
     private val completedKey = booleanPreferencesKey(RECOVERY_COMPLETED_KEY)
+    private val journalKey = stringPreferencesKey(RECOVERY_JOURNAL_KEY)
     private val activeKey = longPreferencesKey("active_provider_id")
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private data class CandidateScore(
         val provider: ProviderEntity,
@@ -75,20 +137,50 @@ class DuplicatePlaylistRecovery(
         val isEnabled: Boolean,
     )
 
-    private data class GroupMergeMaps(
-        val canonicalId: Long,
-        val canonicalName: String,
-        val duplicateIds: List<Long>,
-        val categoryIdMap: Map<Long, Long>,
-        val channelIdMap: Map<Long, Long>,
-        val groupIdMap: Map<Long, Long>,
-    )
+    /** Returns true when post-transaction recovery operations are still pending in the durable journal. */
+    suspend fun hasPendingJournal(): Boolean = readJournal().pending.isNotEmpty()
 
-    /** Runs one-time recovery if not yet completed. Safe to call on every app start before background sync/EPG work. */
+    /** Runs one-time recovery (or resumes any pending journal entries). Safe to call on every app start before background work. */
     suspend fun runOnce(): DuplicateRecoveryReport = providers.withProviderMutationLock {
-        if (prefs.data.first()[completedKey] == true) {
+        val initialPending = readJournal().pending
+        val alreadyDone = prefs.data.first()[completedKey] == true
+        if (alreadyDone && initialPending.isEmpty()) {
             return@withProviderMutationLock DuplicateRecoveryReport(alreadyCompleted = true)
         }
+
+        var groupsConsolidated = 0
+        var duplicatesRemoved = 0
+        var deferredGroups = 0
+        var skippedConflicts = 0
+        var resumedJournalEntries = 0
+        val canonicalByDuplicate = LinkedHashMap<Long, Long>()
+
+        // Phase 1: Resume or discard any durable journal entries left by an interrupted run.
+        for (entry in initialPending) {
+            val canonicalExists = db.providerDao().get(entry.canonicalId) != null
+            val anyDupStillExists = entry.duplicateIds.any { db.providerDao().get(it) != null }
+            when {
+                anyDupStillExists -> {
+                    // The Room transaction rolled back before deleting duplicates: discard the uncommitted journal entry
+                    // and allow Phase 2 to cleanly re-consolidate the intact duplicate group from scratch.
+                    removeJournalEntry(entry.canonicalId, entry.duplicateIds)
+                    Log.w(TAG, "Discarded uncommitted recovery journal for canonical=${entry.canonicalId}; retrying DB consolidation")
+                }
+                !canonicalExists -> {
+                    // Canonical provider was subsequently removed; discard orphaned journal entry cleanly.
+                    removeJournalEntry(entry.canonicalId, entry.duplicateIds)
+                }
+                else -> {
+                    // Room transaction committed and deleted duplicates; finish remaining idempotent external-state steps.
+                    reconcilePostTransactionState(entry)
+                    resumedJournalEntries++
+                    entry.duplicateIds.forEach { canonicalByDuplicate[it] = entry.canonicalId }
+                    Log.i(TAG, "Resumed and completed pending post-transaction recovery for canonical=${entry.canonicalId}")
+                }
+            }
+        }
+
+        // Phase 2: Discover and consolidate any remaining duplicate Xtream groups in Room.
         val allProviders = db.providerDao().all()
         val storedActiveId = prefs.data.first()[activeKey]
         val duplicateGroups = allProviders
@@ -96,17 +188,6 @@ class DuplicatePlaylistRecovery(
             .mapNotNull { p -> p.xtreamAccountKey()?.let { key -> key to p } }
             .groupBy({ it.first }, { it.second })
             .filterValues { it.size > 1 }
-
-        if (duplicateGroups.isEmpty()) {
-            prefs.edit { it[completedKey] = true }
-            return@withProviderMutationLock DuplicateRecoveryReport(groupsFound = 0)
-        }
-
-        var groupsConsolidated = 0
-        var duplicatesRemoved = 0
-        var deferredGroups = 0
-        var skippedConflicts = 0
-        val canonicalByDuplicate = LinkedHashMap<Long, Long>()
 
         for ((key, group) in duplicateGroups) {
             val scores = group.map { scoreCandidate(it, storedActiveId) }
@@ -123,9 +204,9 @@ class DuplicatePlaylistRecovery(
             ).provider
             val duplicates = group.filter { it.id != canonical.id }.sortedBy { it.id }
 
-            // Safety gate 1: never delete a provider that has an active recording in progress.
-            val hasRunningRecording = duplicates.any { dup ->
-                db.recordingDao().byProvider(dup.id).any { it.status == RecStatus.RECORDING }
+            // Safety gate 1: never consolidate a duplicate group while any copy has an active recording in progress.
+            val hasRunningRecording = group.any { member ->
+                db.recordingDao().byProvider(member.id).any { it.status == RecStatus.RECORDING }
             }
             if (hasRunningRecording) {
                 deferredGroups++
@@ -140,23 +221,31 @@ class DuplicatePlaylistRecovery(
                 continue
             }
 
-            val mergeMaps = try {
+            val journalEntry = try {
                 consolidateGroupInTransaction(canonical, duplicates)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                // If an exception aborted the Room transaction after writing the journal, discard the uncommitted entry.
+                val dupIds = duplicates.map { it.id }
+                if (dupIds.any { db.providerDao().get(it) != null }) {
+                    runCatching { removeJournalEntry(canonical.id, dupIds) }
+                }
                 skippedConflicts++
                 Log.e(TAG, "Duplicate consolidation aborted for ${key.safeLogLabel()} (${e::class.simpleName})", e)
                 continue
             }
 
-            reconcilePostTransactionState(mergeMaps)
+            onStageCheckpoint(RecoveryStage.AFTER_DB_COMMIT_BEFORE_POST_TX)
+            reconcilePostTransactionState(journalEntry)
             groupsConsolidated++
             duplicatesRemoved += duplicates.size
             duplicates.forEach { canonicalByDuplicate[it.id] = canonical.id }
             Log.i(TAG, "Consolidated ${duplicates.size} duplicate Xtream playlist(s) into provider=${canonical.id} (${key.safeLogLabel()})")
         }
 
-        if (deferredGroups == 0 && skippedConflicts == 0) {
+        val remainingPending = readJournal().pending.size
+        if (deferredGroups == 0 && skippedConflicts == 0 && remainingPending == 0) {
+            onStageCheckpoint(RecoveryStage.BEFORE_COMPLETION_MARKER)
             prefs.edit { it[completedKey] = true }
         }
         DuplicateRecoveryReport(
@@ -166,6 +255,8 @@ class DuplicatePlaylistRecovery(
             duplicatesRemoved = duplicatesRemoved,
             deferredGroups = deferredGroups,
             skippedConflicts = skippedConflicts,
+            resumedJournalEntries = resumedJournalEntries,
+            pendingJournalEntries = remainingPending,
             canonicalByDuplicate = canonicalByDuplicate,
         )
     }
@@ -243,11 +334,12 @@ class DuplicatePlaylistRecovery(
     private suspend fun consolidateGroupInTransaction(
         canonicalStart: ProviderEntity,
         duplicates: List<ProviderEntity>,
-    ): GroupMergeMaps {
+    ): PendingRecoveryJournalEntry {
         val catIdMap = HashMap<Long, Long>()
         val chIdMap = HashMap<Long, Long>()
         val groupIdMap = HashMap<Long, Long>()
         var canonical = canonicalStart
+        lateinit var persistedEntry: PendingRecoveryJournalEntry
 
         db.withTransaction {
             for (dup in duplicates) {
@@ -692,7 +784,22 @@ class DuplicatePlaylistRecovery(
                 // 15. Final safety validation before deleting duplicate provider row.
                 check(db.recordingDao().countForProvider(dup.id) == 0) { "Unreconciled recordings remain for provider ${dup.id}" }
                 check(db.recordRuleDao().countForProvider(dup.id) == 0) { "Unreconciled record rules remain for provider ${dup.id}" }
+            }
 
+            // 16. Persist durable, credential-free recovery journal BEFORE deleting duplicate provider rows and committing Room.
+            // If process death occurs after Room commits, next launch resumes post-transaction reconciliation using these exact maps.
+            persistedEntry = PendingRecoveryJournalEntry(
+                canonicalId = canonical.id,
+                canonicalName = canonical.name,
+                duplicateIds = duplicates.map { it.id },
+                categoryIdMap = catIdMap.toMap(),
+                channelIdMap = chIdMap.toMap(),
+                groupIdMap = groupIdMap.toMap(),
+            )
+            persistJournalEntry(persistedEntry)
+            onStageCheckpoint(RecoveryStage.AFTER_JOURNAL_WRITE_BEFORE_DB_COMMIT)
+
+            for (dup in duplicates) {
                 // Delete items before categories to avoid redundant SET NULL cascades, then delete duplicate provider.
                 db.channelDao().deleteForProvider(dup.id)
                 db.movieDao().deleteForProvider(dup.id)
@@ -704,103 +811,156 @@ class DuplicatePlaylistRecovery(
             db.epgDao().refreshEpgLogos(canonical.id)
         }
 
-        return GroupMergeMaps(
-            canonicalId = canonical.id,
-            canonicalName = canonical.name,
-            duplicateIds = duplicates.map { it.id },
-            categoryIdMap = catIdMap,
-            channelIdMap = chIdMap,
-            groupIdMap = groupIdMap,
-        )
+        return persistedEntry
     }
 
-    private suspend fun reconcilePostTransactionState(maps: GroupMergeMaps) {
-        val dupSet = maps.duplicateIds.toSet()
+    private suspend fun reconcilePostTransactionState(initialEntry: PendingRecoveryJournalEntry) {
+        var entry = initialEntry
+        val dupSet = entry.duplicateIds.toSet()
 
-        // 1. Remap active_provider_id in DataStore if it pointed to a consolidated duplicate.
-        prefs.edit { p ->
-            val currentActive = p[activeKey]
-            if (currentActive in dupSet) {
-                p[activeKey] = maps.canonicalId
+        // 1. Remap active_provider_id in DataStore if it pointed to a consolidated duplicate (idempotent).
+        if (!entry.activeProviderDone) {
+            prefs.edit { p ->
+                val currentActive = p[activeKey]
+                if (currentActive in dupSet) {
+                    p[activeKey] = entry.canonicalId
+                }
             }
+            entry = entry.copy(activeProviderDone = true)
+            persistJournalEntry(entry)
+            onStageCheckpoint(RecoveryStage.AFTER_ACTIVE_PROVIDER_REMAP)
         }
 
-        // 2. Remap AppSettings references (playlistOrder, lastLiveChannelId, lastLiveEntryKey, lastGuideCategories, delays, nameGuideChannels).
-        settings.update { s ->
-            val remappedOrder = s.playlistOrder
-                .split(',')
-                .mapNotNull { it.trim().toLongOrNull() }
-                .map { if (it in dupSet) maps.canonicalId else it }
-                .distinct()
-                .joinToString(",")
+        // 2. Remap AppSettings references (playlistOrder, lastLiveChannelId, lastLiveEntryKey, lastGuideCategories, delays, nameGuideChannels) (idempotent).
+        if (!entry.settingsDone) {
+            settings.update { s ->
+                val remappedOrder = s.playlistOrder
+                    .split(',')
+                    .mapNotNull { it.trim().toLongOrNull() }
+                    .map { if (it in dupSet) entry.canonicalId else it }
+                    .distinct()
+                    .joinToString(",")
 
-            val remappedLastChannel = s.lastLiveChannelId?.let { maps.channelIdMap[it] ?: it }
-            val remappedLastEntry = s.lastLiveEntryKey?.let { remapEntryKey(it, maps) }
+                val remappedLastChannel = s.lastLiveChannelId?.let { entry.channelIdMap[it] ?: it }
+                val remappedLastEntry = s.lastLiveEntryKey?.let { remapEntryKey(it, entry) }
 
-            val remappedGuideCats = LinkedHashMap<Long, String>()
-            s.lastGuideCategories[maps.canonicalId]?.let { remappedGuideCats[maps.canonicalId] = it }
-            s.lastGuideCategories.forEach { (pid, entryKey) ->
-                when {
-                    pid == maps.canonicalId -> Unit
-                    pid in dupSet -> {
-                        if (maps.canonicalId !in remappedGuideCats) {
-                            remappedGuideCats[maps.canonicalId] = remapEntryKey(entryKey, maps)
+                val remappedGuideCats = LinkedHashMap<Long, String>()
+                s.lastGuideCategories[entry.canonicalId]?.let { remappedGuideCats[entry.canonicalId] = it }
+                s.lastGuideCategories.forEach { (pid, entryKey) ->
+                    when {
+                        pid == entry.canonicalId -> Unit
+                        pid in dupSet -> {
+                            if (entry.canonicalId !in remappedGuideCats) {
+                                remappedGuideCats[entry.canonicalId] = remapEntryKey(entryKey, entry)
+                            }
+                        }
+                        else -> remappedGuideCats[pid] = entryKey
+                    }
+                }
+
+                val parsedDelays = parseChannelDelays(s.channelAudioDelays)
+                val remappedDelays = LinkedHashMap<String, Int>()
+                parsedDelays.forEach { (k, ms) ->
+                    val pid = k.substringBefore(':', "").toLongOrNull()
+                    if (pid != null && pid !in dupSet) remappedDelays[k] = ms
+                }
+                parsedDelays.forEach { (k, ms) ->
+                    val pid = k.substringBefore(':', "").toLongOrNull()
+                    if (pid != null && pid in dupSet) {
+                        val remoteId = k.substringAfter(':', "")
+                        if (remoteId.isNotEmpty()) {
+                            remappedDelays.putIfAbsent(channelDelayKey(entry.canonicalId, remoteId), ms)
                         }
                     }
-                    else -> remappedGuideCats[pid] = entryKey
                 }
-            }
 
-            val parsedDelays = parseChannelDelays(s.channelAudioDelays)
-            val remappedDelays = LinkedHashMap<String, Int>()
-            parsedDelays.forEach { (k, ms) ->
-                val pid = k.substringBefore(':', "").toLongOrNull()
-                if (pid != null && pid !in dupSet) remappedDelays[k] = ms
-            }
-            parsedDelays.forEach { (k, ms) ->
-                val pid = k.substringBefore(':', "").toLongOrNull()
-                if (pid != null && pid in dupSet) {
-                    val remoteId = k.substringAfter(':', "")
-                    if (remoteId.isNotEmpty()) {
-                        remappedDelays.putIfAbsent(channelDelayKey(maps.canonicalId, remoteId), ms)
-                    }
+                val remappedNameGuide = s.nameGuideChannels.mapTo(LinkedHashSet()) { k ->
+                    val pid = k.substringBefore(':', "").toLongOrNull()
+                    if (pid != null && pid in dupSet) {
+                        val remoteId = k.substringAfter(':', "")
+                        if (remoteId.isNotEmpty()) "${entry.canonicalId}:$remoteId" else k
+                    } else k
                 }
-            }
 
-            val remappedNameGuide = s.nameGuideChannels.mapTo(LinkedHashSet()) { k ->
-                val pid = k.substringBefore(':', "").toLongOrNull()
-                if (pid != null && pid in dupSet) {
-                    val remoteId = k.substringAfter(':', "")
-                    if (remoteId.isNotEmpty()) "${maps.canonicalId}:$remoteId" else k
-                } else k
+                s.copy(
+                    playlistOrder = remappedOrder,
+                    lastLiveChannelId = remappedLastChannel,
+                    lastLiveEntryKey = remappedLastEntry,
+                    lastGuideCategories = remappedGuideCats,
+                    channelAudioDelays = remappedDelays.encodeChannelDelays(),
+                    nameGuideChannels = remappedNameGuide,
+                )
             }
-
-            s.copy(
-                playlistOrder = remappedOrder,
-                lastLiveChannelId = remappedLastChannel,
-                lastLiveEntryKey = remappedLastEntry,
-                lastGuideCategories = remappedGuideCats,
-                channelAudioDelays = remappedDelays.encodeChannelDelays(),
-                nameGuideChannels = remappedNameGuide,
-            )
+            entry = entry.copy(settingsDone = true)
+            persistJournalEntry(entry)
+            onStageCheckpoint(RecoveryStage.AFTER_SETTINGS_REMAP)
         }
 
-        // 3. Consolidate cached subscription state cleanly without triggering false renewal/expiry alerts.
-        subscriptions?.consolidateProviders(
-            canonicalId = maps.canonicalId,
-            duplicateIds = maps.duplicateIds,
-            canonicalName = maps.canonicalName,
-        )
+        // 3. Consolidate cached subscription state cleanly without triggering false renewal/expiry alerts (idempotent).
+        if (!entry.subscriptionsDone) {
+            subscriptions?.consolidateProviders(
+                canonicalId = entry.canonicalId,
+                duplicateIds = entry.duplicateIds,
+                canonicalName = entry.canonicalName,
+            )
+            entry = entry.copy(subscriptionsDone = true)
+            persistJournalEntry(entry)
+            onStageCheckpoint(RecoveryStage.AFTER_SUBSCRIPTIONS_CONSOLIDATE)
+        }
 
-        // 4. Preserve unpacked logo packs if canonical lacked one and clean up duplicate folders.
-        maps.duplicateIds.forEach { dupId ->
-            logoPack?.consolidateProvider(maps.canonicalId, dupId)
+        // 4. Preserve unpacked logo packs if canonical lacked one and clean up duplicate folders (idempotent).
+        if (!entry.logoPackDone) {
+            entry.duplicateIds.forEach { dupId ->
+                logoPack?.consolidateProvider(entry.canonicalId, dupId)
+            }
+            entry = entry.copy(logoPackDone = true)
+            persistJournalEntry(entry)
+            onStageCheckpoint(RecoveryStage.AFTER_LOGO_PACK_CONSOLIDATE)
+        }
+
+        onStageCheckpoint(RecoveryStage.BEFORE_JOURNAL_CLEAR)
+        removeJournalEntry(entry.canonicalId, entry.duplicateIds)
+    }
+
+    private suspend fun readJournal(): RecoveryJournal {
+        val raw = prefs.data.first()[journalKey] ?: return RecoveryJournal()
+        return runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }
+            .onFailure { Log.w(TAG, "Corrupt recovery journal ignored", it) }
+            .getOrDefault(RecoveryJournal())
+    }
+
+    private suspend fun persistJournalEntry(entry: PendingRecoveryJournalEntry) {
+        prefs.edit { p ->
+            val current = p[journalKey]
+                ?.let { raw -> runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }.getOrNull() }
+                ?: RecoveryJournal()
+            val filtered = current.pending.filterNot {
+                it.canonicalId == entry.canonicalId && it.duplicateIds == entry.duplicateIds
+            }
+            val updated = RecoveryJournal(pending = filtered + entry)
+            p[journalKey] = json.encodeToString(RecoveryJournal.serializer(), updated)
         }
     }
 
-    private fun remapEntryKey(key: String, maps: GroupMergeMaps): String = when {
-        key.startsWith("c") -> key.drop(1).toLongOrNull()?.let { maps.categoryIdMap[it] }?.let { "c$it" } ?: key
-        key.startsWith("g") -> key.drop(1).toLongOrNull()?.let { maps.groupIdMap[it] }?.let { "g$it" } ?: key
+    private suspend fun removeJournalEntry(canonicalId: Long, duplicateIds: List<Long>) {
+        prefs.edit { p ->
+            val current = p[journalKey]
+                ?.let { raw -> runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }.getOrNull() }
+                ?: RecoveryJournal()
+            val remaining = current.pending.filterNot {
+                it.canonicalId == canonicalId && it.duplicateIds == duplicateIds
+            }
+            if (remaining.isEmpty()) {
+                p.remove(journalKey)
+            } else {
+                p[journalKey] = json.encodeToString(RecoveryJournal.serializer(), RecoveryJournal(pending = remaining))
+            }
+        }
+    }
+
+    private fun remapEntryKey(key: String, entry: PendingRecoveryJournalEntry): String = when {
+        key.startsWith("c") -> key.drop(1).toLongOrNull()?.let { entry.categoryIdMap[it] }?.let { "c$it" } ?: key
+        key.startsWith("g") -> key.drop(1).toLongOrNull()?.let { entry.groupIdMap[it] }?.let { "g$it" } ?: key
         else -> key
     }
 
@@ -815,5 +975,6 @@ class DuplicatePlaylistRecovery(
     companion object {
         private const val TAG = "DuplicateRecovery"
         internal const val RECOVERY_COMPLETED_KEY = "duplicate_xtream_recovery_v132_done"
+        internal const val RECOVERY_JOURNAL_KEY = "duplicate_xtream_recovery_journal_v1"
     }
 }

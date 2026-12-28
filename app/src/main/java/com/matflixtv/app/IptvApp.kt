@@ -35,12 +35,21 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
                     .onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
                 runCatching { container.duplicatePlaylistRecovery.runOnce() }
                     .onFailure { android.util.Log.e("MatflixApp", "Duplicate playlist recovery failed", it) }
+                if (runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)) {
+                    runCatching { container.duplicatePlaylistRecovery.runOnce() }
+                        .onFailure { android.util.Log.e("MatflixApp", "Duplicate playlist recovery retry failed", it) }
+                }
                 runCatching { container.providerRepository.repairActiveProviderIfNeeded() }
                     .onFailure { android.util.Log.w("MatflixApp", "Active provider repair failed", it) }
             } finally {
                 container.markStartupMaintenanceComplete()
             }
-            container.sync.start()
+            val recoveryPending = runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)
+            if (recoveryPending) {
+                android.util.Log.w("MatflixApp", "Deferring background sync and rule jobs while duplicate playlist recovery journal remains pending")
+            } else {
+                container.sync.start()
+            }
             container.search // created here, not lazily on the main thread (it registers a Room observer)
             runCatching {
                 if (container.settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
@@ -50,8 +59,10 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
             // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
             runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }
                 .onFailure { android.util.Log.e("MatflixApp", "Setting recording alarms failed", it) }
-            runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("MatflixApp", "Recording rules failed", it) }
-            runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("MatflixApp", "Dispatcharr recordings failed", it) }
+            if (!recoveryPending) {
+                runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("MatflixApp", "Recording rules failed", it) }
+                runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("MatflixApp", "Dispatcharr recordings failed", it) }
+            }
         }
     }
 

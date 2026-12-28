@@ -58,14 +58,14 @@ class SeriesEpisodeSourceSelectionTest {
     @Test
     fun mergeSeriesEpisodesMatchesEveryEpisodeAcrossAllSeasonsAndPreservesSourceSpecificUrlsAndIds() {
         val iptvFhd = UnifiedSourceOption(
-            origin = PlaybackOrigin.MATFLIX_IPTV,
+            origin = PlaybackOrigin.MATFLIX_TV,
             item = seriesItem(1L, 1L, "xt-series-fhd", "Dark [FHD]"),
             variantLabel = "FHD",
             qualityRank = 20,
             providerName = "MatflixTV",
         )
         val iptv4k = UnifiedSourceOption(
-            origin = PlaybackOrigin.MATFLIX_IPTV,
+            origin = PlaybackOrigin.MATFLIX_TV,
             item = seriesItem(2L, 1L, "xt-series-4k", "Dark [4K]"),
             variantLabel = "4K",
             qualityRank = 30,
@@ -174,7 +174,7 @@ class SeriesEpisodeSourceSelectionTest {
     @Test
     fun singleIptvOnlyEpisodeDoesNotAdvertiseFakeAlternativeSources() {
         val iptvOnly = UnifiedSourceOption(
-            origin = PlaybackOrigin.MATFLIX_IPTV,
+            origin = PlaybackOrigin.MATFLIX_TV,
             item = seriesItem(10L, 1L, "xt-10", "Local Show"),
             providerName = "MatflixTV",
         )

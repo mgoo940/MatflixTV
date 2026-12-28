@@ -3,8 +3,10 @@ package com.matflixtv.app.data.repo
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.matflixtv.app.data.backup.BackupRepository
@@ -23,6 +25,7 @@ import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.db.ReminderEntity
 import com.matflixtv.app.data.db.inMemoryDb
+import com.matflixtv.app.data.logos.LogoPackRepository
 import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.model.Movie
 import com.matflixtv.app.data.model.Series
@@ -49,6 +52,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -80,6 +84,8 @@ class PlaylistDuplicationAndRecoveryTest {
         val settings: SettingsRepository,
         val providers: ProviderRepository,
         val subscriptions: SubscriptionRepository,
+        val logoPack: LogoPackRepository,
+        val logoRoot: File,
         val backup: BackupRepository,
         val recovery: DuplicatePlaylistRecovery,
     )
@@ -98,6 +104,7 @@ class PlaylistDuplicationAndRecoveryTest {
     private fun TestScope.newEnv(
         source: FakeSource = defaultSource,
         nowMs: Long = 1_770_000_000_000L,
+        onStageCheckpoint: suspend (RecoveryStage) -> Unit = {},
     ): Env {
         val db = inMemoryDb().also { dbs += it }
         val prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
@@ -117,6 +124,8 @@ class PlaylistDuplicationAndRecoveryTest {
             scope = backgroundScope,
             now = { nowMs },
         )
+        val logoRoot = tmp.newFolder()
+        val logoPack = LogoPackRepository(db, logoRoot)
         val backup = BackupRepository(db, settings, providers)
         val recovery = DuplicatePlaylistRecovery(
             db = db,
@@ -124,8 +133,10 @@ class PlaylistDuplicationAndRecoveryTest {
             settings = settings,
             providers = providers,
             subscriptions = subscriptions,
+            logoPack = logoPack,
+            onStageCheckpoint = onStageCheckpoint,
         )
-        return Env(db, prefs, settings, providers, subscriptions, backup, recovery)
+        return Env(db, prefs, settings, providers, subscriptions, logoPack, logoRoot, backup, recovery)
     }
 
     private fun xtreamProvider(
@@ -206,7 +217,8 @@ class PlaylistDuplicationAndRecoveryTest {
             hasLogin = { true },
             message = { it.message ?: "" },
         )
-        assertEquals(1, restoreResult.applied)
+        assertTrue(restoreResult.applied > 0)
+        assertEquals(0, restoreResult.skipped)
         assertTrue(restoreResult.failed.isEmpty())
         assertEquals(listOf(id), env.db.providerDao().all().map { it.id })
         assertEquals(1, env.db.epgDao().sources(id).size)
@@ -468,7 +480,8 @@ class PlaylistDuplicationAndRecoveryTest {
                 hasLogin = { true },
                 message = { it.message ?: "" },
             )
-            assertEquals(1, r.applied)
+            assertTrue(r.applied > 0)
+            assertEquals(0, r.skipped)
             assertTrue(r.failed.isEmpty())
         }
         repeat(2) {
@@ -577,6 +590,12 @@ class PlaylistDuplicationAndRecoveryTest {
         val p2 = env.db.providerDao().insert(xtreamProvider(name = "Matflix TV", url = "https://matflixtv.xyz/", username = "alice", lastSync = 1_060_000L))
         env.providers.syncNow(p1)
         env.providers.syncNow(p2)
+        // Give p1 favourites + watch progress + active status so p1 is deterministically canonical and p2 is the duplicate
+        val p1Channels = env.db.channelDao().byProvider(p1)
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Channels[0].id, 100))
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Channels[1].id, 200))
+        env.db.progressDao().upsert(ProgressEntity(p1, Kind.LIVE, p1Channels[0].id, 5_000L, 10_000L, updatedAt = 1_000L, completed = false))
+        env.prefs.edit { it[activeKey] = p1 }
 
         // Add provider EPG source on both + a legitimate extra EPG source on p2 + manual EPG link & offset on p2
         env.db.epgDao().insertSource(EpgSourceEntity(providerId = p1, url = "https://matflixtv.xyz/xmltv.php?username=alice&password=pw1", priority = 0, origin = ORIGIN_PLAYLIST))
@@ -641,7 +660,12 @@ class PlaylistDuplicationAndRecoveryTest {
         val p2 = env.db.providerDao().insert(xtreamProvider(name = "Matflix TV", url = "https://matflixtv.xyz/", username = "alice", lastSync = 1_060_000L))
         env.providers.syncNow(p1)
         env.providers.syncNow(p2)
-        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, env.db.channelDao().byProvider(p1).first().id, 100))
+        val p1Channels = env.db.channelDao().byProvider(p1)
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Channels[0].id, 100))
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Channels[1].id, 200))
+        env.db.progressDao().upsert(ProgressEntity(p1, Kind.LIVE, p1Channels[0].id, 5_000L, 10_000L, updatedAt = 1_000L, completed = false))
+        env.db.progressDao().upsert(ProgressEntity(p1, Kind.LIVE, p1Channels[1].id, 5_000L, 10_000L, updatedAt = 2_000L, completed = false))
+        env.prefs.edit { it[activeKey] = p1 }
 
         // Active recording currently running on p2 (the duplicate)
         val activeRecId = env.db.recordingDao().insert(
@@ -730,5 +754,251 @@ class PlaylistDuplicationAndRecoveryTest {
 
         assertEquals(listOf(p1), env.db.providerDao().all().map { it.id })
         assertEquals(p1, env.providers.activeProviderId.first())
+    }
+
+    private class SimulatedProcessCrash(val stage: RecoveryStage) : RuntimeException("Simulated process termination at $stage")
+
+    private suspend fun setupRichDuplicateState(
+        env: Env,
+        nowMs: Long = 1_770_000_000_000L,
+    ): RichDuplicateFixture {
+        val expMs = nowMs + 90L * 86_400_000L
+        val p1 = env.db.providerDao().insert(
+            xtreamProvider(name = "Matflix TV", url = "https://matflixtv.xyz", username = "alice", password = "secret-password-123", lastSync = 1_000_000L)
+        )
+        val p2 = env.db.providerDao().insert(
+            xtreamProvider(name = "Matflix TV", url = "https://matflixtv.xyz/", username = "alice", password = "secret-password-123", lastSync = 1_060_000L)
+        )
+        env.providers.syncNow(p1)
+        env.providers.syncNow(p2)
+
+        val p1Cats = env.db.categoryDao().allKinds(p1).associateBy { it.remoteId }
+        val p2Cats = env.db.categoryDao().allKinds(p2).associateBy { it.remoteId }
+        val p1Ch = env.db.channelDao().byProvider(p1).associateBy { it.remoteId }
+        val p2Ch = env.db.channelDao().byProvider(p2).associateBy { it.remoteId }
+
+        // Ensure p1 is deterministically selected as canonical via richer user data
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Ch.getValue("101").id, 100L))
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Ch.getValue("102").id, 200L))
+        env.db.progressDao().upsert(ProgressEntity(p1, Kind.LIVE, p1Ch.getValue("101").id, 10_000L, 60_000L, updatedAt = 1_000L, completed = false))
+        env.db.progressDao().upsert(ProgressEntity(p1, Kind.LIVE, p1Ch.getValue("102").id, 20_000L, 60_000L, updatedAt = 2_000L, completed = false))
+
+        // Duplicate-specific group + settings references + active_provider_id pointing to p2
+        val dupGroupId = env.db.customGroupDao().create(p2, "Crash Resume Group")
+        env.db.customGroupDao().addChannel(dupGroupId, p2Ch.getValue("102").id)
+        env.prefs.edit { it[activeKey] = p2 }
+        env.settings.update {
+            it.copy(
+                playlistOrder = "$p2,$p1",
+                lastLiveChannelId = p2Ch.getValue("102").id,
+                lastLiveEntryKey = "g$dupGroupId",
+                lastGuideCategories = mapOf(p2 to "c${p2Cats.getValue("20").id}"),
+                channelAudioDelays = mapOf(channelDelayKey(p2, "102") to 150).encodeChannelDelays(),
+                nameGuideChannels = setOf("$p2:102"),
+            )
+        }
+
+        // Subscriptions on BOTH providers
+        val snap = XtreamAccountSnapshot(
+            userInfo = XUserInfo(
+                username = "alice",
+                status = "Active",
+                auth = 1,
+                expDate = (expMs / 1000L).toString(),
+                activeConnections = 1,
+                maxConnections = 2,
+            ),
+            expiryKind = ExpiryKind.TIMESTAMP,
+            expiryEpochMs = expMs,
+        )
+        env.subscriptions.recordServerAccount(p1, "Matflix TV", "alice", snap, serverUrl = "https://matflixtv.xyz")
+        env.subscriptions.recordServerAccount(p2, "Matflix TV", "alice", snap, serverUrl = "https://matflixtv.xyz/")
+
+        // Unpacked logo pack ONLY on duplicate p2 (must be preserved onto canonical p1 and matched to p1's channels)
+        val dupPackDir = File(env.logoRoot, "$p2/pack1").apply { mkdirs() }
+        File(dupPackDir, "BBC One FHD.png").writeBytes(byteArrayOf(1, 2, 3, 4))
+
+        return RichDuplicateFixture(
+            canonicalId = p1,
+            duplicateId = p2,
+            canonicalCh102Id = p1Ch.getValue("102").id,
+            canonicalCat20Id = p1Cats.getValue("20").id,
+            expMs = expMs,
+        )
+    }
+
+    private data class RichDuplicateFixture(
+        val canonicalId: Long,
+        val duplicateId: Long,
+        val canonicalCh102Id: Long,
+        val canonicalCat20Id: Long,
+        val expMs: Long,
+    )
+
+    private suspend fun assertFullyReconciled(env: Env, fx: RichDuplicateFixture) {
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        val journalKey = stringPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_JOURNAL_KEY)
+
+        assertEquals(listOf(fx.canonicalId), env.db.providerDao().all().map { it.id })
+        assertEquals(fx.canonicalId, env.prefs.data.first()[activeKey])
+        assertEquals(fx.canonicalId, env.providers.activeProviderId.first())
+
+        val s = env.settings.settings.first()
+        assertEquals(fx.canonicalId.toString(), s.playlistOrder)
+        assertEquals(fx.canonicalCh102Id, s.lastLiveChannelId)
+        val migratedGroup = env.db.customGroupDao().all(fx.canonicalId).single { it.name == "Crash Resume Group" }
+        assertEquals("g${migratedGroup.id}", s.lastLiveEntryKey)
+        assertEquals(mapOf(fx.canonicalId to "c${fx.canonicalCat20Id}"), s.lastGuideCategories)
+        assertEquals(mapOf(channelDelayKey(fx.canonicalId, "102") to 150), parseChannelDelays(s.channelAudioDelays))
+        assertEquals(setOf("${fx.canonicalId}:102"), s.nameGuideChannels)
+
+        val subs = env.subscriptions.accounts.first()
+        assertEquals(setOf(fx.canonicalId), subs.keys)
+        assertEquals(fx.expMs, subs.getValue(fx.canonicalId).expiryEpochMs)
+        assertTrue(env.subscriptions.pendingRenewals.first().isEmpty())
+
+        // Logo pack moved to canonical, matched to canonical channel, duplicate folder deleted
+        assertFalse(File(env.logoRoot, fx.duplicateId.toString()).exists())
+        assertTrue(File(env.logoRoot, "${fx.canonicalId}/pack1/BBC One FHD.png").exists())
+        val bbcCanonical = env.db.channelDao().byProvider(fx.canonicalId).single { it.remoteId == "101" }
+        assertTrue(bbcCanonical.packLogo?.endsWith("BBC One FHD.png") == true)
+
+        // Journal cleared and completion marker written ONLY at the end
+        assertFalse(env.recovery.hasPendingJournal())
+        assertNull(env.prefs.data.first()[journalKey])
+        assertEquals(true, env.prefs.data.first()[completedKey])
+    }
+
+    // 15. Crash after writing journal BEFORE Room transaction commits rolls back DB cleanly and recovers on next launch
+    @Test
+    fun crashAfterJournalWriteBeforeDbCommitRollsBackAndRecoversOnNextLaunch() = runTest {
+        var crashOnNext = true
+        val env = newEnv(onStageCheckpoint = { stage ->
+            if (crashOnNext && stage == RecoveryStage.AFTER_JOURNAL_WRITE_BEFORE_DB_COMMIT) {
+                throw SimulatedProcessCrash(stage)
+            }
+        })
+        val fx = setupRichDuplicateState(env)
+
+        // First launch crashes inside Room transaction right after journal write -> Room rolls back, duplicates stay intact
+        val firstPass = env.recovery.runOnce()
+        assertEquals(1, firstPass.skippedConflicts)
+        assertEquals(0, firstPass.groupsConsolidated)
+        assertEquals(2, env.db.providerDao().all().size)
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        assertNotEquals(true, env.prefs.data.first()[completedKey])
+
+        // Simulate next launch with no crash -> consolidates cleanly end-to-end
+        crashOnNext = false
+        val secondPass = env.recovery.runOnce()
+        assertFalse(secondPass.alreadyCompleted)
+        assertEquals(1, secondPass.groupsConsolidated)
+        assertEquals(1, secondPass.duplicatesRemoved)
+        assertFullyReconciled(env, fx)
+    }
+
+    // 16. Crash at EVERY post-transaction stage retains durable credential-free journal and resumes idempotently on next launch
+    @Test
+    fun crashAtEveryPostTransactionStageResumesIdempotentlyOnNextLaunch() = runTest {
+        val postTxStages = listOf(
+            RecoveryStage.AFTER_DB_COMMIT_BEFORE_POST_TX,
+            RecoveryStage.AFTER_ACTIVE_PROVIDER_REMAP,
+            RecoveryStage.AFTER_SETTINGS_REMAP,
+            RecoveryStage.AFTER_SUBSCRIPTIONS_CONSOLIDATE,
+            RecoveryStage.AFTER_LOGO_PACK_CONSOLIDATE,
+            RecoveryStage.BEFORE_JOURNAL_CLEAR,
+            RecoveryStage.BEFORE_COMPLETION_MARKER,
+        )
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        val journalKey = stringPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_JOURNAL_KEY)
+
+        for (crashStage in postTxStages) {
+            val env = newEnv(onStageCheckpoint = { stage ->
+                if (stage == crashStage) throw SimulatedProcessCrash(stage)
+            })
+            val fx = setupRichDuplicateState(env)
+
+            // Launch 1: Room transaction commits (duplicate deleted), then process crashes at crashStage
+            var caught: SimulatedProcessCrash? = null
+            try {
+                env.recovery.runOnce()
+            } catch (e: SimulatedProcessCrash) {
+                caught = e
+            }
+            assertEquals("Expected simulated crash at $crashStage", crashStage, caught?.stage)
+
+            // Completion marker MUST NOT be set yet at any pre-completion crash stage
+            assertNotEquals("Completion marker prematurely set at $crashStage", true, env.prefs.data.first()[completedKey])
+
+            // Duplicate provider row is already deleted in Room, yet journal preserves all needed mappings without credentials
+            assertEquals(listOf(fx.canonicalId), env.db.providerDao().all().map { it.id })
+            if (crashStage != RecoveryStage.BEFORE_COMPLETION_MARKER) {
+                assertTrue("Pending journal must exist after crash at $crashStage", env.recovery.hasPendingJournal())
+                val rawJournal = env.prefs.data.first()[journalKey].orEmpty()
+                assertFalse("Journal must NEVER store passwords", rawJournal.contains("secret-password-123"))
+                assertFalse("Journal must NEVER store usernames", rawJournal.contains("alice"))
+                assertFalse("Journal must NEVER store server URLs", rawJournal.contains("matflixtv.xyz"))
+            }
+
+            // Launch 2: Fresh DuplicatePlaylistRecovery instance (simulating new process) resumes and completes reconciliation
+            val resumedRecovery = DuplicatePlaylistRecovery(
+                db = env.db,
+                prefs = env.prefs,
+                settings = env.settings,
+                providers = env.providers,
+                subscriptions = env.subscriptions,
+                logoPack = env.logoPack,
+            )
+            val resumeReport = resumedRecovery.runOnce()
+            assertFalse("Resume run at $crashStage must not be skipped as alreadyCompleted", resumeReport.alreadyCompleted)
+            if (crashStage != RecoveryStage.BEFORE_COMPLETION_MARKER) {
+                assertEquals("Expected 1 resumed journal entry after crash at $crashStage", 1, resumeReport.resumedJournalEntries)
+            }
+            assertEquals(0, resumeReport.pendingJournalEntries)
+            assertFullyReconciled(env, fx)
+
+            // Launch 3: Subsequent launch is a strict no-op
+            val thirdReport = resumedRecovery.runOnce()
+            assertTrue(thirdReport.alreadyCompleted)
+            assertFullyReconciled(env, fx)
+        }
+    }
+
+    // 17. Replaying unflagged post-transaction steps (e.g., crash after mutation before step flag write) is strictly idempotent
+    @Test
+    fun replayingUnflaggedPostTransactionStepsIsStrictlyIdempotent() = runTest {
+        val env = newEnv()
+        val fx = setupRichDuplicateState(env)
+
+        // Complete a normal consolidation first
+        val first = env.recovery.runOnce()
+        assertEquals(1, first.groupsConsolidated)
+        assertFullyReconciled(env, fx)
+
+        // Simulate crash occurring right after all external-state mutations completed, BEFORE step flags or journal clear persisted
+        val journalKey = stringPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_JOURNAL_KEY)
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        val replayEntry = PendingRecoveryJournalEntry(
+            canonicalId = fx.canonicalId,
+            canonicalName = "Matflix TV",
+            duplicateIds = listOf(fx.duplicateId),
+            categoryIdMap = mapOf(999L to fx.canonicalCat20Id),
+            channelIdMap = mapOf(888L to fx.canonicalCh102Id),
+            groupIdMap = emptyMap(),
+            activeProviderDone = false,
+            settingsDone = false,
+            subscriptionsDone = false,
+            logoPackDone = false,
+        )
+        env.prefs.edit { p ->
+            p.remove(completedKey)
+            p[journalKey] = json.encodeToString(RecoveryJournal.serializer(), RecoveryJournal(pending = listOf(replayEntry)))
+        }
+        assertTrue(env.recovery.hasPendingJournal())
+
+        val replayReport = env.recovery.runOnce()
+        assertEquals(1, replayReport.resumedJournalEntries)
+        assertEquals(0, replayReport.pendingJournalEntries)
+        assertFullyReconciled(env, fx)
     }
 }

@@ -39,6 +39,13 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
     private suspend fun refresh(queued: Long): Result {
         val c = (applicationContext as IptvApp).container
         c.awaitStartupMaintenance()
+        if (c.duplicatePlaylistRecovery.hasPendingJournal()) {
+            runCatching { c.duplicatePlaylistRecovery.runOnce() }
+            if (c.duplicatePlaylistRecovery.hasPendingJournal()) {
+                Log.w(EpgImporter.TAG, "EPG refresh deferred: duplicate playlist recovery journal still pending")
+                return Result.retry()
+            }
+        }
         val settings = c.settings.settings.first()
         val days = settings.epgDaysToKeep to settings.epgPastDays
         val sameDays = lastDays == days

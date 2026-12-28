@@ -143,24 +143,30 @@ class LogoPackRepository(private val db: AppDatabase, private val dir: File, pri
     /** Preserves [duplicateId]'s unpacked logo pack on [canonicalId] when [canonicalId] has none, then cleans up [duplicateId]'s folder. */
     suspend fun consolidateProvider(canonicalId: Long, duplicateId: Long) {
         if (canonicalId == duplicateId) return
-        val moved = lock.withLock {
+        val hasCanonicalPack = lock.withLock {
             withContext(Dispatchers.IO) {
                 val dupFolder = current(duplicateId)
                 val canonFolder = current(canonicalId)
-                var copiedToCanonical = false
-                if (canonFolder == null && dupFolder != null && dupFolder.exists()) {
+                var canonicalNowPresent = canonFolder != null && canonFolder.exists()
+                if (!canonicalNowPresent && dupFolder != null && dupFolder.exists()) {
                     val dest = File(providerDir(canonicalId), dupFolder.name)
-                    if (dest.parentFile?.mkdirs() == true || dest.parentFile?.exists() == true) {
-                        copiedToCanonical = dupFolder.renameTo(dest) || runCatching {
-                            dupFolder.copyRecursively(dest, overwrite = true)
-                        }.getOrDefault(false)
+                    if (dest.parentFile?.mkdirs() != true && dest.parentFile?.exists() != true) {
+                        throw IOException("Could not create logo pack directory for provider $canonicalId")
                     }
+                    val moved = dupFolder.renameTo(dest) || runCatching {
+                        dupFolder.copyRecursively(dest, overwrite = true)
+                    }.getOrDefault(false)
+                    if (!moved) {
+                        throw IOException("Could not consolidate logo pack from provider $duplicateId to $canonicalId")
+                    }
+                    canonicalNowPresent = true
                 }
                 providerDir(duplicateId).deleteRecursively()
-                copiedToCanonical
+                canonicalNowPresent
             }
         }
-        if (moved) {
+        // Always rematch when canonical has a pack so a crash between folder move and rematch recovers idempotently.
+        if (hasCanonicalPack) {
             rematch(canonicalId)
         }
     }

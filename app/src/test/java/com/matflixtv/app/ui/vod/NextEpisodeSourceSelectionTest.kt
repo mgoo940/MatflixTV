@@ -14,7 +14,7 @@ class NextEpisodeSourceSelectionTest {
         VodItem(id, Kind.SERIES, "r$id", name, null, 2024, null, null, null, providerId)
 
     private fun ep(remoteId: String, url: String) =
-        Episode(remoteId, season = 1, number = 2, title = "Episode 2", plot = null, durationSec = 2700, image = null, streamUrl = url)
+        Episode(remoteId, season = 1, number = 2, title = "Episode 2", plot = null, thumb = null, durationSecs = 2700, streamUrl = url)
 
     @Test
     fun preservesStremioSourceWhenNextEpisodeIsAvailableOnSameStremioAccount() {
