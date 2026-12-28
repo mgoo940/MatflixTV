@@ -95,6 +95,7 @@ abstract class CategoryDao {
     @Query("SELECT * FROM category WHERE id = :id") abstract suspend fun get(id: Long): CategoryEntity?
     @Query("UPDATE category SET customName = :name WHERE id = :id") abstract suspend fun setCustomName(id: Long, name: String?)
     @Query("UPDATE category SET parentalLock = :on WHERE id = :id") abstract suspend fun setParentalLock(id: Long, on: Boolean)
+    @Insert abstract suspend fun insertOne(c: CategoryEntity): Long
     @Upsert abstract suspend fun upsert(list: List<CategoryEntity>)
     @Update abstract suspend fun update(c: CategoryEntity)
     @Update abstract suspend fun update(list: List<CategoryEntity>)
@@ -249,6 +250,7 @@ abstract class ChannelDao {
     @Query("SELECT * FROM channel WHERE providerId = :providerId AND streamUrl = :url LIMIT 1")
     abstract suspend fun byStreamUrl(providerId: Long, url: String): ChannelEntity?
 
+    @Insert abstract suspend fun insertOne(c: ChannelEntity): Long
     @Upsert abstract suspend fun upsert(list: List<ChannelEntity>)
     /** Provider columns only, so a sync never writes back a stale copy of the user's own columns. */
     @Update(entity = ChannelEntity::class) abstract suspend fun updateFromProvider(list: List<ChannelFromProvider>)
@@ -384,6 +386,8 @@ abstract class MovieDao {
     abstract suspend fun counts(providerId: Long): List<CategoryCount>
     @Query("SELECT categoryId, count(*) AS n FROM movie WHERE providerId = :providerId GROUP BY categoryId")
     abstract fun observeCounts(providerId: Long): Flow<List<CategoryCount>>
+    @Insert abstract suspend fun insertOne(m: MovieEntity): Long
+    @Update abstract suspend fun update(m: MovieEntity)
     @Upsert abstract suspend fun upsert(list: List<MovieEntity>)
 
     @Query("DELETE FROM movie WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
@@ -435,6 +439,8 @@ abstract class SeriesDao {
     abstract suspend fun counts(providerId: Long): List<CategoryCount>
     @Query("SELECT categoryId, count(*) AS n FROM series WHERE providerId = :providerId GROUP BY categoryId")
     abstract fun observeCounts(providerId: Long): Flow<List<CategoryCount>>
+    @Insert abstract suspend fun insertOne(s: SeriesEntity): Long
+    @Update abstract suspend fun update(s: SeriesEntity)
     @Upsert abstract suspend fun upsert(list: List<SeriesEntity>)
 
     @Query("SELECT * FROM episode WHERE seriesId = :seriesId ORDER BY season, number")
@@ -528,6 +534,8 @@ interface EpgDao {
     @Query("UPDATE epg_source SET offsetMinutes = :minutes WHERE providerId = :providerId") suspend fun setOffsetAll(providerId: Long, minutes: Int)
     @Query("UPDATE epg_source SET offsetMinutes = :minutes WHERE id = :id") suspend fun setOffset(id: Long, minutes: Int)
     @Query("UPDATE epg_source SET url = :url WHERE id = :id") suspend fun setUrl(id: Long, url: String)
+    @Query("UPDATE epg_source SET providerId = :providerId, priority = :priority WHERE id = :id")
+    suspend fun moveSource(id: Long, providerId: Long, priority: Int)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insertChannels(list: List<EpgChannelEntity>)
     @Query("DELETE FROM epg_channel WHERE sourceId = :sourceId") suspend fun deleteChannels(sourceId: Long)
@@ -541,6 +549,8 @@ interface EpgDao {
     suspend fun links(providerId: Long): List<EpgLinkEntity>
     @Query("SELECT * FROM epg_link WHERE channelId = :channelId") suspend fun link(channelId: Long): EpgLinkEntity?
     @Query("DELETE FROM epg_link WHERE channelId = :id") suspend fun deleteLink(id: Long)
+    @Query("DELETE FROM epg_link WHERE channelId IN (SELECT id FROM channel WHERE providerId = :providerId)")
+    suspend fun deleteLinksForProvider(providerId: Long)
     @Query("DELETE FROM epg_link WHERE manual = 1 AND channelId IN (SELECT id FROM channel WHERE providerId = :providerId)")
     suspend fun deleteManualLinks(providerId: Long)
     /** What the guides call the channels [providerId]'s are linked to. */
@@ -574,6 +584,8 @@ interface RuleDao {
     @Insert suspend fun insertHideRule(r: HideRuleEntity): Long
     @Query("SELECT * FROM hide_rule WHERE providerId = :providerId AND kind = :kind")
     suspend fun hideRules(providerId: Long, kind: Kind): List<HideRuleEntity>
+    @Query("SELECT * FROM hide_rule WHERE providerId = :providerId")
+    suspend fun allHideRules(providerId: Long): List<HideRuleEntity>
 }
 
 @Dao
@@ -606,6 +618,7 @@ abstract class FavouriteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) abstract suspend fun add(f: FavouriteEntity)
     @Insert(onConflict = OnConflictStrategy.REPLACE) abstract suspend fun addAll(f: List<FavouriteEntity>)
     @Query("DELETE FROM favourite WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
+    @Query("SELECT * FROM favourite WHERE providerId = :providerId") abstract suspend fun allForProvider(providerId: Long): List<FavouriteEntity>
     @Query("SELECT * FROM favourite WHERE providerId = :providerId AND kind = :kind ORDER BY sortOrder, addedAt DESC")
     abstract suspend fun list(providerId: Long, kind: Kind): List<FavouriteEntity>
     @Query("SELECT * FROM favourite WHERE providerId = :providerId AND kind = :kind ORDER BY sortOrder, addedAt DESC")
@@ -650,6 +663,8 @@ abstract class CustomGroupDao {
     @Query("DELETE FROM custom_group WHERE id = :id") abstract suspend fun delete(id: Long)
     @Query("DELETE FROM custom_group WHERE providerId = :p") abstract suspend fun deleteForProvider(p: Long)
     @Query("SELECT * FROM custom_group WHERE providerId = :providerId ORDER BY sortOrder, name")
+    abstract suspend fun all(providerId: Long): List<CustomGroupEntity>
+    @Query("SELECT * FROM custom_group WHERE providerId = :providerId ORDER BY sortOrder, name")
     abstract fun observe(providerId: Long): Flow<List<CustomGroupEntity>>
     /** #132: [providerId]'s groups and those of every other playlist in use. */
     @Query("SELECT g.* FROM custom_group g JOIN provider p ON p.id = g.providerId WHERE g.providerId = :providerId OR p.enabled = 1 ORDER BY g.sortOrder, g.name")
@@ -691,6 +706,8 @@ abstract class CustomGroupDao {
     @Query("SELECT ch.remoteId FROM channel ch JOIN custom_group_channel gc ON gc.channelId = ch.id WHERE gc.groupId = :groupId ORDER BY gc.sortOrder")
     abstract suspend fun memberRemoteIds(groupId: Long): List<String>
 
+    @Query("SELECT * FROM custom_group_channel WHERE groupId = :groupId ORDER BY sortOrder")
+    abstract suspend fun members(groupId: Long): List<CustomGroupChannelEntity>
     @Query("SELECT groupId FROM custom_group_channel WHERE channelId = :channelId") abstract suspend fun groupsOf(channelId: Long): List<Long>
 }
 
@@ -714,6 +731,7 @@ abstract class RecentDao {
     protected abstract suspend fun trim(providerId: Long, cap: Int)
 
     @Query("SELECT * FROM recent_channel WHERE providerId = :providerId") abstract suspend fun all(providerId: Long): List<RecentChannelEntity>
+    @Query("DELETE FROM recent_channel WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
 
     /** Records a watch; a re-watch moves the channel to the front, and only the newest [RECENT_CAP] are kept. */
     @Transaction
@@ -739,6 +757,8 @@ data class SeriesFromProvider(val id: Long, val name: String, val poster: String
 @Dao
 abstract class ReminderDao {
     @Query("SELECT * FROM reminder") abstract fun observeAll(): Flow<List<ReminderEntity>>
+    @Query("SELECT * FROM reminder WHERE channelId IN (SELECT id FROM channel WHERE providerId = :providerId)")
+    abstract suspend fun byProvider(providerId: Long): List<ReminderEntity>
     @Insert abstract suspend fun insert(r: ReminderEntity)
     @Query("DELETE FROM reminder WHERE channelId = :channelId AND programmeStart = :start") abstract suspend fun delete(channelId: Long, start: Long)
     @Delete abstract suspend fun delete(rows: List<ReminderEntity>)

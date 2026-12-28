@@ -63,6 +63,8 @@ interface RecordingDao {
     @Query("SELECT * FROM recording WHERE status IN (:s) AND serverId IS NULL") suspend fun withStatus(vararg s: RecStatus): List<RecordingEntity>
     @Query("SELECT * FROM recording WHERE providerId = :providerId AND serverId IS NOT NULL") suspend fun serverRows(providerId: Long): List<RecordingEntity>
     @Query("DELETE FROM recording WHERE serverId IS NOT NULL AND providerId NOT IN (SELECT id FROM provider)") suspend fun dropOrphanServerRows()
+    @Query("SELECT * FROM recording WHERE providerId = :providerId") suspend fun byProvider(providerId: Long): List<RecordingEntity>
+    @Query("SELECT COUNT(*) FROM recording WHERE providerId = :providerId") suspend fun countForProvider(providerId: Long): Int
     @Query("SELECT * FROM recording WHERE channelId = :channelId AND status IN (:statuses) ORDER BY scheduledStart")
     suspend fun onChannel(channelId: Long, statuses: List<RecStatus>): List<RecordingEntity>
     @Query("UPDATE recording SET positionMs = :ms WHERE id = :id") suspend fun setPosition(id: Long, ms: Long)

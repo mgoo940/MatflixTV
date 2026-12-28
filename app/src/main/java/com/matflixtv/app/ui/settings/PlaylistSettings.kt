@@ -114,8 +114,7 @@ fun PlaylistPage(
         // Media servers say "media server" where playlists say "playlist" (user, 15 Dec).
         SwitchRow(stringResource(if (plex) R.string.set_a_use_server else R.string.set_a_use_playlist), stringResource(when { !p.enabled -> if (plex) R.string.set_a_use_server_off else R.string.set_a_use_playlist_off; activeId == id -> if (plex) R.string.set_a_use_server_on else R.string.set_a_use_playlist_on; else -> R.string.set_a_use_playlist_listed }),
             p.enabled) { on ->
-            if (on || activeId != id) vm.setEnabled(id, on)
-            else providers.filter { it.id != id && it.enabled }.minByOrNull { it.type.mediaServer }?.let { vm.setEnabled(id, false); onUse(it.id) }
+            vm.setEnabled(id, on) { nextActive -> onUse(nextActive) }
         }
         if (p.type == com.matflixtv.app.data.db.ProviderType.XTREAM) AccountRow(vm, p)
         // #176: the playlists' order in Settings, the categories list and All/Search.

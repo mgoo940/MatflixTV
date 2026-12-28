@@ -513,7 +513,7 @@ class MainActivity : ComponentActivity() {
                         Screen.Loading -> Unit
                         is Screen.Setup -> Box(Modifier.sportsBackground()) { ProviderFormScreen(app, settingsVm, top.editId) }
                         is Screen.Settings -> SettingsScreen(settingsVm, onAddPlaylist = app::addPlaylist, onEditPlaylist = app::editPlaylist,
-                            onDeletePlaylist = app::deletePlaylist, onUsePlaylist = { live.resetForPlaylistSwitch(); app.usePlaylist(it) }, initialGroup = top.group)
+                            onDeletePlaylist = app::deletePlaylist, onUsePlaylist = { id -> live.resetForPlaylistSwitch(id); app.usePlaylist(id) }, initialGroup = top.group)
                         Screen.Live, Screen.Vod -> if (themeId == ThemeId.GAMESTATION) {
                             XmbScreen(live, vod, full, app::open, app::openSettings, menuFocus, { menuFocused = it }, searchVm, searchChannel, app::playRecording)
                         } else if (top == Screen.Live) when (themeId) {

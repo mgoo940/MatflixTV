@@ -236,7 +236,14 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         java.util.Collections.swap(ids, i, j)
         update { it.copy(playlistOrder = ids.joinToString(",")) }
     }
-    fun setEnabled(id: Long, on: Boolean) { viewModelScope.launch { c.db.providerDao().setEnabled(id, on) } }
+    fun setEnabled(id: Long, on: Boolean, onActiveSwitched: (Long) -> Unit = {}) {
+        viewModelScope.launch {
+            val res = c.providerRepository.setEnabled(id, on)
+            if (res.switchedActive && res.activeProviderId != null) {
+                onActiveSwitched(res.activeProviderId)
+            }
+        }
+    }
 
     fun updatePlaylist(id: Long, forceAfterCurrent: Boolean = false) {
         if (!updating.add(id)) {
@@ -539,12 +546,27 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Already on this box with a login: restore keeps that login instead of asking again. */
-    fun hasSavedLogin(p: BPlaylist) = providers.value.any {
-        it.type.name == p.type && when (it.type) {
-            com.matflixtv.app.data.db.ProviderType.XTREAM, com.matflixtv.app.data.db.ProviderType.STALKER -> it.url == p.url && !it.username.isNullOrBlank()
-            com.matflixtv.app.data.db.ProviderType.M3U -> com.matflixtv.app.data.security.m3uBackupUrl(it.url) == p.url // same playlist, login in its address
-            com.matflixtv.app.data.db.ProviderType.DISPATCHARR -> it.url == p.url // the key is optional
-            com.matflixtv.app.data.db.ProviderType.PLEX, com.matflixtv.app.data.db.ProviderType.JELLYFIN, com.matflixtv.app.data.db.ProviderType.STREMIO, com.matflixtv.app.data.db.ProviderType.EMBY, com.matflixtv.app.data.db.ProviderType.SMB -> it.url == p.url && !it.password.isNullOrBlank()
+    fun hasSavedLogin(p: BPlaylist): Boolean {
+        val normalizedTarget = if (p.type == com.matflixtv.app.data.db.ProviderType.XTREAM.name) {
+            com.matflixtv.app.data.repo.normalizeXtreamServerUrl(p.url)
+        } else null
+        val targetUser = p.username?.trim()?.takeIf { it.isNotEmpty() }
+        return providers.value.any {
+            it.type.name == p.type && when (it.type) {
+                com.matflixtv.app.data.db.ProviderType.XTREAM -> {
+                    val sameUrl = if (normalizedTarget != null) {
+                        com.matflixtv.app.data.repo.normalizeXtreamServerUrl(it.url) == normalizedTarget
+                    } else {
+                        it.url == p.url
+                    }
+                    val savedUser = it.username?.trim().orEmpty()
+                    sameUrl && savedUser.isNotEmpty() && (targetUser == null || savedUser == targetUser)
+                }
+                com.matflixtv.app.data.db.ProviderType.STALKER -> it.url == p.url && !it.username.isNullOrBlank()
+                com.matflixtv.app.data.db.ProviderType.M3U -> com.matflixtv.app.data.security.m3uBackupUrl(it.url) == p.url // same playlist, login in its address
+                com.matflixtv.app.data.db.ProviderType.DISPATCHARR -> it.url == p.url // the key is optional
+                com.matflixtv.app.data.db.ProviderType.PLEX, com.matflixtv.app.data.db.ProviderType.JELLYFIN, com.matflixtv.app.data.db.ProviderType.STREMIO, com.matflixtv.app.data.db.ProviderType.EMBY, com.matflixtv.app.data.db.ProviderType.SMB -> it.url == p.url && !it.password.isNullOrBlank()
+            }
         }
     }
 

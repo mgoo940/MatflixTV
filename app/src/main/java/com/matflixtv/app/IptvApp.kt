@@ -25,11 +25,21 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
         super.onCreate()
         com.matflixtv.app.data.support.CrashReport.install(this)
         container = AppContainer(this)
-        // Once per old playlist: encrypt its login and take it out of saved links (no-op afterwards).
+        // Once per old playlist: encrypt logins, consolidate duplicate Xtream playlists, and repair active provider before background sync.
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             com.matflixtv.app.data.support.LogCollector.start(this@IptvApp)
-            runCatching { container.settings.migratePosterSourceDefaultV132() }
-                .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
+            try {
+                runCatching { container.settings.migratePosterSourceDefaultV132() }
+                    .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
+                runCatching { container.providerRepository.sealOldRows() }
+                    .onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
+                runCatching { container.duplicatePlaylistRecovery.runOnce() }
+                    .onFailure { android.util.Log.e("MatflixApp", "Duplicate playlist recovery failed", it) }
+                runCatching { container.providerRepository.repairActiveProviderIfNeeded() }
+                    .onFailure { android.util.Log.w("MatflixApp", "Active provider repair failed", it) }
+            } finally {
+                container.markStartupMaintenanceComplete()
+            }
             container.sync.start()
             container.search // created here, not lazily on the main thread (it registers a Room observer)
             runCatching {
@@ -37,7 +47,6 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
                     container.betterPosters
                 }
             }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
-            runCatching { container.providerRepository.sealOldRows() }.onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
             // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
             runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }
                 .onFailure { android.util.Log.e("MatflixApp", "Setting recording alarms failed", it) }

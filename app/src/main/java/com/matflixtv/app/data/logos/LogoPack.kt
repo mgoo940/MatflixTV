@@ -140,5 +140,30 @@ class LogoPackRepository(private val db: AppDatabase, private val dir: File, pri
         withContext(Dispatchers.IO) { providerDir(providerId).deleteRecursively() }
     }
 
+    /** Preserves [duplicateId]'s unpacked logo pack on [canonicalId] when [canonicalId] has none, then cleans up [duplicateId]'s folder. */
+    suspend fun consolidateProvider(canonicalId: Long, duplicateId: Long) {
+        if (canonicalId == duplicateId) return
+        val moved = lock.withLock {
+            withContext(Dispatchers.IO) {
+                val dupFolder = current(duplicateId)
+                val canonFolder = current(canonicalId)
+                var copiedToCanonical = false
+                if (canonFolder == null && dupFolder != null && dupFolder.exists()) {
+                    val dest = File(providerDir(canonicalId), dupFolder.name)
+                    if (dest.parentFile?.mkdirs() == true || dest.parentFile?.exists() == true) {
+                        copiedToCanonical = dupFolder.renameTo(dest) || runCatching {
+                            dupFolder.copyRecursively(dest, overwrite = true)
+                        }.getOrDefault(false)
+                    }
+                }
+                providerDir(duplicateId).deleteRecursively()
+                copiedToCanonical
+            }
+        }
+        if (moved) {
+            rematch(canonicalId)
+        }
+    }
+
     fun observeCount(providerId: Long): Flow<Int> = db.channelDao().observePackCount(providerId)
 }

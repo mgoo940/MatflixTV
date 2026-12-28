@@ -13,6 +13,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.matflixtv.app.IptvApp
 import com.matflixtv.app.data.db.ProviderEntity
+import com.matflixtv.app.data.repo.xtreamAccountKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
@@ -81,6 +82,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
 
     private suspend fun work(): Result {
         val c = (applicationContext as IptvApp).container
+        c.awaitStartupMaintenance()
         val isLaunch = inputData.getBoolean(KEY_ON_LAUNCH, false)
         val s = c.settings.settings.first()
         val nowMs = System.currentTimeMillis()
@@ -189,14 +191,19 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             nowMs: Long,
             isSyncing: (Long) -> Boolean,
             isAuthInvalidated: (ProviderEntity) -> Boolean = { false },
-        ): List<SyncCandidate> = providers.mapNotNull { p ->
-            if (!p.enabled || isSyncing(p.id) || isAuthInvalidated(p)) return@mapNotNull null
-            val forceOnLaunch = shouldForceMediaServerSyncOnLaunch(p.type.mediaServer, isLaunch, mediaServerUpdateOnStart)
-            // 30 min early still counts: the periodic run may start a little before the period is up.
-            val intervalHours = (if (p.type.mediaServer) serverUpdateHours else playlistUpdateHours).coerceAtLeast(1)
-            val maxAge = intervalHours.hours - 30.minutes
-            val isStale = p.lastSync == null || (nowMs - p.lastSync) >= maxAge.inWholeMilliseconds
-            if (forceOnLaunch || isStale) SyncCandidate(p, forceOnLaunch, maxAge) else null
+        ): List<SyncCandidate> {
+            val seenXtream = HashSet<com.matflixtv.app.data.repo.XtreamAccountKey>()
+            return providers.mapNotNull { p ->
+                if (!p.enabled || isSyncing(p.id) || isAuthInvalidated(p)) return@mapNotNull null
+                val xtreamKey = p.xtreamAccountKey()
+                if (xtreamKey != null && !seenXtream.add(xtreamKey)) return@mapNotNull null
+                val forceOnLaunch = shouldForceMediaServerSyncOnLaunch(p.type.mediaServer, isLaunch, mediaServerUpdateOnStart)
+                // 30 min early still counts: the periodic run may start a little before the period is up.
+                val intervalHours = (if (p.type.mediaServer) serverUpdateHours else playlistUpdateHours).coerceAtLeast(1)
+                val maxAge = intervalHours.hours - 30.minutes
+                val isStale = p.lastSync == null || (nowMs - p.lastSync) >= maxAge.inWholeMilliseconds
+                if (forceOnLaunch || isStale) SyncCandidate(p, forceOnLaunch, maxAge) else null
+            }
         }
 
         /** UPDATE keeps the period's timing but applies a changed interval. */

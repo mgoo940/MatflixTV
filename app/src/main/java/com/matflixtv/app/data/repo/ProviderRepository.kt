@@ -32,6 +32,49 @@ import com.matflixtv.app.data.source.PlaylistSource
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+
+/** Result of [ProviderRepository.addOrUpdate] indicating whether a new row was inserted or an existing Xtream account was reused. */
+data class AddProviderResult(
+    val id: Long,
+    val createdNew: Boolean,
+    val previous: ProviderEntity?,
+)
+
+/** Result of [ProviderRepository.setEnabled] indicating whether the state changed and whether the active playlist switched. */
+data class SetEnabledResult(
+    val changed: Boolean,
+    val activeProviderId: Long?,
+    val switchedActive: Boolean,
+)
+
+/**
+ * Pure, deterministic active playlist selection:
+ * - Prefers enabled IPTV playlists over enabled media servers, ordered by [playlistOrder].
+ * - Preserves [storedId] whenever it is a valid enabled IPTV playlist (or enabled media server when no enabled IPTV exists).
+ * - Never selects a disabled playlist while any enabled playlist exists.
+ */
+fun resolveActiveProviderId(
+    storedId: Long?,
+    providers: List<ProviderEntity>,
+    playlistOrder: String = "",
+): Long? {
+    if (providers.isEmpty()) return null
+    val ordered = providers.inPlaylistOrder(playlistOrder)
+    val enabled = ordered.filter { it.enabled }
+    val enabledIptv = enabled.filter { !it.type.mediaServer }
+    if (enabledIptv.isNotEmpty()) {
+        return storedId?.takeIf { id -> enabledIptv.any { it.id == id } } ?: enabledIptv.first().id
+    }
+    if (enabled.isNotEmpty()) {
+        return storedId?.takeIf { id -> enabled.any { it.id == id } } ?: enabled.first().id
+    }
+    val allIptv = ordered.filter { !it.type.mediaServer }
+    val fallbackPool = allIptv.ifEmpty { ordered }
+    return storedId?.takeIf { id -> fallbackPool.any { it.id == id } } ?: fallbackPool.first().id
+}
+
 class ProviderRepository(
     private val db: AppDatabase,
     private val sync: CatalogueSync,
@@ -42,17 +85,49 @@ class ProviderRepository(
     private val afterSync: suspend (Long) -> Unit = {},
 ) {
     private val activeKey = longPreferencesKey("active_provider_id")
+    private val playlistOrderKey = androidx.datastore.preferences.core.stringPreferencesKey("playlist_order")
+    /** Serializes provider creation, edits, enable/disable, removal, and duplicate recovery so concurrent requests cannot race or duplicate. */
+    private val providerMutationLock = Mutex()
+
     /** #176: the same DataStore as Settings, so its playlist order is read here directly. */
-    private suspend fun playlistOrder() = prefs.data.first()[androidx.datastore.preferences.core.stringPreferencesKey("playlist_order")].orEmpty()
+    private suspend fun playlistOrder() = prefs.data.first()[playlistOrderKey].orEmpty()
+
+    /** Runs [block] exclusively against provider mutations (used by one-time duplicate recovery). */
+    internal suspend fun <T> withProviderMutationLock(block: suspend () -> T): T =
+        providerMutationLock.withLock { block() }
 
     /**
-     * A stored id whose playlist is gone (a crash between delete and the switch) reads as the first playlist left.
-     * A media server is active only when there is no IPTV playlist: 0.7.0's Movies rail switched to Plex, which emptied
-     * Live TV and moved the open-source guide sync onto it; this also repairs boxes left that way.
+     * Reactive active provider ID: reacts to stored preference changes, playlist order changes, and
+     * database provider changes (add/remove/enable/disable). Never selects a disabled playlist while
+     * another enabled playlist exists, and prefers IPTV playlists over media servers.
      */
-    val activeProviderId: Flow<Long?> = prefs.data.map { it[activeKey] }.distinctUntilChanged().map { id ->
-        val ids = db.providerDao().liveIds().ifEmpty { db.providerDao().ids() }
-        id?.takeIf { it in ids } ?: ids.firstOrNull()
+    val activeProviderId: Flow<Long?> = combine(
+        prefs.data.map { it[activeKey] to it[playlistOrderKey].orEmpty() }.distinctUntilChanged(),
+        db.providerDao().observeAll(),
+    ) { (storedId, order), providers ->
+        resolveActiveProviderId(storedId, providers, order)
+    }.distinctUntilChanged()
+
+    /**
+     * Persists a repaired `active_provider_id` in DataStore when the stored ID is missing, deleted,
+     * points to a disabled playlist while an enabled one exists, or points to a media server while
+     * an enabled IPTV playlist exists. Only writes when the stored value actually differs.
+     */
+    suspend fun repairActiveProviderIfNeeded(): Long? = providerMutationLock.withLock {
+        repairActiveProviderLocked()
+    }
+
+    private suspend fun repairActiveProviderLocked(): Long? {
+        val snap = prefs.data.first()
+        val storedId = snap[activeKey]
+        val order = snap[playlistOrderKey].orEmpty()
+        val resolved = resolveActiveProviderId(storedId, db.providerDao().all(), order)
+        if (resolved != storedId) {
+            prefs.edit {
+                if (resolved != null) it[activeKey] = resolved else it.remove(activeKey)
+            }
+        }
+        return resolved
     }
 
     /** [active], then the other playlists switched on with [k] loaded, by name: what All and Search cover. */
@@ -96,13 +171,59 @@ class ProviderRepository(
         } catch (e: CancellationException) { throw e } catch (e: Exception) { Log.w("ProviderRepository", "progress report failed: $e") }
     }
 
-    suspend fun setActive(id: Long) {
-        prefs.edit { it[activeKey] = id }
+    suspend fun setActive(id: Long) = providerMutationLock.withLock {
+        val p = db.providerDao().get(id) ?: return@withLock
+        if (!p.enabled) return@withLock
+        val current = prefs.data.first()[activeKey]
+        if (current != id) {
+            prefs.edit { it[activeKey] = id }
+        }
+    }
+
+    /**
+     * Atomically enables or disables [id] while keeping the active playlist valid.
+     *
+     * - Refuses to disable the last enabled IPTV playlist so the user is never left with no usable Live TV playlist.
+     * - Disabling a non-active playlist leaves the active playlist untouched.
+     * - Disabling the active playlist switches cleanly to another enabled IPTV playlist (falling back to an enabled
+     *   media server only if no other enabled IPTV playlist exists).
+     */
+    suspend fun setEnabled(id: Long, enabled: Boolean): SetEnabledResult = providerMutationLock.withLock {
+        val allBefore = db.providerDao().all()
+        val target = allBefore.firstOrNull { it.id == id }
+            ?: return@withLock SetEnabledResult(changed = false, activeProviderId = repairActiveProviderLocked(), switchedActive = false)
+        val snap = prefs.data.first()
+        val order = snap[playlistOrderKey].orEmpty()
+        val storedBefore = snap[activeKey]
+        val activeBefore = resolveActiveProviderId(storedBefore, allBefore, order)
+        if (target.enabled == enabled) {
+            if (activeBefore != storedBefore) {
+                prefs.edit { if (activeBefore != null) it[activeKey] = activeBefore else it.remove(activeKey) }
+            }
+            return@withLock SetEnabledResult(changed = false, activeProviderId = activeBefore, switchedActive = false)
+        }
+        if (!enabled && !target.type.mediaServer) {
+            val otherEnabledIptv = allBefore.any { it.id != id && !it.type.mediaServer && it.enabled }
+            if (!otherEnabledIptv) {
+                return@withLock SetEnabledResult(changed = false, activeProviderId = activeBefore, switchedActive = false)
+            }
+        }
+        db.providerDao().setEnabled(id, enabled)
+        val allAfter = allBefore.map { if (it.id == id) it.copy(enabled = enabled) else it }
+        val activeAfter = resolveActiveProviderId(activeBefore, allAfter, order)
+        if (activeAfter != storedBefore) {
+            prefs.edit { if (activeAfter != null) it[activeKey] = activeAfter else it.remove(activeKey) }
+        }
+        SetEnabledResult(
+            changed = true,
+            activeProviderId = activeAfter,
+            switchedActive = activeAfter != activeBefore,
+        )
     }
 
     /**
      * Deletes the provider and the rows that have no FK to it (programmes, favourites, progress);
-     * the cascade takes the rest. If it was active, the first remaining provider becomes active.
+     * the cascade takes the rest. If it was active, the first remaining enabled playlist becomes active.
      */
     /** Playlists being deleted (Settings shows a spinner; a second press does nothing). */
     val removing = kotlinx.coroutines.flow.MutableStateFlow<Set<Long>>(emptySet())
@@ -112,7 +233,7 @@ class ProviderRepository(
         removing.value = removing.value + id
         // #196: a running sync could hold the lock for 10 min, be stopped by Android and start again: cancel it instead of waiting.
         syncJobs[id]?.cancel()
-        try { lockFor(id).withLock { removeNow(id) } } finally { removing.value = removing.value - id } // after a running sync, not into it
+        try { lockFor(id).withLock { providerMutationLock.withLock { removeNow(id) } } } finally { removing.value = removing.value - id } // after a running sync, not into it
     }
 
     private suspend fun removeNow(id: Long) {
@@ -127,16 +248,24 @@ class ProviderRepository(
             db.seriesDao().deleteForProvider(id)
             db.providerDao().get(id)?.let { db.providerDao().delete(it) }
         }
-        // One that is switched on, a playlist before a media server (as switching the one in use off does).
-        val next = db.providerDao().all().let { all -> (all.filter { it.enabled }.minByOrNull { it.type.mediaServer } ?: all.firstOrNull())?.id }
-        prefs.edit { if (it[activeKey] == id) { if (next != null) it[activeKey] = next else it.remove(activeKey) } }
+        repairActiveProviderLocked()
+    }
+
+    /** Returns another existing provider matching [candidate]'s Xtream account identity, or `null` if unique/non-Xtream. */
+    suspend fun findXtreamDuplicate(candidate: ProviderEntity, excludingId: Long? = null): ProviderEntity? {
+        val key = candidate.xtreamAccountKey() ?: return null
+        return db.providerDao().all().firstOrNull { it.id != excludingId && it.xtreamAccountKey() == key }
     }
 
     /**
      * Saves edited URL/login/user agent; the catalogue is kept until the next sync. EPG sources the provider
      * itself supplied (Xtream's xmltv.php carries the login) move to the new URLs, keeping id, name and offset.
      */
-    suspend fun update(p: ProviderEntity) = db.withTransaction {
+    suspend fun update(p: ProviderEntity) = providerMutationLock.withLock {
+        updateLocked(p)
+    }
+
+    private suspend fun updateLocked(p: ProviderEntity) = db.withTransaction {
         val old = db.providerDao().get(p.id) ?: return@withTransaction
         db.providerDao().update(p)
         if (p.epgOverrideUrls.isNotEmpty()) return@withTransaction
@@ -165,7 +294,10 @@ class ProviderRepository(
     private fun segment(s: String) = "http://x/".toHttpUrl().newBuilder().addPathSegment(s).build().encodedPath.removePrefix("/")
 
     suspend fun addEpgSource(providerId: Long, url: String, name: String?) {
-        val priority = (db.epgDao().sources(providerId).maxOfOrNull { it.priority } ?: -1) + 1
+        val existing = db.epgDao().sources(providerId)
+        val norm = normalizeEpgUrl(url)
+        if (norm != null && existing.any { normalizeEpgUrl(it.url) == norm }) return
+        val priority = (existing.maxOfOrNull { it.priority } ?: -1) + 1
         db.epgDao().insertSource(EpgSourceEntity(providerId = providerId, url = url, priority = priority, name = name))
     }
 
@@ -185,12 +317,37 @@ class ProviderRepository(
 
     fun observeAll(): Flow<List<ProviderEntity>> = db.providerDao().observeAll()
 
-    /** Inserts the provider with its EPG sources and default name rules; becomes active if none is. */
-    suspend fun add(p: ProviderEntity): Long {
+    /**
+     * Inserts a new provider or, when an Xtream account with the same normalised server address and
+     * username already exists, updates and reuses that existing provider record in-place without
+     * creating a duplicate. Serialised via [providerMutationLock] so concurrent callers cannot race.
+     */
+    suspend fun addOrUpdate(p: ProviderEntity): AddProviderResult = providerMutationLock.withLock {
+        val key = p.xtreamAccountKey()
+        if (key != null) {
+            val existing = db.providerDao().all().firstOrNull { it.xtreamAccountKey() == key }
+            if (existing != null) {
+                Log.i("ProviderRepository", "Reusing existing Xtream provider id=${existing.id} (${key.safeLogLabel()}) instead of creating duplicate")
+                val merged = existing.copy(
+                    name = p.name.ifBlank { existing.name },
+                    url = p.url,
+                    username = p.username ?: existing.username,
+                    password = p.password ?: existing.password,
+                    userAgent = p.userAgent ?: existing.userAgent,
+                    streamFormat = p.streamFormat,
+                    epgOverrideUrls = p.epgOverrideUrls.ifEmpty { existing.epgOverrideUrls },
+                    contentOff = p.contentOff.ifEmpty { existing.contentOff },
+                    enabled = true,
+                )
+                updateLocked(merged)
+                repairActiveProviderLocked()
+                return@withLock AddProviderResult(id = existing.id, createdNew = false, previous = existing)
+            }
+        }
         val epgUrls = p.epgOverrideUrls.ifEmpty { sourceFor(p).epgUrls() }
         val id = db.withTransaction {
             val id = db.providerDao().insert(p.copy(id = 0))
-            epgUrls.forEachIndexed { i, url ->
+            epgUrls.distinctBy { normalizeEpgUrl(it) ?: it }.forEachIndexed { i, url ->
                 db.epgDao().insertSource(EpgSourceEntity(providerId = id, url = url, priority = i, offsetMinutes = 0))
             }
             db.ruleDao().insertNameRules(BuiltinRule.entries.mapIndexed { i, r ->
@@ -198,9 +355,12 @@ class ProviderRepository(
             })
             id
         }
-        if (prefs.data.first()[activeKey] == null) setActive(id)
-        return id
+        repairActiveProviderLocked()
+        AddProviderResult(id = id, createdNew = true, previous = null)
     }
+
+    /** Inserts the provider (or updates matching existing Xtream account) with its EPG sources and default name rules; becomes active if none is. */
+    suspend fun add(p: ProviderEntity): Long = addOrUpdate(p).id
 
     suspend fun syncIfStale(providerId: Long, maxAge: Duration = 24.hours): SyncResult? = withContext(Dispatchers.Default) {
         if (inFlight.containsKey(providerId)) {

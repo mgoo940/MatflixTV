@@ -48,6 +48,8 @@ interface RecordRuleDao {
     @Upsert suspend fun upsert(r: RecordRuleEntity): Long
     @Query("SELECT * FROM record_rule ORDER BY text COLLATE NOCASE") fun observe(): Flow<List<RecordRuleEntity>>
     @Query("SELECT * FROM record_rule ORDER BY id") suspend fun all(): List<RecordRuleEntity>
+    @Query("SELECT * FROM record_rule WHERE providerId = :providerId ORDER BY id") suspend fun byProvider(providerId: Long): List<RecordRuleEntity>
+    @Query("SELECT COUNT(*) FROM record_rule WHERE providerId = :providerId") suspend fun countForProvider(providerId: Long): Int
     @Query("DELETE FROM record_rule WHERE id = :id") suspend fun delete(id: Long)
     @Query("SELECT episode FROM record_seen WHERE ruleId = :ruleId") suspend fun seen(ruleId: Long): List<String>
     /** Nothing to remember once the rule is gone. */

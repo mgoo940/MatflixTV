@@ -152,6 +152,21 @@ class AppContainer(context: Context) {
     val logos: LogoRepository by lazy { LogoRepository(db, http, logoDir, tvCountry = { com.matflixtv.app.data.catalogue.tvCountry() }, chosen = { settings.settings.first().logoCountries }) }
     val logoPack: LogoPackRepository by lazy { LogoPackRepository(db, logoDir) }
     val settings: SettingsRepository by lazy { SettingsRepository(prefs) }
+    val duplicatePlaylistRecovery: com.matflixtv.app.data.repo.DuplicatePlaylistRecovery by lazy {
+        com.matflixtv.app.data.repo.DuplicatePlaylistRecovery(
+            db = db,
+            prefs = prefs,
+            settings = settings,
+            providers = providerRepository,
+            subscriptions = subscriptions,
+            logoPack = logoPack,
+        )
+    }
+
+    private val startupMaintenance = kotlinx.coroutines.CompletableDeferred<Unit>()
+    internal fun markStartupMaintenanceComplete() { startupMaintenance.complete(Unit) }
+    /** Suspends until one-time startup playlist sealing, duplicate recovery, and active-provider repair finish. */
+    suspend fun awaitStartupMaintenance() { startupMaintenance.await() }
     private val betterPostersLazy = lazy {
         com.matflixtv.app.data.addons.BetterPostersRepository(
             cacheDir = java.io.File(appContext.cacheDir, "better_posters"),

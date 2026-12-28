@@ -670,6 +670,86 @@ class SubscriptionRepository(
         }
     }
 
+    /**
+     * Consolidates cached subscription state when duplicate Xtream providers ([duplicateIds]) are merged
+     * into [canonicalId]. Preserves the freshest valid expiry/account record and already-shown reminder
+     * history, removes duplicate entries, and never synthesises false renewal or expiry notifications.
+     */
+    suspend fun consolidateProviders(
+        canonicalId: Long,
+        duplicateIds: List<Long>,
+        canonicalName: String,
+    ) {
+        val dupSet = duplicateIds.filter { it != canonicalId }.toSet()
+        if (dupSet.isEmpty()) return
+        dupSet.forEach { dupId ->
+            accountGenerations.remove(dupId)
+            expectedAccounts.remove(dupId)
+            synchronized(inFlightLock) {
+                inFlightChecks.remove(dupId)?.second?.cancel()
+            }
+            clearSessionDismissalsFor(dupId)
+            _recheckErrors.update { it - dupId }
+        }
+        val nowMs = now()
+        mutateStore { current ->
+            val involvedIds = listOf(canonicalId) + dupSet.sorted()
+            val candidateAccounts = involvedIds.mapNotNull { current.accounts[it] }
+            val chosenAccount = candidateAccounts
+                .maxWithOrNull(
+                    compareBy<CachedSubscription>(
+                        { it.expiryKind != ExpiryKind.UNKNOWN },
+                        { it.expiryEpochMs != null || it.expiryKind == ExpiryKind.NO_EXPIRY },
+                        { it.lastCheckedAtMs },
+                        { it.providerId == canonicalId },
+                    ),
+                )
+                ?.copy(providerId = canonicalId, playlistName = canonicalName)
+
+            val chosenExpiry = chosenAccount?.expiryEpochMs
+            val matchingHistories = involvedIds
+                .mapNotNull { current.reminderHistory[it] }
+                .filter { h -> chosenExpiry == null || h.expiryEpochMs == chosenExpiry }
+            val mergedHistory = if (matchingHistories.isNotEmpty()) {
+                val base = matchingHistories.firstOrNull { it.expiryEpochMs == chosenExpiry } ?: matchingHistories.first()
+                ReminderHistory(
+                    expiryEpochMs = base.expiryEpochMs,
+                    shownBuckets = matchingHistories.flatMapTo(LinkedHashSet()) { it.shownBuckets },
+                    username = chosenAccount?.username ?: base.username,
+                    serverKey = chosenAccount?.serverKey ?: base.serverKey,
+                )
+            } else {
+                current.reminderHistory[canonicalId]
+            }
+
+            val retainedPending = current.pendingRenewals[canonicalId]
+                ?.takeIf { isPendingRenewalValid(it, chosenAccount, nowMs) }
+                ?.copy(providerId = canonicalId, playlistName = canonicalName)
+
+            val retainedDelivered = current.deliveredRenewalKeys[canonicalId]
+                ?: dupSet.sorted().firstNotNullOfOrNull { current.deliveredRenewalKeys[it] }
+
+            var nextAccounts = current.accounts - dupSet
+            if (chosenAccount != null) nextAccounts = nextAccounts + (canonicalId to chosenAccount)
+
+            var nextHistory = current.reminderHistory - dupSet
+            if (mergedHistory != null) nextHistory = nextHistory + (canonicalId to mergedHistory)
+
+            var nextPending = current.pendingRenewals - dupSet - canonicalId
+            if (retainedPending != null) nextPending = nextPending + (canonicalId to retainedPending)
+
+            var nextDelivered = current.deliveredRenewalKeys - dupSet
+            if (retainedDelivered != null) nextDelivered = nextDelivered + (canonicalId to retainedDelivered)
+
+            current.copy(
+                accounts = nextAccounts,
+                reminderHistory = nextHistory,
+                pendingRenewals = nextPending,
+                deliveredRenewalKeys = nextDelivered,
+            )
+        }
+    }
+
     /** Removes cached subscription data and reminder history when a playlist is deleted. */
     suspend fun removeProvider(providerId: Long) {
         accountGenerations.remove(providerId)

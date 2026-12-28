@@ -244,6 +244,7 @@
     <string name="set_b_enter_mac_pairs">Enter the MAC address as six pairs, e.g. 00:1A:79:12:34:56</string>
     <string name="set_b_guide_loading"> The guide is loading in the background.</string>
     <string name="set_b_not_saved"> Your changes were not saved.</string>
+    <string name="set_b_duplicate_account">This account is already added as \"%1$s\". Edit that playlist instead.</string>
     <string name="set_b_login_failed">Login failed: %1$s</string>
     <string name="set_b_portal_login_failed">Portal login failed: %1$s</string>
     <string name="set_b_load_failed">Couldn\'t load the playlist: %1$s</string>

@@ -177,10 +177,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .collect { com.matflixtv.app.work.CatalogueSyncWorker.schedule(getApplication(), it) }
         }
         viewModelScope.launch {
+            c.awaitStartupMaintenance()
             // Off: still collapse a backlog of queued runs left by 0.5.1 and older.
             EpgRefreshWorker.runNow(getApplication(), automatic = true, backlogOnly = !c.settings.settings.first().epgUpdateOnStart)
         }
         viewModelScope.launch {
+            c.awaitStartupMaintenance()
             c.watchNext
             val link = homeCard.also { homeCard = null }
             val active = c.providerRepository.activeProviderId.first()
@@ -454,9 +456,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             lastSync = null, contentOff = contentOff,
         )
         startImport(FormState(busy = true, load = LoadState.of(), name = entity.name, m3u = type == ProviderType.M3U, matflix = isMatflixXtream || MatflixConfig.isMatflixServer(trimmed))) { show ->
-            var id: Long? = null
+            var addResult: com.matflixtv.app.data.repo.AddProviderResult? = null
             try {
-                id = withContext(NonCancellable) { c.providerRepository.add(entity) } // cancelled inside, it would be added with no id to undo
+                val res = withContext(NonCancellable) { c.providerRepository.addOrUpdate(entity) } // cancelled inside, it would be added with no id to undo
+                addResult = res
+                val id = res.id
                 var missing: String? = null
                 val r = try { c.providerRepository.syncNow(id, onStage = { s -> show { it.copy(load = it.load?.after(s, System.currentTimeMillis())) } }) }
                 catch (e: Exception) {
@@ -479,8 +483,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 show { it.copy(busy = false, load = null, result = r, countries = countries, providerId = id, notice = missing, stremioEligible = stremioEligible) }
                 if (countries.size < 2) chooseCountries(null)
             } catch (e: Exception) {
-                // Cancelled or failed: don't leave a half-added provider behind; the user will retry with corrected details.
-                withContext(NonCancellable) { id?.let { c.providerRepository.remove(it) } }
+                // Cancelled or failed: undo only newly inserted providers; restore previous details if an existing account was updated in place.
+                withContext(NonCancellable) {
+                    addResult?.let { res ->
+                        if (res.createdNew) c.providerRepository.remove(res.id)
+                        else res.previous?.let { c.providerRepository.update(it) }
+                    }
+                }
                 currentCoroutineContext().ensureActive() // cancelled: nothing to say (a timeout inside the import is an error, though)
                 val connFailed = isMatflixXtream && isXtreamConnectionFailure(e)
                 // Never log credentials or query-bearing URLs.
@@ -633,6 +642,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 newServerKey = new.url,
             ) == com.matflixtv.app.data.subscription.AccountContinuity.ACCOUNT_CHANGED
         startImport(FormState(busy = true, load = LoadState.of(), job = FormJob.EDIT, name = new.name, m3u = new.type == ProviderType.M3U, matflix = new.type == ProviderType.XTREAM || MatflixConfig.isMatflixServer(new.url), guide = guide)) { show ->
+            val duplicate = c.providerRepository.findXtreamDuplicate(new, excludingId = old.id)
+            if (duplicate != null) {
+                show { FormState(error = str(R.string.set_b_duplicate_account, duplicate.name), job = FormJob.EDIT) }
+                return@startImport
+            }
             if (accountChanged) {
                 c.subscriptions.beginAccountEdit(new.id, new.username, new.url)
             }

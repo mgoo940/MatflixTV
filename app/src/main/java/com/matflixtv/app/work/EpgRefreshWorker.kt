@@ -22,6 +22,7 @@ import com.matflixtv.app.data.epg.EpgImporter
 import com.matflixtv.app.data.epg.epgErrorStatus
 import com.matflixtv.app.data.epg.epgOkStatus
 import com.matflixtv.app.data.epg.selectSources
+import com.matflixtv.app.data.repo.xtreamAccountKey
 import com.matflixtv.app.data.settings.GuideKind
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
@@ -37,6 +38,7 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
     /** [queued]: when this run was asked for; a source another run has imported since (keeping the same days) isn't imported again. */
     private suspend fun refresh(queued: Long): Result {
         val c = (applicationContext as IptvApp).container
+        c.awaitStartupMaintenance()
         val settings = c.settings.settings.first()
         val days = settings.epgDaysToKeep to settings.epgPastDays
         val sameDays = lastDays == days
@@ -56,8 +58,16 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
         // one, every restart imported everything again and never got done in 10 minutes (email 19 Dec: attempt 118, a day of updating).
         if (firstStart == null) starts.edit().putLong(id.toString(), started).apply()
         Log.i(EpgImporter.TAG, "Guide refresh started (attempt ${runAttemptCount + 1}${if (overdueOnly) ", overdue guides" else ""})")
-        // The active playlist first: it's the guide on screen.
-        for (p in c.db.providerDao().all().filter { it.enabled || it.id == active }.sortedBy { it.id != active }) { // #182: switched off, no update
+        // The active playlist first: it's the guide on screen. Never run duplicate EPG jobs for the same Xtream account.
+        val seenXtream = HashSet<com.matflixtv.app.data.repo.XtreamAccountKey>()
+        val providersToRefresh = c.db.providerDao().all()
+            .filter { it.enabled || it.id == active }
+            .sortedBy { it.id != active }
+            .filter { p ->
+                val key = p.xtreamAccountKey()
+                key == null || seenXtream.add(key)
+            }
+        for (p in providersToRefresh) { // #182: switched off, no update
             if (p.type.mediaServer) {
                 // No live channels. 0.7.0 could make Plex active, which gave it open-source guide files to import: drop them.
                 c.db.epgDao().sources(p.id).forEach { s ->

@@ -20,6 +20,9 @@ import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.model.StreamFormat
 import com.matflixtv.app.data.repo.ProviderRepository
+import com.matflixtv.app.data.repo.normalizeEpgUrl
+import com.matflixtv.app.data.repo.normalizeXtreamServerUrl
+import com.matflixtv.app.data.repo.xtreamAccountKey
 import com.matflixtv.app.data.settings.SettingsRepository
 
 /** [applied]/[skipped] count categories, group members and favourites; skipped = remoteId no longer in the playlist. */
@@ -113,7 +116,7 @@ class BackupRepository(
     suspend fun mergeHistory(list: List<SHistory>, seen: Set<String> = emptySet()): Set<String> {
         val known = HashSet<String>()
         list.forEach { h ->
-            val id = db.providerDao().all().find { it.type.name == h.type && (if (it.type == ProviderType.M3U) m3uBackupUrl(it.url) else it.url) == h.url && loginOf(it) == h.username }?.id ?: return@forEach
+            val id = findMatchingProvider(db.providerDao().all(), h.type, h.url, h.username)?.id ?: return@forEach
             val playlist = "${h.type} ${h.url} ${h.username}"
             fun key(b: BProgress) = "$playlist ${b.kind} ${b.remoteId} ${b.episode} ${b.updatedAt}"
             fun key(r: SRecent) = "$playlist ${r.channel} ${r.at}"
@@ -195,9 +198,8 @@ class BackupRepository(
             }
         }
         restoreSettings(b.settings)
-        // The first one added is in use, and may be one the backup has switched off.
-        val all = db.providerDao().all()
-        if (all.find { it.id == providers.activeProviderId.first() }?.enabled == false) all.filter { it.enabled }.minByOrNull { it.type.mediaServer }?.let { providers.setActive(it.id) }
+        // Ensure active playlist points to a valid enabled IPTV playlist after restore.
+        providers.repairActiveProviderIfNeeded()
         return BackupResult(applied, skipped, failed)
     }
 
@@ -237,6 +239,7 @@ class BackupRepository(
         // The playlist in use here is going: switch to the master's (else remove() would pick the first by name).
         if (wasActive !in keep) s.active?.let(ids::get)?.let { providers.setActive(it) }
         db.providerDao().ids().filter { it !in keep }.forEach { providers.remove(it) }
+        providers.repairActiveProviderIfNeeded()
         restoreSettings(s.backup.settings)
         return MirrorResult(keep.filter { it !in before }, failed, guideInputs() != guideBefore)
     }
@@ -245,23 +248,61 @@ class BackupRepository(
     private suspend fun guideInputs(): List<Any> = settings.settings.first().let { listOf(it.guideOrder, it.borrowSiblingGuide, it.guidesOff) } +
         db.providerDao().ids().map { id -> id to db.epgDao().sources(id).map { it.url to it.priority }.sortedBy { it.first } }
 
+    /**
+     * Finds an existing provider corresponding to a backup/sync entry.
+     * For Xtream playlists, compares by normalised server address and trimmed username rather than raw URL string
+     * so trailing slashes, default ports, or host-casing differences never create duplicate playlists.
+     */
+    private fun findMatchingProvider(
+        all: List<ProviderEntity>,
+        typeName: String,
+        backupUrl: String,
+        username: String?,
+        preferredName: String? = null,
+    ): ProviderEntity? {
+        val type = ProviderType.entries.find { it.name == typeName } ?: return null
+        if (type == ProviderType.XTREAM) {
+            val trimmedUser = username?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedUser != null) {
+                val targetKey = xtreamAccountKey(type, backupUrl, trimmedUser)
+                if (targetKey != null) {
+                    all.firstOrNull { it.xtreamAccountKey() == targetKey }?.let { return it }
+                }
+            }
+            val targetServer = normalizeXtreamServerUrl(backupUrl)
+            val sameServer = all.filter {
+                it.type == type && (
+                    (targetServer != null && normalizeXtreamServerUrl(it.url) == targetServer) ||
+                        it.url == backupUrl
+                    )
+            }
+            return if (trimmedUser != null) {
+                sameServer.firstOrNull { it.username?.trim() == trimmedUser }
+            } else {
+                sameServer.firstOrNull { preferredName != null && it.name == preferredName } ?: sameServer.firstOrNull()
+            }
+        }
+        val same = all.filter { it.type == type && (it.url == backupUrl || m3uBackupUrl(it.url) == backupUrl) }
+        return if (username != null) same.find { loginOf(it) == username }
+        else same.find { preferredName != null && it.name == preferredName } ?: same.firstOrNull()
+    }
+
     private suspend fun put(b: BPlaylist, username: String?, password: String?, mirror: Boolean, onStage: (SyncStage) -> Unit, onProgress: (String) -> Unit): Pair<Long, RestoreResult> {
         val type = ProviderType.entries.find { it.name == b.type } ?: throw BackupException("Unknown playlist type ${b.type}")
         val format = StreamFormat.entries.find { it.name == b.streamFormat } ?: StreamFormat.TS
-        val same = db.providerDao().all().filter { it.type == type && (it.url == b.url || m3uBackupUrl(it.url) == b.url) }
-        // #159: one server can hold several logins. Given one, only that login's playlist is the same; else the same name, else the first.
-        val existing = if (username != null) same.find { loginOf(it) == username } else same.find { it.name == b.name } ?: same.firstOrNull()
+        val trimmedUser = username?.trim()?.takeIf { it.isNotEmpty() }
+        val existing = findMatchingProvider(db.providerDao().all(), b.type, b.url, trimmedUser, preferredName = b.name)
         // M3U: the login goes back into the address (it never had separate fields); Xtream keeps it in its fields.
-        val m3uLogin = if (type == ProviderType.M3U && username != null && password != null) Login(username, password) else null
+        val m3uLogin = if (type == ProviderType.M3U && trimmedUser != null && password != null) Login(trimmedUser, password) else null
         val url = m3uLogin?.let { withLogin(b.url, it) } ?: existing?.url ?: b.url
         val id = if (existing != null) {
             providers.update(existing.copy(name = b.name, url = url,
-                username = if (m3uLogin != null) existing.username else username ?: existing.username,
+                username = if (m3uLogin != null) existing.username else trimmedUser ?: existing.username,
                 password = if (m3uLogin != null) existing.password else password ?: existing.password, userAgent = b.userAgent, streamFormat = format))
             existing.id
         } else {
             providers.add(ProviderEntity(name = b.name, type = type, url = url,
-                username = username.takeIf { m3uLogin == null }, password = password.takeIf { m3uLogin == null },
+                username = trimmedUser.takeIf { m3uLogin == null }, password = password.takeIf { m3uLogin == null },
                 userAgent = b.userAgent, streamFormat = format, epgOverrideUrls = emptyList(), lastSync = null))
         }
         db.providerDao().setNameStrip(id, b.nameStrip)
@@ -283,15 +324,26 @@ class BackupRepository(
         }
     }
 
-    /** Sources kept by URL keep their id (and imported guide); the rest are added or removed. epgshare01 ones are untouched. */
+    /** Sources kept by normalised URL keep their id (and imported guide); the rest are added or removed. epgshare01 ones are untouched. */
     private suspend fun restoreEpgSources(id: Long, wanted: List<BEpgSource>) {
         val own = providers.ownEpgUrls(db.providerDao().get(id)!!).iterator()
-        val resolved = wanted.sortedBy { it.priority }.mapNotNull { s -> (s.url ?: own.takeIf { it.hasNext() }?.next())?.let { it to s } }
+        val resolved = wanted.sortedBy { it.priority }
+            .mapNotNull { s -> (s.url ?: own.takeIf { it.hasNext() }?.next())?.let { it to s } }
+            .distinctBy { (url, _) -> normalizeEpgUrl(url) ?: url }
+        val resolvedKeys = resolved.map { (url, _) -> normalizeEpgUrl(url) ?: url }.toSet()
         val current = db.epgDao().sources(id).filter { it.origin == ORIGIN_PLAYLIST }
-        current.filter { c -> resolved.none { it.first == c.url } }.forEach { providers.removeEpgSource(it.id) }
+        current.filter { c -> (normalizeEpgUrl(c.url) ?: c.url) !in resolvedKeys }.forEach { providers.removeEpgSource(it.id) }
+        val keptByKey = mutableMapOf<String, EpgSourceEntity>()
+        current.forEach { c ->
+            val key = normalizeEpgUrl(c.url) ?: c.url
+            if (key in resolvedKeys) {
+                if (key in keptByKey) providers.removeEpgSource(c.id) else keptByKey[key] = c
+            }
+        }
         resolved.forEach { (url, s) ->
-            val c = current.find { it.url == url }
-            if (c != null) db.epgDao().updateSource(c.copy(name = s.name, priority = s.priority, offsetMinutes = s.offsetMinutes))
+            val key = normalizeEpgUrl(url) ?: url
+            val c = keptByKey[key]
+            if (c != null) db.epgDao().updateSource(c.copy(url = url, name = s.name, priority = s.priority, offsetMinutes = s.offsetMinutes))
             else db.epgDao().insertSource(EpgSourceEntity(providerId = id, url = url, priority = s.priority, offsetMinutes = s.offsetMinutes, name = s.name))
         }
     }

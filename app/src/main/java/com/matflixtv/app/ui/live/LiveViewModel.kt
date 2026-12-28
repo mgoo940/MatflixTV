@@ -169,8 +169,21 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** Makes [providerId] the active playlist (as Settings › Use this playlist does) and opens its live category [categoryId]. */
     fun usePlaylistAt(providerId: Long, categoryId: Long?) {
         // #119: what's playing keeps playing (and stays the previewed channel) while the other playlist is browsed.
-        resetForPlaylistSwitch()
-        pendingEntryKey = categoryId?.let { "c$it" }
+        val key = categoryId?.let { "c$it" }
+        if (provider.value?.id == providerId) {
+            if (key != null) {
+                val match = rail.value?.firstOrNull { it.entry.key == key }?.entry
+                if (match != null) {
+                    pendingEntryKey = null
+                    select(match)
+                } else {
+                    pendingEntryKey = key
+                }
+            }
+            return
+        }
+        resetForPlaylistSwitch(providerId)
+        pendingEntryKey = key
         viewModelScope.launch { c.providerRepository.setActive(providerId) }
     }
 
@@ -339,37 +352,53 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             val playing = player.currentUrl?.let { c.db.channelDao().byStreamUrl(p.id, it) }?.let { s -> s.mergedInto?.let { c.db.channelDao().get(it) } ?: s }
             if (playing != null) { focused.value = playing; previewedUrl.value = player.currentUrl; previewed.value = playing }
             // Also moves off an entry that vanished or belongs to a previously active provider.
-            rail.filterNotNull().collect { list ->
-                val entries = list.map { it.entry }
-                val activeId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId ?: provider.value?.id
-                if (activeId != selectionProviderId) {
-                    selectionOrigin = GuideSelectionOrigin.NONE
-                    selectionProviderId = activeId
+            combine(providerId, rail.filterNotNull()) { activeProviderId, list -> activeProviderId to list }
+                .collect { (activeProviderId, list) ->
+                    val entries = list.map { it.entry }
+                    val railProviderId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId
+                    // Ignore a stale rail emission from the previous provider while flatMapLatest is switching.
+                    if (railProviderId != null && railProviderId != activeProviderId) return@collect
+                    val switchedProvider = selectionProviderId != null && selectionProviderId != activeProviderId
+                    if (switchedProvider) {
+                        clearTransientPlaylistUiState()
+                    }
+                    if (activeProviderId != selectionProviderId) {
+                        selectionOrigin = GuideSelectionOrigin.NONE
+                        selectionProviderId = activeProviderId
+                    }
+                    val currentSettings = c.settings.settings.first()
+                    val activePlaying = (previewingChannel.value ?: playing)?.takeIf { it.providerId == activeProviderId && player.currentUrl != null }
+                    val savedChannelKey = currentSettings.lastLiveEntryKey?.takeIf { activePlaying != null && currentSettings.lastLiveChannelId == activePlaying.id }
+                    val savedGuideKey = currentSettings.lastGuideCategories[activeProviderId]
+                    val pending = pendingEntryKey
+                    val resolved = resolveGuideEntryWithOrigin(
+                        entries = entries,
+                        pendingEntryKey = pending,
+                        currentEntryKey = if (switchedProvider) null else entry.value?.key,
+                        currentOrigin = selectionOrigin,
+                        playingCategoryId = activePlaying?.categoryId,
+                        savedChannelEntryKey = savedChannelKey,
+                        savedGuideEntryKey = savedGuideKey,
+                        parentalOn = currentSettings.parentalOn,
+                    )
+                    if (pending != null && resolved.entry?.key == pending) {
+                        pendingEntryKey = null
+                        resolved.entry?.let(::persistGuideCategory)
+                    }
+                    entry.value = resolved.entry
+                    selectionOrigin = resolved.origin
+                    selectionProviderId = activeProviderId
                 }
-                val currentSettings = c.settings.settings.first()
-                val activePlaying = (previewingChannel.value ?: playing)?.takeIf { it.providerId == activeId && player.currentUrl != null }
-                val savedChannelKey = currentSettings.lastLiveEntryKey?.takeIf { activePlaying != null && currentSettings.lastLiveChannelId == activePlaying.id }
-                val savedGuideKey = activeId?.let { currentSettings.lastGuideCategories[it] }
-                val pending = pendingEntryKey
-                val resolved = resolveGuideEntryWithOrigin(
-                    entries = entries,
-                    pendingEntryKey = pending,
-                    currentEntryKey = entry.value?.key,
-                    currentOrigin = selectionOrigin,
-                    playingCategoryId = activePlaying?.categoryId,
-                    savedChannelEntryKey = savedChannelKey,
-                    savedGuideEntryKey = savedGuideKey,
-                    parentalOn = currentSettings.parentalOn,
-                )
-                if (pending != null && resolved.entry?.key == pending) {
-                    pendingEntryKey = null
-                    resolved.entry?.let(::persistGuideCategory)
-                }
-                entry.value = resolved.entry
-                selectionOrigin = resolved.origin
-                selectionProviderId = activeId
-            }
         }
+    }
+
+    private fun clearTransientPlaylistUiState() {
+        focused.value = null
+        history.clear()
+        guidePos = null
+        leavePast()
+        retroGuideOpen = false
+        xmb = com.matflixtv.app.ui.xmb.XmbState()
     }
 
     /** Re-evaluates automatic initial guide selection against the completed rail without interrupting playback. */
@@ -403,17 +432,41 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Before switching playlists: forget the old one's position so the guide opens the new one from the top. */
-    fun resetForPlaylistSwitch() {
+    fun resetForPlaylistSwitch(targetProviderId: Long? = null) {
+        val currentId = provider.value?.id
+        // If the active playlist has already switched and resolved its rail for targetProviderId
+        // (e.g., atomic handover when disabling the previous active playlist), don't wipe entry to null.
+        if (targetProviderId != null && currentId == targetProviderId && selectionProviderId == targetProviderId && entry.value != null) {
+            if (focused.value?.providerId != targetProviderId) focused.value = null
+            return
+        }
         // Entry null until the new rail arrives: keys such as "recent" exist in every playlist and would keep the old list.
         entry.value = null
         selectionOrigin = GuideSelectionOrigin.NONE
         selectionProviderId = null
-        focused.value = null
-        history.clear()
-        guidePos = null
-        leavePast()
-        retroGuideOpen = false
-        xmb = com.matflixtv.app.ui.xmb.XmbState()
+        clearTransientPlaylistUiState()
+        // If targetProviderId is already active and its rail has loaded, re-resolve immediately so the guide isn't left blank.
+        if (targetProviderId != null && currentId == targetProviderId) {
+            val list = rail.value ?: return
+            val entries = list.map { it.entry }
+            val railProviderId = entries.filterIsInstance<RailEntry.Provider>().firstOrNull()?.category?.providerId
+            if (railProviderId == null || railProviderId == targetProviderId) {
+                val currentSettings = settings.value
+                val resolved = resolveGuideEntryWithOrigin(
+                    entries = entries,
+                    pendingEntryKey = pendingEntryKey,
+                    currentEntryKey = null,
+                    currentOrigin = GuideSelectionOrigin.NONE,
+                    playingCategoryId = null,
+                    savedChannelEntryKey = null,
+                    savedGuideEntryKey = currentSettings.lastGuideCategories[targetProviderId],
+                    parentalOn = currentSettings.parentalOn,
+                )
+                entry.value = resolved.entry
+                selectionOrigin = resolved.origin
+                selectionProviderId = targetProviderId
+            }
+        }
     }
 
     fun select(e: RailEntry) {
