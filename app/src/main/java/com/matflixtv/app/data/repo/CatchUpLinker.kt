@@ -146,6 +146,10 @@ object CatchUpMatcher {
         "east anglia" to "anglia",
     )
 
+    private val MULTI_WORD_REGION_PATTERNS = MULTI_WORD_REGIONS.map { (phrase, canonical) ->
+        Regex("\\b" + Regex.escape(phrase) + "\\b") to canonical
+    }
+
     private val SINGLE_WORD_REGIONS = mapOf(
         "scotland" to "scotland",
         "scottish" to "scotland",
@@ -457,8 +461,7 @@ object CatchUpMatcher {
         val isWhitelistedBrand = BRAND_DIRECTION_WHITELIST.any { rejoined.contains(it) }
         var withoutRegion = rejoined
         if (!isWhitelistedBrand) {
-            for ((phrase, canonical) in MULTI_WORD_REGIONS) {
-                val rx = Regex("""\b${Regex.escape(phrase)}\b""")
+            for ((rx, canonical) in MULTI_WORD_REGION_PATTERNS) {
                 if (rx.containsMatchIn(withoutRegion)) {
                     region = canonical
                     withoutRegion = rx.replace(withoutRegion, " ").trim()

@@ -96,7 +96,17 @@ class AppContainer(context: Context) {
             com.matflixtv.app.data.source.SmbSource(com.matflixtv.app.recording.SmbSettings(a?.first.orEmpty(), a?.second.orEmpty(), a?.third.orEmpty(), p.username.orEmpty(), p.password.orEmpty()),
                 p.name, p.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet())
         }
-        ProviderType.STREMIO -> com.matflixtv.app.data.source.StremioSource(p.password.orEmpty(), p.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet(), stremioAuth, http, json)
+        ProviderType.STREMIO -> com.matflixtv.app.data.source.StremioSource(
+            authKey = p.password.orEmpty(),
+            skip = p.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet(),
+            auth = stremioAuth,
+            http = http,
+            json = json,
+            providerId = p.id,
+            providerName = p.name,
+            sessionManager = stremioSession,
+            allowAddonFallback = { settings.settings.first().allowStremioAddonFallback },
+        )
     }
 
     /** Plex's X-Plex-Client-Identifier: this install's Android id (stable, needs no storage). */
@@ -107,7 +117,7 @@ class AppContainer(context: Context) {
     /** Jellyfin's Authorization header without the token; the same device id as Plex. */
     val jellyfinHeader by lazy { com.matflixtv.app.data.source.jellyfinAuthHeader(android.os.Build.MODEL ?: "Android TV", plexClientId, com.matflixtv.app.BuildConfig.VERSION_NAME) }
     val stremioAuth by lazy { com.matflixtv.app.data.source.StremioAuth(http, json) }
-    val stremioSession by lazy { com.matflixtv.app.data.source.StremioSessionManager() }
+    val stremioSession by lazy { com.matflixtv.app.data.source.StremioSessionManager(prefs, json) }
     val jellyfinAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader) }
     val embyAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader, emby = true) }
 
@@ -136,6 +146,9 @@ class AppContainer(context: Context) {
                 try { logos.pruneCustom() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; failed("logo clean-up", e) }
                 try {
                     val prov = db.providerDao().get(id)
+                    if (prov != null && prov.type == ProviderType.STREMIO) {
+                        stremioSession.recordCatalogRefresh(id)
+                    }
                     if (prov != null && !prov.type.mediaServer && settings.settings.first().autoLinkCatchUp) {
                         catchUpLinker.relink(id)
                     }
@@ -143,6 +156,9 @@ class AppContainer(context: Context) {
                     if (e is kotlinx.coroutines.CancellationException) throw e; failed("catch-up linking", e)
                 }
             }
+        }, onProviderRemoved = { id ->
+            stremioSession.clearAccountData(id)
+            clearStremioCaches()
         })
     }
     /** App-lifetime work that must not hold up the caller (logo matching after a sync). */
@@ -177,30 +193,61 @@ class AppContainer(context: Context) {
             json = json,
             scope = background,
             sessionManager = stremioSession,
+            allowAddonFallback = { settings.settings.first().allowStremioAddonFallback },
         )
     }
     val betterPosters: com.matflixtv.app.data.addons.BetterPostersRepository by betterPostersLazy
     private val betterPostersRefreshLock = Any()
     private var betterPostersRefreshJob: kotlinx.coroutines.Job? = null
-    private suspend fun activeStremioMetaAddons(): List<com.matflixtv.app.data.source.StremioAddon> =
-        db.providerDao().all()
+    private suspend fun activeStremioMetaAddons(): List<com.matflixtv.app.data.source.StremioAddon> {
+        stremioSession.ensureLoaded()
+        val fallbackOn = settings.settings.first().allowStremioAddonFallback
+        return db.providerDao().all()
             .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
             .flatMap { prov ->
                 val authKey = prov.password.orEmpty()
                 if (stremioSession.isInvalidated(prov.id, authKey)) {
-                    emptyList()
+                    if (fallbackOn) {
+                        val urls = stremioSession.getCachedAddonUrls(prov.id)
+                        if (urls.isNotEmpty()) {
+                            runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
+                                .onSuccess { stremioSession.setFallbackActive(prov.id, true) }
+                                .getOrDefault(emptyList())
+                        } else emptyList()
+                    } else emptyList()
                 } else {
                     try {
-                        stremioAuth.addons(authKey)
+                        stremioAuth.addons(authKey).also { loaded ->
+                            if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
+                                stremioSession.recordAuthSuccess(prov.id, authKey, addons = loaded)
+                            }
+                        }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Throwable) {
-                        stremioSession.reportError(prov.id, prov.name, authKey, e, userInitiated = false)
-                        emptyList()
+                        val outcome = stremioSession.confirmAndReportError(
+                            providerId = prov.id,
+                            providerName = prov.name,
+                            authKey = authKey,
+                            operation = "addonCollectionGet",
+                            error = e,
+                            userInitiated = false,
+                            fallbackAllowed = fallbackOn,
+                            confirmAuth = { key -> stremioAuth.userIdentity(key) },
+                        )
+                        if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED && fallbackOn) {
+                            val urls = stremioSession.getCachedAddonUrls(prov.id)
+                            if (urls.isNotEmpty()) {
+                                runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
+                                    .onSuccess { stremioSession.setFallbackActive(prov.id, true) }
+                                    .getOrDefault(emptyList())
+                            } else emptyList()
+                        } else emptyList()
                     }
                 }
             }
             .distinctBy { it.base.lowercase() }
+    }
 
     private val homeEpgArtworkLazy = lazy {
         com.matflixtv.app.data.epg.HomeEpgArtworkRepository(
@@ -279,7 +326,14 @@ class AppContainer(context: Context) {
     private val searchLazy = lazy { com.matflixtv.app.data.search.SearchRepository(db) }
     val search: com.matflixtv.app.data.search.SearchRepository by searchLazy
     private val stremioSearchLazy = lazy {
-        com.matflixtv.app.data.search.StremioSearchRepository(db, stremioAuth, http, json, sessionManager = stremioSession)
+        com.matflixtv.app.data.search.StremioSearchRepository(
+            db = db,
+            auth = stremioAuth,
+            http = http,
+            json = json,
+            sessionManager = stremioSession,
+            allowAddonFallback = { settings.settings.first().allowStremioAddonFallback },
+        )
     }
     val stremioSearch: com.matflixtv.app.data.search.StremioSearchRepository by stremioSearchLazy
 

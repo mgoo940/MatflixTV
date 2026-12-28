@@ -2,7 +2,7 @@
 <resources>
     <!-- Adding a playlist (welcome, loading, favourites) and Settings › Open-source logos. -->
     <string name="pl_welcome">Welcome to Matflix TV</string>
-    <string name="pl_welcome_expl">Add your playlist to start watching. Scan the code with your phone, or enter the details with the remote.</string>
+    <string name="pl_welcome_expl">Sign in to Matflix TV to start watching. Scan the code with your phone, or enter your login details with the remote.</string>
     <string name="pl_enter_remote">Enter with the Remote</string>
     <string name="pl_loading_title">Loading your playlist</string>
     <string name="pl_updating_title">Updating %1$s</string>

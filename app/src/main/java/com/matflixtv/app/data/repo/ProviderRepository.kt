@@ -83,6 +83,8 @@ class ProviderRepository(
     private val now: () -> Long = System::currentTimeMillis,
     /** Extra work after each catalogue sync (tv-logos matching); a failure here never fails the sync. */
     private val afterSync: suspend (Long) -> Unit = {},
+    /** Cleanup hook run after a provider is removed (e.g. wiping encrypted Stremio add-on caches). */
+    private val onProviderRemoved: suspend (Long) -> Unit = {},
 ) {
     private val activeKey = longPreferencesKey("active_provider_id")
     private val playlistOrderKey = androidx.datastore.preferences.core.stringPreferencesKey("playlist_order")
@@ -249,6 +251,7 @@ class ProviderRepository(
             db.providerDao().get(id)?.let { db.providerDao().delete(it) }
         }
         repairActiveProviderLocked()
+        runCatching { onProviderRemoved(id) }.onFailure { if (it is CancellationException) throw it }
     }
 
     /** Returns another existing provider matching [candidate]'s Xtream account identity, or `null` if unique/non-Xtream. */

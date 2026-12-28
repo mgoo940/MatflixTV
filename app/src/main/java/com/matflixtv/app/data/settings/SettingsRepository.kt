@@ -112,6 +112,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     private val playlistHours = intPreferencesKey("playlist_update_hours")
     private val serverHours = intPreferencesKey("server_update_hours")
     private val mediaServerOnStart = booleanPreferencesKey("media_server_update_on_start")
+    private val allowStremioAddonFallback = booleanPreferencesKey("allow_stremio_addon_fallback")
     private val epgOnStart = booleanPreferencesKey("epg_update_on_start")
     private val updateSpeed = stringPreferencesKey("update_speed")
     private val leftHoldCatchUp = booleanPreferencesKey("left_hold_catch_up")
@@ -306,6 +307,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             playlistUpdateHours = this[playlistHours] ?: d.playlistUpdateHours,
             serverUpdateHours = this[serverHours] ?: this[playlistHours] ?: d.serverUpdateHours,
             mediaServerUpdateOnStart = this[mediaServerOnStart] ?: d.mediaServerUpdateOnStart,
+            allowStremioAddonFallback = this[allowStremioAddonFallback] ?: d.allowStremioAddonFallback,
             epgUpdateOnStart = this[epgOnStart] ?: d.epgUpdateOnStart,
             updateSpeed = UpdateSpeed.entries.find { it.name == this[updateSpeed] } ?: d.updateSpeed,
             leftHoldCatchUp = this[leftHoldCatchUp] ?: d.leftHoldCatchUp,
@@ -459,6 +461,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[playlistHours] = s.playlistUpdateHours
         this[serverHours] = s.serverUpdateHours
         this[mediaServerOnStart] = s.mediaServerUpdateOnStart
+        this[allowStremioAddonFallback] = s.allowStremioAddonFallback
         this[epgOnStart] = s.epgUpdateOnStart
         this[updateSpeed] = s.updateSpeed.name
         this[leftHoldCatchUp] = s.leftHoldCatchUp

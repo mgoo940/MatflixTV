@@ -1,9 +1,13 @@
 package com.matflixtv.app.data.source
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -32,11 +36,44 @@ import com.matflixtv.app.data.model.Movie
 import com.matflixtv.app.data.model.MovieDetail
 import com.matflixtv.app.data.model.Series
 import com.matflixtv.app.data.model.SeriesDetail
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /** [code] is the API's error code (3 = wrong password); [text] its message. */
 class StremioException(val code: Int, val text: String) : java.io.IOException("Stremio: $code $text"), UiMessage {
     override val resId: Int? get() = if (code == 3) R.string.set_b_stremio_wrong_login else R.string.set_b_stremio_failed
     override val args: List<Any> get() = if (code == 3) emptyList() else listOf(text)
+}
+
+/** Raised when a confirmed-expired Stremio session cannot be used and direct add-on fallback is disabled or unavailable. */
+class StremioSessionExpiredException(
+    val providerId: Long,
+    message: String = "Stremio session expired",
+) : java.io.IOException(message)
+
+/** Classified failure reasons for Stremio playback resolution so users see accurate, actionable messages. */
+enum class StremioStreamFailureReason {
+    SESSION_EXPIRED,
+    AUTH_UNAVAILABLE,
+    ADDON_UNAVAILABLE,
+    ADDON_TIMEOUT,
+    NO_PLAYABLE_STREAMS,
+    SOURCE_PLAYBACK_FAILED,
+}
+
+/** Result of resolving playable streams from Stremio add-ons for a title or episode. */
+sealed interface StremioStreamResult {
+    data class Success(
+        val streams: List<Pair<String, String>>,
+        val fallbackActive: Boolean = false,
+    ) : StremioStreamResult
+
+    data class Failure(
+        val reason: StremioStreamFailureReason,
+        val fallbackActive: Boolean = false,
+    ) : StremioStreamResult
 }
 
 private val STREMIO_SESSION_EXPIRED_PHRASES = listOf(
@@ -65,12 +102,26 @@ fun isStremioSessionExpiredError(error: Throwable?): Boolean {
     var cur = error
     var depth = 0
     while (cur != null && depth < 6) {
+        if (cur is StremioSessionExpiredException) return true
         if (cur is StremioException) {
             if (cur.code != 1) return false
             val msg = cur.text.trim().lowercase(java.util.Locale.ROOT)
             if (msg.isEmpty()) return false
             return STREMIO_SESSION_EXPIRED_PHRASES.any { phrase -> msg.contains(phrase) }
         }
+        cur = cur.cause
+        depth++
+    }
+    return false
+}
+
+internal fun isTimeoutError(error: Throwable?): Boolean {
+    var cur = error
+    var depth = 0
+    while (cur != null && depth < 6) {
+        if (cur is SocketTimeoutException || cur is InterruptedIOException) return true
+        val msg = cur.message?.lowercase(java.util.Locale.ROOT).orEmpty()
+        if ("timeout" in msg || "timed out" in msg) return true
         cur = cur.cause
         depth++
     }
@@ -90,8 +141,27 @@ private suspend fun OkHttpClient.json(json: Json, r: Request): JsonElement = wit
     }
 }
 
-/** Sign-in: a link code (link.stremio.com, approved where the user is signed in) or email + password. */
+/**
+ * Sign-in and account API client for Stremio (`api.strem.io` / `link.stremio.com`).
+ *
+ * Note on Stremio session lifetime: Stremio's public API issues a static `authKey` via `login` or
+ * `link.stremio.com/api/v2/read` and does not expose an official refresh/renewal token endpoint.
+ * Callers should never store raw passwords or invent undocumented renewal endpoints; instead,
+ * [StremioSessionManager] confirms explicit invalid-session responses before invalidating and can
+ * activate direct add-on fallback using encrypted cached manifest URLs when enabled.
+ */
 class StremioAuth(private val http: OkHttpClient, private val json: Json, private val api: String = "https://api.strem.io", private val link: String = "https://link.stremio.com") {
+    private val manifestPermits = Semaphore(4)
+    private val inFlightAddons = ConcurrentHashMap<String, CompletableDeferred<List<StremioAddon>>>()
+
+    private val probeHttp: OkHttpClient by lazy {
+        http.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .build()
+    }
+
     /** The result object, or throws the API's error. */
     private suspend fun call(r: Request): JsonElement {
         val e = http.json(json, r)
@@ -118,15 +188,52 @@ class StremioAuth(private val http: OkHttpClient, private val json: Json, privat
         call(post("login", "type" to "Login", "email" to email, "password" to password, "facebook" to false)).str("authKey")
             ?: throw StremioException(0, "no authKey")
 
-    /** The add-ons installed on the account, in its order (each one's address is all it needs, settings included). */
-    suspend fun addons(authKey: String): List<StremioAddon> = addonUrls(authKey)?.let { urls ->
-        coroutineScope { urls.map { u -> async { runCatching { addon(u) }.onFailure { android.util.Log.w("Stremio", "Add-on not loaded: ${u.substringAfter("://").substringBefore('/')} $it") }.getOrNull() } }.awaitAll() }
-            .filterNotNull().ifEmpty { throw StremioException(0, "no add-on answered") }
-    } ?: account(authKey)
+    /**
+     * The add-ons installed on the account (or direct add-on URLs), in order.
+     * Deduplicates simultaneous identical in-flight requests and bounds concurrent manifest fetches.
+     */
+    suspend fun addons(authKey: String): List<StremioAddon> {
+        val key = StremioSessionManager.tokenDigest(authKey)
+        val candidate = CompletableDeferred<List<StremioAddon>>()
+        val existing = inFlightAddons.putIfAbsent(key, candidate)
+        if (existing != null) return existing.await()
+        return try {
+            val result = addonUrls(authKey)?.let { urls ->
+                coroutineScope {
+                    urls.map { u ->
+                        async {
+                            manifestPermits.withPermit {
+                                runCatching { addon(u) }.onFailure {
+                                    android.util.Log.w("Stremio", "Add-on not loaded: ${u.substringAfter("://").substringBefore('/')} (${it.javaClass.simpleName})")
+                                }.getOrNull()
+                            }
+                        }
+                    }.awaitAll()
+                }.filterNotNull().ifEmpty { throw StremioException(0, "no add-on answered") }
+            } ?: account(authKey)
+            candidate.complete(result)
+            result
+        } catch (t: Throwable) {
+            candidate.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightAddons.remove(key, candidate)
+        }
+    }
 
     /** One add-on, from its manifest's address (#42). */
     suspend fun addon(url: String): StremioAddon = StremioAddon.of(url, http.json(json, Request.Builder().url(url).header("Accept", "application/json").build()))
         .also { if (it.id.isEmpty()) throw StremioException(0, "not an add-on") }
+
+    /** Performs a single manual availability check for an add-on manifest URL without logging the URL. */
+    suspend fun testAddon(url: String): StremioAddonHealth = try {
+        val parsed = StremioAddon.of(url, probeHttp.json(json, Request.Builder().url(url).header("Accept", "application/json").build()))
+        if (parsed.id.isNotEmpty()) StremioAddonHealth.AVAILABLE else StremioAddonHealth.UNAVAILABLE
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        if (isTimeoutError(t)) StremioAddonHealth.TIMEOUT else StremioAddonHealth.UNAVAILABLE
+    }
 
     private suspend fun account(authKey: String): List<StremioAddon> =
         call(post("addonCollectionGet", "type" to "AddonCollectionGet", "authKey" to authKey, "update" to true)).arr("addons").mapNotNull { a ->
@@ -239,6 +346,18 @@ data class StremioAddon(
         name == resource && (types == null || type in types) && (prefixes == null || prefixes.any { id.startsWith(it) })
     }
 
+    /** True if this add-on declares [resource] (e.g. `"stream"`, `"meta"`, `"catalog"`). */
+    fun supportsResource(resource: String): Boolean = resources.any { it.first == resource }
+
+    /** Distinct content types declared across catalogues and resources (e.g. `"movie"`, `"series"`). */
+    fun supportedContentTypes(): List<String> {
+        val out = LinkedHashSet<String>()
+        catalogs.forEach { out += it.type }
+        searchCatalogs.forEach { out += it.type }
+        resources.forEach { (_, types, _) -> types?.forEach { if (it == "movie" || it == "series") out += it } }
+        return out.toList()
+    }
+
     companion object {
         fun of(transportUrl: String, m: JsonElement): StremioAddon {
             val types = m.arr("types").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet().ifEmpty { null }
@@ -282,14 +401,104 @@ data class StremioAddon(
 
 /**
  * A Stremio account's add-ons as a playlist's VOD (no live): their movie and series catalogs (capped, they are open-ended)
- * as categories. Links are [STREMIO_PLAY] ids; [stream] asks the stream add-ons at play time and takes the first direct
- * link (torrent-only answers can't play: no torrent engine, a known limitation).
+ * as categories. Links are [STREMIO_PLAY] ids; [stream] / [streamsResult] asks the stream add-ons at play time with
+ * bounded concurrency, in-flight deduplication, and optional direct add-on fallback when a session expires.
  */
-class StremioSource(private val authKey: String, private val skip: Set<String>, private val auth: StremioAuth,
-                    private val http: OkHttpClient, private val json: Json,
-                    private val cinemetaBase: String = CINEMETA.removeSuffix("/manifest.json")) : PlaylistSource {
-    private var addonCache: List<StremioAddon>? = null
-    private suspend fun addons() = addonCache ?: auth.addons(authKey).also { addonCache = it }
+class StremioSource(
+    private val authKey: String,
+    private val skip: Set<String>,
+    private val auth: StremioAuth,
+    private val http: OkHttpClient,
+    private val json: Json,
+    private val cinemetaBase: String = CINEMETA.removeSuffix("/manifest.json"),
+    private val providerId: Long = 0L,
+    private val providerName: String = "Stremio",
+    private val sessionManager: StremioSessionManager? = null,
+    private val allowAddonFallback: suspend () -> Boolean = { true },
+) : PlaylistSource {
+    private val requestPermits = Semaphore(4)
+    private val inFlightMeta = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
+    private val inFlightStreams = ConcurrentHashMap<String, CompletableDeferred<StremioStreamResult>>()
+
+    @Volatile private var addonCache: List<StremioAddon>? = null
+    @Volatile private var usingFallbackAddons: Boolean = false
+
+    private suspend fun addons(userInitiated: Boolean = false): List<StremioAddon> {
+        val directOnly = addonUrls(authKey) != null
+        val sm = sessionManager
+        if (directOnly || sm == null || providerId <= 0L) {
+            return addonCache ?: auth.addons(authKey).also { loaded ->
+                addonCache = loaded
+                if (directOnly && sm != null && providerId > 0L) {
+                    sm.recordDirectAddons(providerId, loaded)
+                }
+            }
+        }
+        sm.ensureLoaded()
+        val fallbackOn = allowAddonFallback()
+        if (sm.isInvalidated(providerId, authKey)) {
+            if (fallbackOn) {
+                addonCache?.takeIf { usingFallbackAddons }?.let { return it }
+                val cachedUrls = sm.getCachedAddonUrls(providerId)
+                if (cachedUrls.isNotEmpty()) {
+                    val directLoaded = auth.addons(STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+                    usingFallbackAddons = true
+                    addonCache = directLoaded
+                    sm.setFallbackActive(providerId, true)
+                    return directLoaded
+                }
+            }
+            sm.setFallbackActive(providerId, false)
+            if (userInitiated) sm.notifyAlreadyInvalidated(providerId, providerName, authKey, userInitiated = true, fallbackActive = false)
+            throw StremioSessionExpiredException(providerId)
+        }
+
+        addonCache?.takeIf { !usingFallbackAddons }?.let { return it }
+        return try {
+            val loaded = auth.addons(authKey)
+            usingFallbackAddons = false
+            addonCache = loaded
+            sm.recordAuthSuccess(providerId, authKey, addons = loaded)
+            loaded
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val outcome = sm.confirmAndReportError(
+                providerId = providerId,
+                providerName = providerName,
+                authKey = authKey,
+                operation = "addonCollectionGet",
+                error = t,
+                userInitiated = userInitiated,
+                fallbackAllowed = fallbackOn,
+                confirmAuth = { key -> auth.userIdentity(key) },
+            )
+            when (outcome) {
+                StremioAuthConfirmOutcome.CONFIRMED_EXPIRED -> {
+                    if (fallbackOn) {
+                        val cachedUrls = sm.getCachedAddonUrls(providerId)
+                        if (cachedUrls.isNotEmpty()) {
+                            val directLoaded = auth.addons(STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+                            usingFallbackAddons = true
+                            addonCache = directLoaded
+                            sm.setFallbackActive(providerId, true)
+                            return directLoaded
+                        }
+                    }
+                    throw StremioSessionExpiredException(providerId)
+                }
+                StremioAuthConfirmOutcome.RECOVERED_VALID -> {
+                    val retried = auth.addons(authKey)
+                    usingFallbackAddons = false
+                    addonCache = retried
+                    sm.recordAuthSuccess(providerId, authKey, addons = retried)
+                    retried
+                }
+                else -> throw t
+            }
+        }
+    }
+
     private suspend fun catalogs(kind: Kind) = addons().flatMap { a -> a.catalogs.filter { it.kind == kind && it.key !in skip }.map { a to it } }
 
     private suspend fun get(url: String) = http.json(json, Request.Builder().url(url).header("Accept", "application/json").build())
@@ -314,7 +523,16 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
 
     /** The same title in several catalogs is kept once, in the first (a title has one category). */
     private suspend fun <T> list(kind: Kind, make: (JsonElement, String) -> T): List<T> = coroutineScope {
-        catalogs(kind).map { (a, c) -> async { c.key to runCatching { items(a, c) }.getOrElse { android.util.Log.w("Stremio", "${a.name} ${c.name} failed: $it"); emptyList() } } }.awaitAll()
+        catalogs(kind).map { (a, c) ->
+            async {
+                requestPermits.withPermit {
+                    c.key to runCatching { items(a, c) }.getOrElse {
+                        android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})")
+                        emptyList()
+                    }
+                }
+            }
+        }.awaitAll()
             .flatMap { (key, metas) -> metas.filter { it.str("id") != null }.map { it.str("id")!! to make(it, key) } }
             .distinctBy { it.first }.map { it.second }
     }
@@ -331,20 +549,44 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
     override suspend fun seriesIn(cat: String, since: Long?, fetched: (Int, Int?) -> Unit) = catalog(Kind.SERIES, cat, fetched) { m, c -> series(m, c) }
     private suspend fun <T> catalog(kind: Kind, cat: String, fetched: (Int, Int?) -> Unit, make: (JsonElement, String) -> T): LibraryPage<T> {
         val (a, c) = catalogs(kind).first { it.second.key == cat }
-        val metas = runCatching { items(a, c, fetched) }.getOrElse { android.util.Log.w("Stremio", "${a.name} ${c.name} failed: $it"); emptyList() }
+        val metas = runCatching { items(a, c, fetched) }.getOrElse {
+            android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})")
+            emptyList()
+        }
         return metas.filter { it.str("id") != null }.map { make(it, cat) }.let { LibraryPage(it, it.size, changesOnly = false) }
     }
 
     private suspend fun meta(type: String, id: String): JsonElement? {
+        val key = "$type:$id"
+        val candidate = CompletableDeferred<JsonElement?>()
+        val existing = inFlightMeta.putIfAbsent(key, candidate)
+        if (existing != null) return existing.await()
+        return try {
+            val result = fetchMeta(type, id)
+            candidate.complete(result)
+            result
+        } catch (t: Throwable) {
+            candidate.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightMeta.remove(key, candidate)
+        }
+    }
+
+    private suspend fun fetchMeta(type: String, id: String): JsonElement? {
         val list = addons()
         val found = list.filter { it.serves("meta", type, id) }.firstNotNullOfOrNull { a ->
-            runCatching { (get("${a.base}/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+            requestPermits.withPermit {
+                runCatching { (get("${a.base}/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+            }
         }
         if (found != null) return found
         // Remote search titles discovered via Cinemeta fallback may not have Cinemeta in an addons:-only list.
         val hasCinemeta = list.any { it.base.equals(cinemetaBase, ignoreCase = true) || it.id.contains("cinemeta", ignoreCase = true) }
         if (!hasCinemeta && id.startsWith("tt", ignoreCase = true)) {
-            return runCatching { (get("$cinemetaBase/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+            return requestPermits.withPermit {
+                runCatching { (get("$cinemetaBase/meta/$type/$id.json") as? JsonObject)?.get("meta") }.getOrNull()
+            }
         }
         return null
     }
@@ -384,35 +626,162 @@ class StremioSource(private val authKey: String, private val skip: Set<String>, 
         )
     }
 
-    /** The first direct link the account's stream add-ons give for [play] (a [STREMIO_PLAY] link), in add-on order; null if none. */
-    suspend fun stream(play: String): String? {
-        val (type, id) = play.removePrefix(STREMIO_PLAY).split('/', limit = 2).takeIf { it.size == 2 } ?: return null
-        for (a in addons().filter { it.serves("stream", type, id) }) {
-            val streams = runCatching { get("${a.base}/stream/$type/$id.json").arr("streams") }
-                .onFailure { android.util.Log.w("Stremio", "${a.name} streams failed: $it") }.getOrNull() ?: continue
-            // A torrent (infoHash), YouTube id or outside link can't play here; a direct http(s) link can.
-            streams.firstNotNullOfOrNull { s -> s.str("url")?.takeIf { it.startsWith("http") } }?.let { return it }
+    /**
+     * Resolves all playable direct HTTP(S) links across matching stream add-ons with bounded concurrency,
+     * in-flight deduplication, and accurate failure classification (session expired, auth unavailable,
+     * add-on timeout, add-on unavailable, or no playable direct streams).
+     */
+    suspend fun streamsResult(play: String, userInitiated: Boolean = true): StremioStreamResult {
+        val candidate = CompletableDeferred<StremioStreamResult>()
+        val existing = inFlightStreams.putIfAbsent(play, candidate)
+        if (existing != null) return existing.await()
+        return try {
+            val result = resolveStreamsUncached(play, userInitiated)
+            candidate.complete(result)
+            result
+        } catch (t: Throwable) {
+            candidate.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightStreams.remove(play, candidate)
         }
-        return null
+    }
+
+    private suspend fun resolveStreamsUncached(play: String, userInitiated: Boolean): StremioStreamResult {
+        val (type, id) = play.removePrefix(STREMIO_PLAY).split('/', limit = 2).takeIf { it.size == 2 }
+            ?: return StremioStreamResult.Failure(StremioStreamFailureReason.NO_PLAYABLE_STREAMS)
+        val loadedAddons = try {
+            addons(userInitiated = userInitiated)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: StremioSessionExpiredException) {
+            return StremioStreamResult.Failure(StremioStreamFailureReason.SESSION_EXPIRED, fallbackActive = false)
+        } catch (t: Throwable) {
+            val reason = if (isStremioSessionExpiredError(t)) {
+                StremioStreamFailureReason.SESSION_EXPIRED
+            } else {
+                StremioStreamFailureReason.AUTH_UNAVAILABLE
+            }
+            return StremioStreamResult.Failure(reason, fallbackActive = usingFallbackAddons)
+        }
+
+        val matching = loadedAddons.filter { it.serves("stream", type, id) }
+        if (matching.isEmpty()) {
+            return StremioStreamResult.Failure(StremioStreamFailureReason.NO_PLAYABLE_STREAMS, fallbackActive = usingFallbackAddons)
+        }
+
+        data class AddonStreamOutcome(
+            val links: List<Pair<String, String>>,
+            val timedOut: Boolean = false,
+            val failed: Boolean = false,
+        )
+
+        val outcomes = coroutineScope {
+            matching.map { a ->
+                async {
+                    requestPermits.withPermit {
+                        try {
+                            val streams = get("${a.base}/stream/$type/$id.json").arr("streams")
+                            val direct = streams.mapNotNull { s ->
+                                val url = s.str("url")?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
+                                val label = listOfNotNull(s.str("name"), s.str("title") ?: s.str("description"))
+                                    .joinToString(" · ")
+                                    .replace(Regex("""\s*\n\s*"""), " ")
+                                    .trim()
+                                label.ifEmpty { a.name }.take(140) to url
+                            }
+                            AddonStreamOutcome(links = direct)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            runCatching { android.util.Log.w("Stremio", "${a.name} streams failed (${t.javaClass.simpleName})") }
+                            AddonStreamOutcome(links = emptyList(), timedOut = isTimeoutError(t), failed = true)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val allLinks = outcomes.flatMap { it.links }
+        if (allLinks.isNotEmpty()) {
+            return StremioStreamResult.Success(allLinks, fallbackActive = usingFallbackAddons)
+        }
+        val anyTimedOut = outcomes.any { it.timedOut }
+        val anyFailed = outcomes.any { it.failed }
+        val reason = when {
+            anyTimedOut -> StremioStreamFailureReason.ADDON_TIMEOUT
+            anyFailed -> StremioStreamFailureReason.ADDON_UNAVAILABLE
+            else -> StremioStreamFailureReason.NO_PLAYABLE_STREAMS
+        }
+        if (anyFailed && sessionManager != null && providerId > 0L) {
+            sessionManager.recordTransientError(providerId, "stream", isAddon = true)
+        }
+        return StremioStreamResult.Failure(reason, fallbackActive = usingFallbackAddons)
+    }
+
+    /** The first direct link the account's stream add-ons give for [play] (a [STREMIO_PLAY] link), in add-on order; null if none. */
+    suspend fun stream(play: String): String? = when (val res = streamsResult(play, userInitiated = true)) {
+        is StremioStreamResult.Success -> res.streams.firstOrNull()?.second
+        is StremioStreamResult.Failure -> null
     }
 
     /** #41: every direct link for [play] across the stream add-ons, as (label, url) in add-on order; the label is the add-on's own name and title lines. */
-    suspend fun streams(play: String): List<Pair<String, String>> {
-        val (type, id) = play.removePrefix(STREMIO_PLAY).split('/', limit = 2).takeIf { it.size == 2 } ?: return emptyList()
-        return addons().filter { it.serves("stream", type, id) }.flatMap { a ->
-            val streams = runCatching { get("${a.base}/stream/$type/$id.json").arr("streams") }
-                .onFailure { android.util.Log.w("Stremio", "${a.name} streams failed: $it") }.getOrNull().orEmpty()
-            streams.mapNotNull { s ->
-                val url = s.str("url")?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
-                val label = listOfNotNull(s.str("name"), s.str("title") ?: s.str("description")).joinToString(" · ").replace(Regex("""\s*\n\s*"""), " ").trim()
-                label.ifEmpty { a.name }.take(140) to url
+    suspend fun streams(play: String): List<Pair<String, String>> = when (val res = streamsResult(play, userInitiated = true)) {
+        is StremioStreamResult.Success -> res.streams
+        is StremioStreamResult.Failure -> emptyList()
+    }
+
+    // Account-authenticated watch-history sync is suspended while direct add-on fallback is active (or session expired).
+    override suspend fun resumePoints(): List<ResumePoint> {
+        val sm = sessionManager
+        if (sm != null && providerId > 0L && (sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, authKey))) {
+            return emptyList()
+        }
+        return try {
+            auth.continueWatching(authKey)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (sm != null && providerId > 0L) {
+                sm.confirmAndReportError(
+                    providerId = providerId,
+                    providerName = providerName,
+                    authKey = authKey,
+                    operation = "datastoreGet",
+                    error = t,
+                    userInitiated = false,
+                    fallbackAllowed = allowAddonFallback(),
+                    confirmAuth = { key -> auth.userIdentity(key) },
+                )
             }
+            emptyList()
         }
     }
 
-    // shortcut: only titles in the chosen catalogs can show (the rest have no row here); add them to a category if people ask.
-    override suspend fun resumePoints() = auth.continueWatching(authKey)
-    override suspend fun reportProgress(p: ProgressReport) = auth.saveProgress(authKey, p)
+    override suspend fun reportProgress(p: ProgressReport) {
+        val sm = sessionManager
+        if (sm != null && providerId > 0L && (sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, authKey))) {
+            return
+        }
+        try {
+            auth.saveProgress(authKey, p)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (sm != null && providerId > 0L) {
+                sm.confirmAndReportError(
+                    providerId = providerId,
+                    providerName = providerName,
+                    authKey = authKey,
+                    operation = "datastorePut",
+                    error = t,
+                    userInitiated = false,
+                    fallbackAllowed = allowAddonFallback(),
+                    confirmAuth = { key -> auth.userIdentity(key) },
+                )
+            }
+        }
+    }
 
     companion object { const val MAX = 500 }
 }
@@ -452,4 +821,3 @@ internal fun extractStremioMetaTrailer(meta: JsonElement?): String? {
     streams.firstOrNull()?.first?.let { return it }
     return obj.str("trailer")?.trim()?.takeIf { it.isNotEmpty() }
 }
-

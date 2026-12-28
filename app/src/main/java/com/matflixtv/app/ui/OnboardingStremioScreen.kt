@@ -105,7 +105,7 @@ fun OnboardingStremioScreen(
         val target = when (step) {
             null -> linkFocus
             is ServerStep.Libraries -> continueFocus
-            is ServerStep.Code, is ServerStep.SignIn, is ServerStep.Failed -> stepFirstFocus
+            is ServerStep.Code, is ServerStep.SignIn, is ServerStep.ConfirmReconnect, is ServerStep.ConfirmAccountReplace, is ServerStep.Failed -> stepFirstFocus
             is ServerStep.Working, is ServerStep.Adding -> cancelFocus
             else -> cancelFocus
         }

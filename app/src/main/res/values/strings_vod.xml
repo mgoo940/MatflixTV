@@ -287,4 +287,18 @@
     <string name="vod_rec_none_here">No folders here</string>
     <string name="vod_rec_looking">Looking…</string>
     <string name="vod_see_more">See More</string>
+    <string name="vod_stremio_err_session_expired_title">Stremio session expired</string>
+    <string name="vod_stremio_err_session_expired">Your Stremio session has expired. Reconnect your Stremio account in Settings to play this title.</string>
+    <string name="vod_stremio_err_auth_unavailable_title">Stremio temporarily unavailable</string>
+    <string name="vod_stremio_err_auth_unavailable">Could not reach Stremio right now. Your account is still linked — please try again in a moment.</string>
+    <string name="vod_stremio_err_addon_unavailable_title">Add-on unavailable</string>
+    <string name="vod_stremio_err_addon_unavailable">The Stremio add-on providing this title could not be reached. Please try again or pick another source.</string>
+    <string name="vod_stremio_err_addon_timeout_title">Add-on timed out</string>
+    <string name="vod_stremio_err_addon_timeout">The Stremio add-on took too long to respond. Please try again or pick another source.</string>
+    <string name="vod_stremio_err_no_streams_title">No playable streams available</string>
+    <string name="vod_stremio_err_no_streams">No playable direct streams were returned for this title by your enabled Stremio add-ons.</string>
+    <string name="vod_stremio_err_source_failed_title">Playback source failed</string>
+    <string name="vod_stremio_err_source_failed">The selected playback source could not be played. Try another source or retry.</string>
+    <string name="vod_stremio_action_retry">Retry</string>
+    <string name="vod_stremio_action_other_source">Choose Another Source</string>
 </resources>

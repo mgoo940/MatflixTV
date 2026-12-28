@@ -18,8 +18,10 @@ import com.matflixtv.app.IptvApp
 import com.matflixtv.app.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -55,6 +57,7 @@ private val NON_PRODUCTION_NAME_REGEX = Regex(
 internal data class GhAsset(
     val name: String,
     @SerialName("browser_download_url") val url: String,
+    val size: Long? = null,
 )
 
 @Serializable
@@ -71,7 +74,106 @@ data class Update(
     val version: String,
     val apkUrl: String,
     val tag: String = "v$version",
+    val apkSizeBytes: Long? = null,
+    val releaseSummary: String? = null,
 )
+
+/** Status of the Android / Fire OS "Install unknown apps" permission for Matflix TV. */
+enum class InstallPermissionStatus {
+    GRANTED,
+    DENIED,
+    UNSUPPORTED_OR_UNKNOWN,
+}
+
+/** Sequential stages displayed in the central Update Progress modal. */
+enum class UpdateStage {
+    BACKUP,
+    DOWNLOAD,
+    VERIFY,
+    READY,
+    INSTALL,
+}
+
+/** Distinct user-friendly failure categories surfaced by the central Update Error modal. */
+enum class UpdateErrorKind {
+    DOWNLOAD_FAILED,
+    INSUFFICIENT_STORAGE,
+    PERMISSION_MISSING,
+    CORRUPT_APK,
+    SIGNATURE_MISMATCH,
+    WRONG_PACKAGE,
+    WRONG_CHANNEL,
+    INSTALL_CANCELLED,
+    INSTALL_FAILED,
+}
+
+/** Explicit UI state machine driving the central built-in updater modals. */
+sealed interface UpdateFlowState {
+    data object Idle : UpdateFlowState
+    data class Available(
+        val update: Update,
+        val manual: Boolean = false,
+    ) : UpdateFlowState
+    data class PermissionRequired(
+        val update: Update,
+        val recheckFailed: Boolean = false,
+    ) : UpdateFlowState
+    data class InProgress(
+        val update: Update,
+        val stage: UpdateStage,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = -1L,
+        val statusMessage: String = "",
+        val cancellable: Boolean = true,
+    ) : UpdateFlowState {
+        val percent: Int?
+            get() = if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else null
+    }
+    data class Handover(
+        val update: Update,
+        val apkFilePath: String,
+    ) : UpdateFlowState
+    data class Error(
+        val update: Update,
+        val kind: UpdateErrorKind,
+        val message: String,
+    ) : UpdateFlowState
+}
+
+/** Checks Android/Fire OS "Install unknown apps" permission without misreporting API 25 as granted. */
+fun checkInstallPermissionStatus(context: Context, sdkInt: Int = Build.VERSION.SDK_INT): InstallPermissionStatus {
+    if (sdkInt < Build.VERSION_CODES.O) return InstallPermissionStatus.UNSUPPORTED_OR_UNKNOWN
+    return runCatching {
+        if (context.packageManager.canRequestPackageInstalls()) {
+            InstallPermissionStatus.GRANTED
+        } else {
+            InstallPermissionStatus.DENIED
+        }
+    }.getOrDefault(InstallPermissionStatus.UNSUPPORTED_OR_UNKNOWN)
+}
+
+/** Formats a byte size cleanly for updater modals (e.g. "42.6 MB"). */
+fun formatUpdateSizeMb(bytes: Long?): String? {
+    if (bytes == null || bytes <= 0L) return null
+    val mb = bytes.toDouble() / (1024.0 * 1024.0)
+    return if (mb >= 10.0) {
+        String.format(java.util.Locale.ROOT, "%.1f MB", mb)
+    } else {
+        String.format(java.util.Locale.ROOT, "%.2f MB", mb)
+    }
+}
+
+/** Builds a short, compact release summary from GitHub release notes for the Update Available modal. */
+internal fun summarizeReleaseBody(body: String?): String? {
+    val raw = body?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val lines = plainNotes(raw, max = 320)
+        .lines()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(5)
+    return lines.joinToString("\n").takeIf { it.isNotBlank() }
+}
 
 enum class UpdateCheckResult {
     UPDATE_AVAILABLE,
@@ -188,6 +290,8 @@ internal fun selectLatestProductionUpdate(
         version = chosenTag.trimStart('v', 'V'),
         apkUrl = asset.url,
         tag = chosenTag,
+        apkSizeBytes = asset.size?.takeIf { it > 0L },
+        releaseSummary = summarizeReleaseBody(chosen.body),
     )
 }
 
@@ -276,12 +380,15 @@ class Updater(
         val pkg = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
         pkg != null && pkg.firstInstallTime > 0L && pkg.lastUpdateTime > pkg.firstInstallTime
     },
+    private val permissionStatusProvider: () -> InstallPermissionStatus = { checkInstallPermissionStatus(context) },
+    private val usableSpaceBytes: () -> Long = { runCatching { context.cacheDir.usableSpace }.getOrDefault(Long.MAX_VALUE) },
     /** Writes an automatic credential-free backup and returns its status message, before download (#195). */
     private val backup: suspend () -> String? = { null },
 ) {
     companion object {
         /** Enabled for verified Matflix TV releases from mgoo940/MatflixTV. */
         const val AUTO_UPDATES_ENABLED = true
+        private const val MIN_REQUIRED_FREE_BYTES = 100L * 1024L * 1024L
 
         internal val KEY_NOTES_SEEN = stringPreferencesKey("notes_seen")
         internal val KEY_NOTES_SEEN_CODE = intPreferencesKey("notes_seen_code")
@@ -293,15 +400,25 @@ class Updater(
     val available = MutableStateFlow<Update?>(null)
     /** The update prompt is open. Opens by itself once per version; About › Version opens it any time. */
     val prompt = MutableStateFlow(false)
+    /** True when opened explicitly by the user (Settings › About › Version), bypassing automatic screen deferrals. */
+    val manualPrompt = MutableStateFlow(false)
+    /** Current central modal flow state for the built-in updater. */
+    val flowState = MutableStateFlow<UpdateFlowState>(UpdateFlowState.Idle)
+    /** Cached "Install unknown apps" permission status refreshed on prompt open and Activity resume. */
+    val installPermission = MutableStateFlow(permissionStatusProvider())
     /** "Downloading… 40%", "Verifying update…", "Installing…", or null when idle. */
     val progress = MutableStateFlow<String?>(null)
     val error = MutableStateFlow<String?>(null)
+    val installedVersionName: String get() = currentVersion
     private val laterUntil = longPreferencesKey("update_later_until")
     private val notesSeen = KEY_NOTES_SEEN
     private val notesSeenCode = KEY_NOTES_SEEN_CODE
     private val lastInstalledVersion = KEY_LAST_INSTALLED_VERSION
     private val lastInstalledVersionCode = KEY_LAST_INSTALLED_VERSION_CODE
     @Volatile private var lastCheck = 0L
+    @Volatile private var activeDownloadJob: kotlinx.coroutines.Job? = null
+    @Volatile private var stagedApkFile: File? = null
+    @Volatile private var activeUpdateTarget: Update? = null
     /** Structured release notes for this version, shown once after an upgrade; null when closed. */
     val whatsNewRelease = MutableStateFlow<ReleaseNotes?>(null)
     /** Legacy plain-text mirror of [whatsNewRelease] for diagnostics and backwards compatibility. */
@@ -509,10 +626,80 @@ class Updater(
         lastCheck = System.currentTimeMillis()
         val u = selectLatestProductionUpdate(releases, currentVersion, urlPolicy)
         available.value = u
+        refreshInstallPermission()
         if (u != null && (manual || System.currentTimeMillis() >= (prefs.data.first()[laterUntil] ?: 0L))) {
+            manualPrompt.value = manual
+            if (flowState.value is UpdateFlowState.Idle || flowState.value is UpdateFlowState.Available) {
+                flowState.value = UpdateFlowState.Available(u, manual = manual)
+            }
             prompt.value = true
         }
         if (u != null) UpdateCheckResult.UPDATE_AVAILABLE else UpdateCheckResult.UP_TO_DATE
+    }
+
+    /** Opens the update modal immediately from Settings › About › Version without automatic-prompt deferral. */
+    fun openManualPrompt() {
+        val u = available.value ?: return
+        refreshInstallPermission()
+        manualPrompt.value = true
+        if (flowState.value is UpdateFlowState.Idle) {
+            flowState.value = UpdateFlowState.Available(u, manual = true)
+        }
+        prompt.value = true
+    }
+
+    /** Refreshes the cached "Install unknown apps" permission status. */
+    fun refreshInstallPermission(): InstallPermissionStatus {
+        val status = permissionStatusProvider()
+        installPermission.value = status
+        return status
+    }
+
+    /**
+     * Called from [com.matflixtv.app.MainActivity.onResume] when returning from device settings.
+     * Automatically rechecks install permission and resumes update preparation if now granted.
+     */
+    fun onHostResumed(scope: kotlinx.coroutines.CoroutineScope) {
+        val status = refreshInstallPermission()
+        val cur = flowState.value
+        if (cur is UpdateFlowState.PermissionRequired && status == InstallPermissionStatus.GRANTED) {
+            startDownloadFlow(cur.update, scope)
+        }
+    }
+
+    /**
+     * Entry point from the "Update Now" button in the central Update Available modal.
+     * Verifies install permission first on API 26+, showing the Fire TV / Android TV permission
+     * guidance modal if denied instead of failing mid-install.
+     */
+    fun beginUpdate(u: Update, scope: kotlinx.coroutines.CoroutineScope) {
+        activeUpdateTarget = u
+        manualPrompt.value = true
+        prompt.value = true
+        val status = refreshInstallPermission()
+        if (status == InstallPermissionStatus.DENIED) {
+            flowState.value = UpdateFlowState.PermissionRequired(u, recheckFailed = false)
+            return
+        }
+        startDownloadFlow(u, scope)
+    }
+
+    /** Called when the user selects "Check Again" on the Install Permission modal. */
+    fun recheckPermissionAndContinue(scope: kotlinx.coroutines.CoroutineScope) {
+        val cur = flowState.value as? UpdateFlowState.PermissionRequired ?: return
+        val status = refreshInstallPermission()
+        if (status == InstallPermissionStatus.DENIED) {
+            flowState.value = cur.copy(recheckFailed = true)
+        } else {
+            startDownloadFlow(cur.update, scope)
+        }
+    }
+
+    private fun startDownloadFlow(u: Update, scope: kotlinx.coroutines.CoroutineScope) {
+        if (activeDownloadJob?.isActive == true) return
+        activeDownloadJob = scope.launch {
+            install(u)
+        }
     }
 
     /** Asks GitHub for the latest release; [manual] ignores the 1-hour spacing and "Later". Returns false on failure. */
@@ -521,106 +708,293 @@ class Updater(
         UpdateCheckResult.RATE_LIMITED, UpdateCheckResult.FAILED -> false
     }
 
-    /** "Later" (or Back): the prompt stays closed for a day, then opens again on the next check. */
+    /** "Remind Me Later" (or Back on Available modal): postpones automatic prompts for 24 hours. */
     suspend fun later() {
         prompt.value = false
+        manualPrompt.value = false
+        if (flowState.value is UpdateFlowState.Available || flowState.value is UpdateFlowState.Error || flowState.value is UpdateFlowState.PermissionRequired) {
+            flowState.value = UpdateFlowState.Idle
+        }
+        error.value = null
         prefs.edit { it[laterUntil] = System.currentTimeMillis() + LATER_MS }
     }
 
+    /** Cancels an in-progress download or staged handover before PackageInstaller commit, deleting any temp APK. */
+    fun cancelUpdate() {
+        val cur = flowState.value
+        if (cur is UpdateFlowState.InProgress && !cur.cancellable) return
+        activeDownloadJob?.cancel()
+        activeDownloadJob = null
+        stagedApkFile?.delete()
+        stagedApkFile = null
+        File(context.cacheDir, MATFLIX_APK_NAME).delete()
+        progress.value = null
+        error.value = null
+        prompt.value = false
+        manualPrompt.value = false
+        flowState.value = UpdateFlowState.Idle
+    }
+
+    /**
+     * Runs stages 1–4 of the update pipeline (pre-update backup -> free-space check -> verified
+     * HTTPS download -> ApkVerifier security checks), stopping at [UpdateFlowState.Handover]
+     * ("Ready to install") so [PackageInstaller] is committed ONLY after explicit user confirmation
+     * via [confirmInstallHandover].
+     */
     suspend fun install(u: Update) = withContext(Dispatchers.IO) {
         if (progress.value != null) return@withContext
+        activeUpdateTarget = u
         error.value = null
         if (!urlPolicy.isTrustedReleaseAssetUrl(u.apkUrl, u.tag)) {
-            failed(context.getString(R.string.set_b_update_bad_url))
+            failed(context.getString(R.string.set_b_update_bad_url), UpdateErrorKind.DOWNLOAD_FAILED, u)
             return@withContext
         }
         val file = File(context.cacheDir, MATFLIX_APK_NAME)
+        file.delete()
+        stagedApkFile = null
+        var keepStagedFile = false
         try {
-            // #195: automatic credential-free backup before each in-app update.
-            progress.value = context.getString(R.string.set_b_backing_up)
+            // Stage 1: Automatic credential-free backup before each in-app update (#195).
+            val backupMsg = context.getString(R.string.set_b_backing_up)
+            progress.value = backupMsg
+            flowState.value = UpdateFlowState.InProgress(
+                update = u,
+                stage = UpdateStage.BACKUP,
+                totalBytes = u.apkSizeBytes ?: -1L,
+                statusMessage = backupMsg,
+                cancellable = true,
+            )
             val saved = try { backup() } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.w("Updater", "Backup before update failed", e)
                 context.getString(R.string.set_b_backup_failed_updating)
             }
-            if (saved != null) { progress.value = saved; kotlinx.coroutines.delay(2_500) }
-            progress.value = context.getString(R.string.set_b_downloading)
+            if (saved != null) {
+                progress.value = saved
+                flowState.value = UpdateFlowState.InProgress(
+                    update = u,
+                    stage = UpdateStage.BACKUP,
+                    totalBytes = u.apkSizeBytes ?: -1L,
+                    statusMessage = saved,
+                    cancellable = true,
+                )
+            }
+
+            // Free storage check before downloading APK.
+            val requiredBytes = maxOf((u.apkSizeBytes ?: 0L) * 2L, MIN_REQUIRED_FREE_BYTES)
+            val freeBytes = usableSpaceBytes()
+            if (freeBytes in 0L until requiredBytes) {
+                Log.w("Updater", "Insufficient storage for update: free=$freeBytes required=$requiredBytes")
+                failed(context.getString(R.string.upd_error_storage), UpdateErrorKind.INSUFFICIENT_STORAGE, u)
+                return@withContext
+            }
+
+            // Stage 2: Download update with live byte & percentage tracking.
+            val dlLabel = context.getString(R.string.set_b_downloading)
+            progress.value = dlLabel
+            flowState.value = UpdateFlowState.InProgress(
+                update = u,
+                stage = UpdateStage.DOWNLOAD,
+                downloadedBytes = 0L,
+                totalBytes = u.apkSizeBytes ?: -1L,
+                statusMessage = dlLabel,
+                cancellable = true,
+            )
             executeVerifiedDownload(u).use { r ->
                 val body = r.body ?: throw IOException("empty response body")
-                val total = body.contentLength()
+                val contentLength = body.contentLength()
+                val total = if (contentLength > 0L) contentLength else (u.apkSizeBytes ?: -1L)
                 body.byteStream().use { input ->
                     file.outputStream().use { out ->
-                        val buf = ByteArray(64 * 1024); var done = 0L; var n: Int
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        var n: Int
+                        var lastUiMs = 0L
                         while (input.read(buf).also { n = it } >= 0) {
-                            out.write(buf, 0, n); done += n
-                            if (total > 0) progress.value = context.getString(R.string.set_b_downloading_pct, (done * 100 / total).toInt())
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                            out.write(buf, 0, n)
+                            done += n
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUiMs >= 100L || (total > 0L && done >= total)) {
+                                lastUiMs = nowMs
+                                val pctMsg = if (total > 0L) {
+                                    context.getString(R.string.set_b_downloading_pct, ((done * 100L) / total).toInt().coerceIn(0, 100))
+                                } else {
+                                    dlLabel
+                                }
+                                progress.value = pctMsg
+                                flowState.value = UpdateFlowState.InProgress(
+                                    update = u,
+                                    stage = UpdateStage.DOWNLOAD,
+                                    downloadedBytes = done,
+                                    totalBytes = total,
+                                    statusMessage = pctMsg,
+                                    cancellable = true,
+                                )
+                            }
                         }
                     }
                 }
             }
-            progress.value = context.getString(R.string.set_b_verifying)
+
+            // Stage 3: Verify downloaded APK (archive integrity, package ID, production channel, versionCode, signing cert).
+            val verifyMsg = context.getString(R.string.set_b_verifying)
+            progress.value = verifyMsg
+            flowState.value = UpdateFlowState.InProgress(
+                update = u,
+                stage = UpdateStage.VERIFY,
+                downloadedBytes = file.length(),
+                totalBytes = file.length(),
+                statusMessage = verifyMsg,
+                cancellable = true,
+            )
             when (val verification = apkVerifier.verify(file)) {
                 is ApkVerificationResult.Verified -> Unit
                 ApkVerificationResult.CorruptArchive -> {
-                    failed(context.getString(R.string.set_b_update_corrupt_apk))
+                    failed(context.getString(R.string.upd_error_corrupt), UpdateErrorKind.CORRUPT_APK, u)
                     return@withContext
                 }
                 is ApkVerificationResult.PackageMismatch -> {
                     Log.w("Updater", "Rejected APK with unexpected package ${verification.actualPackage} (expected ${verification.expectedPackage})")
-                    failed(context.getString(R.string.set_b_update_wrong_package))
+                    failed(context.getString(R.string.upd_error_wrong_package), UpdateErrorKind.WRONG_PACKAGE, u)
                     return@withContext
                 }
                 is ApkVerificationResult.NonProductionBuild -> {
                     Log.w("Updater", "Rejected non-production APK build channel: ${verification.actualChannel}")
-                    failed(context.getString(R.string.set_b_update_not_production))
+                    failed(context.getString(R.string.upd_error_wrong_channel), UpdateErrorKind.WRONG_CHANNEL, u)
                     return@withContext
                 }
                 is ApkVerificationResult.VersionNotNewer -> {
                     Log.w("Updater", "Rejected APK versionCode ${verification.archiveVersionCode} <= installed ${verification.installedVersionCode}")
-                    failed(context.getString(R.string.set_b_update_not_newer))
+                    failed(context.getString(R.string.set_b_update_not_newer), UpdateErrorKind.CORRUPT_APK, u)
                     return@withContext
                 }
                 ApkVerificationResult.SignatureMismatch -> {
                     Log.w("Updater", "Rejected APK due to signing certificate mismatch")
-                    failed(context.getString(R.string.set_b_update_wrong_signature))
+                    failed(context.getString(R.string.upd_error_signature), UpdateErrorKind.SIGNATURE_MISMATCH, u)
                     return@withContext
                 }
             }
-            progress.value = context.getString(R.string.set_b_installing)
-            val installer = context.packageManager.packageInstaller
-            val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
-            installer.openSession(id).use { s ->
-                s.openWrite(MATFLIX_APK_NAME, 0, file.length()).use { out -> file.inputStream().use { it.copyTo(out) }; s.fsync(out) }
-                // Mutable: the installer adds the status extras UpdateReceiver reads.
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-                reopenMarker(context).createNewFile()
-                s.commit(PendingIntent.getBroadcast(context, id, Intent(context, UpdateReceiver::class.java), flags).intentSender)
-            }
+
+            // Stage 4: Ready to install — wait for explicit user handover confirmation before PackageInstaller commit.
+            keepStagedFile = true
+            stagedApkFile = file
+            progress.value = null
+            flowState.value = UpdateFlowState.Handover(update = u, apkFilePath = file.absolutePath)
+            prompt.value = true
+        } catch (e: CancellationException) {
+            file.delete()
+            stagedApkFile = null
+            progress.value = null
+            throw e
         } catch (e: UntrustedUpdateUrlException) {
             Log.w("Updater", "Rejected update download URL/redirect: ${e.message}")
-            failed(context.getString(R.string.set_b_update_bad_url))
+            failed(context.getString(R.string.set_b_update_bad_url), UpdateErrorKind.DOWNLOAD_FAILED, u)
         } catch (e: HttpStatusException) {
             Log.w("Updater", "Update download HTTP error: ${e.code}", e)
             val msg = if (e.code == 403 || e.code == 429) {
                 context.getString(R.string.set_b_check_rate_limited)
             } else {
-                context.getString(R.string.set_b_update_failed_retry, "HTTP ${e.code}")
+                context.getString(R.string.upd_error_download, "HTTP ${e.code}")
             }
-            failed(msg)
+            failed(msg, UpdateErrorKind.DOWNLOAD_FAILED, u)
         } catch (e: Exception) {
-            if (e is CancellationException) throw e
             Log.w("Updater", "Update failed", e)
-            failed(context.getString(R.string.set_b_update_failed_retry, e.message ?: e.javaClass.simpleName))
+            failed(
+                context.getString(R.string.upd_error_download, e.message ?: e.javaClass.simpleName),
+                UpdateErrorKind.DOWNLOAD_FAILED,
+                u,
+            )
         } finally {
-            file.delete()
+            if (!keepStagedFile) {
+                file.delete()
+            }
         }
     }
 
-    internal fun failed(message: String) { progress.value = null; error.value = message; prompt.value = true }
+    /**
+     * Stage 5: Commits the previously verified APK to Android's [PackageInstaller] ONLY after
+     * the user explicitly selects "Install Update" in the Installation Handover modal.
+     */
+    suspend fun confirmInstallHandover() = withContext(Dispatchers.IO) {
+        val handover = flowState.value as? UpdateFlowState.Handover ?: return@withContext
+        val u = handover.update
+        if (refreshInstallPermission() == InstallPermissionStatus.DENIED) {
+            failed(context.getString(R.string.upd_error_permission), UpdateErrorKind.PERMISSION_MISSING, u)
+            return@withContext
+        }
+        val file = stagedApkFile?.takeIf { it.exists() } ?: File(handover.apkFilePath).takeIf { it.exists() }
+        if (file == null) {
+            failed(context.getString(R.string.upd_error_corrupt), UpdateErrorKind.CORRUPT_APK, u)
+            return@withContext
+        }
+        try {
+            val installMsg = context.getString(R.string.set_b_installing)
+            progress.value = installMsg
+            flowState.value = UpdateFlowState.InProgress(
+                update = u,
+                stage = UpdateStage.INSTALL,
+                downloadedBytes = file.length(),
+                totalBytes = file.length(),
+                statusMessage = installMsg,
+                cancellable = false,
+            )
+            val installer = context.packageManager.packageInstaller
+            val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+            installer.openSession(id).use { s ->
+                s.openWrite(MATFLIX_APK_NAME, 0, file.length()).use { out ->
+                    file.inputStream().use { it.copyTo(out) }
+                    s.fsync(out)
+                }
+                // Mutable: the installer adds the status extras UpdateReceiver reads.
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                reopenMarker(context).createNewFile()
+                s.commit(PendingIntent.getBroadcast(context, id, Intent(context, UpdateReceiver::class.java), flags).intentSender)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("Updater", "PackageInstaller commit failed", e)
+            reopenMarker(context).delete()
+            failed(
+                context.getString(R.string.upd_error_install_failed, e.message ?: e.javaClass.simpleName),
+                UpdateErrorKind.INSTALL_FAILED,
+                u,
+            )
+        } finally {
+            file.delete()
+            stagedApkFile = null
+        }
+    }
 
-    /** The installer is up (or was cancelled). The prompt stays open behind it: Android TV closes the installer when the
-     *  user goes to Settings to allow installs, and they come back to Update now. */
-    internal fun waitingForUser() { progress.value = null }
+    internal fun failed(
+        message: String,
+        kind: UpdateErrorKind = UpdateErrorKind.INSTALL_FAILED,
+        update: Update? = activeUpdateTarget ?: available.value,
+    ) {
+        progress.value = null
+        error.value = message
+        prompt.value = true
+        if (update != null) {
+            flowState.value = UpdateFlowState.Error(update = update, kind = kind, message = message)
+        }
+    }
+
+    internal fun installCancelledByUser() {
+        val u = activeUpdateTarget ?: available.value
+        val msg = context.getString(R.string.upd_error_cancelled)
+        progress.value = null
+        error.value = msg
+        prompt.value = true
+        if (u != null) {
+            flowState.value = UpdateFlowState.Error(update = u, kind = UpdateErrorKind.INSTALL_CANCELLED, message = msg)
+        }
+    }
+
+    /** The installer confirmation screen is active (or completed). Keeps flow alive without force-terminating. */
+    internal fun waitingForUser() {
+        progress.value = null
+    }
 }
 
 /** Exists while a one-click update is installing: BootReceiver reopens the app once it's replaced. */
@@ -644,16 +1018,25 @@ class UpdateReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_SUCCESS -> updater.waitingForUser() // the app restarts as the new version
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 reopenMarker(context).delete()
-                updater.waitingForUser() // the user pressed Cancel
+                updater.installCancelledByUser()
             }
             else -> {
                 reopenMarker(context).delete()
-                updater.failed(
-                    context.getString(
-                        R.string.set_b_install_failed,
-                        intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: context.getString(R.string.set_b_install_error, status),
-                    ),
-                )
+                val detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                    ?: context.getString(R.string.set_b_install_error, status)
+                val kind = when (status) {
+                    PackageInstaller.STATUS_FAILURE_STORAGE -> UpdateErrorKind.INSUFFICIENT_STORAGE
+                    PackageInstaller.STATUS_FAILURE_INVALID -> UpdateErrorKind.CORRUPT_APK
+                    PackageInstaller.STATUS_FAILURE_CONFLICT -> UpdateErrorKind.SIGNATURE_MISMATCH
+                    else -> UpdateErrorKind.INSTALL_FAILED
+                }
+                val msg = when (kind) {
+                    UpdateErrorKind.INSUFFICIENT_STORAGE -> context.getString(R.string.upd_error_storage)
+                    UpdateErrorKind.CORRUPT_APK -> context.getString(R.string.upd_error_corrupt)
+                    UpdateErrorKind.SIGNATURE_MISMATCH -> context.getString(R.string.upd_error_signature)
+                    else -> context.getString(R.string.upd_error_install_failed, detail)
+                }
+                updater.failed(msg, kind = kind)
             }
         }
     }

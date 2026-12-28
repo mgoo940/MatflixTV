@@ -219,6 +219,109 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // --- Settings › Media Servers › Stremio (connection info & manual diagnostics) ---
+
+    val stremioMeta: StateFlow<Map<Long, com.matflixtv.app.data.source.StremioAccountMeta>>
+        get() = c.stremioSession.metaByProvider
+    val stremioTesting = MutableStateFlow<Set<Long>>(emptySet())
+    val stremioTestMessage = MutableStateFlow<Map<Long, String>>(emptyMap())
+    val stremioAddonTesting = MutableStateFlow<Set<String>>(emptySet())
+
+    fun ensureStremioSessionLoaded() {
+        viewModelScope.launch { c.stremioSession.ensureLoaded() }
+    }
+
+    fun stremioConnectionStatus(
+        provider: ProviderEntity,
+        fallbackEnabled: Boolean,
+    ): com.matflixtv.app.data.source.StremioConnectionStatus =
+        c.stremioSession.connectionStatus(provider, fallbackEnabled)
+
+    fun testStremioConnection(providerId: Long) {
+        if (providerId in stremioTesting.value) return
+        viewModelScope.launch {
+            stremioTesting.value = stremioTesting.value + providerId
+            stremioTestMessage.value = stremioTestMessage.value - providerId
+            try {
+                c.stremioSession.ensureLoaded()
+                val provider = c.db.providerDao().get(providerId) ?: return@launch
+                val authKey = provider.password.orEmpty()
+                val directUrls = com.matflixtv.app.data.source.addonUrls(authKey)
+                if (directUrls != null) {
+                    val loaded = directUrls.mapNotNull { url ->
+                        runCatching { c.stremioAuth.addon(url) }.getOrNull()
+                    }
+                    if (loaded.isNotEmpty()) {
+                        c.stremioSession.recordDirectAddons(providerId, loaded)
+                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                    } else {
+                        c.stremioSession.recordTransientError(providerId, "test_connection", isAddon = true)
+                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_unavailable))
+                    }
+                    return@launch
+                }
+                val fallbackOn = settings.value.allowStremioAddonFallback
+                try {
+                    val identity = c.stremioAuth.userIdentity(authKey)
+                    val addons = c.stremioAuth.addons(authKey)
+                    c.stremioSession.recordAuthSuccess(providerId, authKey, addons = addons, email = identity)
+                    stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    val outcome = c.stremioSession.confirmAndReportError(
+                        providerId = providerId,
+                        providerName = provider.name,
+                        authKey = authKey,
+                        error = e,
+                        userInitiated = false,
+                        operation = "test_connection",
+                        fallbackAllowed = fallbackOn,
+                        confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
+                    )
+                    val msg = when (outcome) {
+                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.RECOVERED_VALID ->
+                            str(R.string.stremio_test_connected)
+                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED -> {
+                            val hasCached = c.stremioSession.getCachedAddonUrls(providerId).isNotEmpty()
+                            if (fallbackOn && hasCached) {
+                                c.stremioSession.setFallbackActive(providerId, true)
+                                str(R.string.stremio_test_expired_fallback)
+                            } else {
+                                str(R.string.stremio_test_expired)
+                            }
+                        }
+                        else -> str(R.string.stremio_test_unavailable)
+                    }
+                    stremioTestMessage.value = stremioTestMessage.value + (providerId to msg)
+                }
+            } finally {
+                stremioTesting.value = stremioTesting.value - providerId
+            }
+        }
+    }
+
+    fun testStremioAddon(providerId: Long, urlDigest: String) {
+        val key = "$providerId:$urlDigest"
+        if (key in stremioAddonTesting.value) return
+        viewModelScope.launch {
+            stremioAddonTesting.value = stremioAddonTesting.value + key
+            try {
+                c.stremioSession.ensureLoaded()
+                val provider = c.db.providerDao().get(providerId)
+                val url = c.stremioSession.resolveAddonUrlByDigest(providerId, urlDigest, provider?.password)
+                val health = if (url.isNullOrBlank()) {
+                    com.matflixtv.app.data.source.StremioAddonHealth.UNAVAILABLE
+                } else {
+                    c.stremioAuth.testAddon(url)
+                }
+                c.stremioSession.recordAddonTestResult(providerId, urlDigest, health)
+            } finally {
+                stremioAddonTesting.value = stremioAddonTesting.value - key
+            }
+        }
+    }
+
     /** A media server's name, address or (SMB) login edited in place; a new address or login loads it again. */
     fun editServer(id: Long, resync: Boolean, change: (com.matflixtv.app.data.db.ProviderEntity) -> com.matflixtv.app.data.db.ProviderEntity) {
         viewModelScope.launch {

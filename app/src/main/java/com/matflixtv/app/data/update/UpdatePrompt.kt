@@ -36,25 +36,123 @@ import kotlinx.coroutines.launch
 import com.matflixtv.app.ui.MenuFrame
 import com.matflixtv.app.ui.MenuItem
 
-/** The update prompt, over every screen. The download runs in [background], so closing the prompt doesn't stop it. */
+/**
+ * Gate for automatic (non-manual) update prompts so they never interrupt onboarding,
+ * initial loading, active fullscreen playback, multi-watch, settings, or critical dialogs.
+ * Manual checks from Settings › About › Version always bypass this gate.
+ */
+internal fun canShowAutomaticUpdatePrompt(
+    top: com.matflixtv.app.ui.Screen,
+    manual: Boolean,
+    flowState: UpdateFlowState,
+    hasSubscriptionPrompt: Boolean = false,
+    hasStremioPrompt: Boolean = false,
+    hasParentalPrompt: Boolean = false,
+    hasPairingPrompt: Boolean = false,
+    hasRecordingPrompt: Boolean = false,
+): Boolean {
+    if (manual) return true
+    if (flowState is UpdateFlowState.InProgress ||
+        flowState is UpdateFlowState.Handover ||
+        flowState is UpdateFlowState.PermissionRequired ||
+        flowState is UpdateFlowState.Error
+    ) {
+        return true
+    }
+    if (hasSubscriptionPrompt || hasStremioPrompt || hasParentalPrompt || hasPairingPrompt || hasRecordingPrompt) {
+        return false
+    }
+    return when (top) {
+        com.matflixtv.app.ui.Screen.Home,
+        com.matflixtv.app.ui.Screen.Live,
+        com.matflixtv.app.ui.Screen.Vod,
+        com.matflixtv.app.ui.Screen.Search,
+        com.matflixtv.app.ui.Screen.Recordings,
+        com.matflixtv.app.ui.Screen.Sports,
+        -> true
+        com.matflixtv.app.ui.Screen.Loading,
+        is com.matflixtv.app.ui.Screen.Setup,
+        is com.matflixtv.app.ui.Screen.Settings,
+        is com.matflixtv.app.ui.Screen.Player,
+        is com.matflixtv.app.ui.Screen.MultiWatch,
+        is com.matflixtv.app.ui.Screen.Detail,
+        is com.matflixtv.app.ui.Screen.SportsMatch,
+        -> false
+    }
+}
+
+/** Central built-in updater modal host replacing the legacy side panel. */
 @Composable
-fun UpdatePrompt(updater: Updater, background: CoroutineScope) {
+fun UpdatePrompt(
+    updater: Updater,
+    background: CoroutineScope,
+    top: com.matflixtv.app.ui.Screen = com.matflixtv.app.ui.Screen.Home,
+    hasSubscriptionPrompt: Boolean = false,
+    hasStremioPrompt: Boolean = false,
+    hasParentalPrompt: Boolean = false,
+    hasPairingPrompt: Boolean = false,
+    hasRecordingPrompt: Boolean = false,
+) {
     val open by updater.prompt.collectAsState()
+    val manual by updater.manualPrompt.collectAsState()
     val update by updater.available.collectAsState()
-    val progress by updater.progress.collectAsState()
-    val error by updater.error.collectAsState()
+    val flowState by updater.flowState.collectAsState()
+    val permission by updater.installPermission.collectAsState()
     val scope = rememberCoroutineScope()
-    val u = update ?: return
+    val context = androidx.compose.ui.platform.LocalContext.current
+
     if (!open) return
-    MenuFrame(stringResource(R.string.set_b_update_available, u.version), onDismiss = { scope.launch { updater.later() } }) { first ->
-        // No release notes here: they show once, after the update (What's new).
-        val body = error ?: progress ?: stringResource(R.string.set_b_update_ready)
-        Text(body, fontSize = 15.sp, color = Color.White, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
-        if (progress != null) MenuItem(stringResource(R.string.set_b_hide), Modifier.focusRequester(first)) { updater.prompt.value = false }
-        else {
-            MenuItem(if (error != null) stringResource(R.string.set_b_try_again) else stringResource(R.string.set_b_update_now), Modifier.focusRequester(first)) { background.launch { updater.install(u) } }
-            MenuItem(stringResource(R.string.set_b_later), Modifier) { scope.launch { updater.later() } }
-        }
+    val effectiveState = when (flowState) {
+        UpdateFlowState.Idle -> update?.let { UpdateFlowState.Available(it, manual = manual) } ?: return
+        else -> flowState
+    }
+    if (!canShowAutomaticUpdatePrompt(
+            top = top,
+            manual = manual,
+            flowState = effectiveState,
+            hasSubscriptionPrompt = hasSubscriptionPrompt,
+            hasStremioPrompt = hasStremioPrompt,
+            hasParentalPrompt = hasParentalPrompt,
+            hasPairingPrompt = hasPairingPrompt,
+            hasRecordingPrompt = hasRecordingPrompt,
+        )
+    ) {
+        return
+    }
+
+    when (effectiveState) {
+        is UpdateFlowState.Available -> UpdateAvailableModal(
+            update = effectiveState.update,
+            currentVersion = updater.installedVersionName,
+            permissionStatus = permission,
+            onUpdateNow = { updater.beginUpdate(effectiveState.update, background) },
+            onRemindLater = { scope.launch { updater.later() } },
+        )
+        is UpdateFlowState.PermissionRequired -> UpdatePermissionModal(
+            recheckFailed = effectiveState.recheckFailed,
+            onOpenSettings = { openInstallUnknownAppsSettings(context) },
+            onCheckAgain = { updater.recheckPermissionAndContinue(background) },
+            onCancel = { scope.launch { updater.later() } },
+        )
+        is UpdateFlowState.InProgress -> UpdateProgressModal(
+            state = effectiveState,
+            onCancel = { updater.cancelUpdate() },
+        )
+        is UpdateFlowState.Handover -> UpdateHandoverModal(
+            update = effectiveState.update,
+            onInstallUpdate = { background.launch { updater.confirmInstallHandover() } },
+            onCancel = { updater.cancelUpdate() },
+        )
+        is UpdateFlowState.Error -> UpdateErrorModal(
+            state = effectiveState,
+            onRetry = { updater.beginUpdate(effectiveState.update, background) },
+            onOpenSettings = {
+                openInstallUnknownAppsSettings(context)
+                updater.beginUpdate(effectiveState.update, background)
+            },
+            onClose = { scope.launch { updater.later() } },
+        )
+        UpdateFlowState.Idle -> Unit
     }
 }
 

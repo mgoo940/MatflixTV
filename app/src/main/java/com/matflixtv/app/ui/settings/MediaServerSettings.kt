@@ -3,6 +3,7 @@ package com.matflixtv.app.ui.settings
 import com.matflixtv.app.data.source.categories
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,11 +12,16 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.room.withTransaction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.Composable
@@ -73,6 +79,7 @@ sealed interface ServerStep {
     /** [provider] is the playlist to add, its skipLibraries filled in from [skip] by add(). */
     data class Libraries(val name: String, val libs: List<Triple<String, String, Kind>>, val skip: Set<String>, val provider: ProviderEntity) : ServerStep
     data class ConfirmReconnect(val identity: String) : ServerStep
+    data class ConfirmAccountReplace(val previousIdentity: String, val newIdentity: String) : ServerStep
     data class Adding(val progress: String) : ServerStep
     data class Done(val text: String, @StringRes val titleRes: Int = R.string.set_b_plex_added) : ServerStep
     data class Failed(val text: String) : ServerStep
@@ -106,12 +113,16 @@ abstract class ServerAddFlow(protected val c: AppContainer, private val scope: C
         step.value = l.copy(skip = if (key in l.skip) l.skip - key else l.skip + key)
     }
 
+    protected open suspend fun onProviderAdded(id: Long, provider: ProviderEntity) {}
+
     fun add() {
         val l = step.value as? ServerStep.Libraries ?: return
         if (!step.compareAndSet(l, ServerStep.Adding(""))) return
         launchStep {
-            val id = c.providerRepository.add(l.provider.copy(skipLibraries = l.skip.joinToString(",")))
+            val savedProvider = l.provider.copy(skipLibraries = l.skip.joinToString(","))
+            val id = c.providerRepository.add(savedProvider)
             try {
+                onProviderAdded(id, savedProvider)
                 val r = c.providerRepository.syncNow(id) { step.value = ServerStep.Adding(it) }
                 step.value = ServerStep.Done(r.summary())
             } catch (e: Exception) { c.providerRepository.remove(id); throw e } // no half-added server
@@ -287,24 +298,52 @@ class StremioAddFlow(
     override val addressStart = "https://"
     private val addons = LinkedHashMap<String, com.matflixtv.app.data.source.StremioAddon>()
 
-    private data class PendingLegacyReconnect(val providerId: Long, val key: String, val identity: String)
+    private data class PendingLegacyReconnect(
+        val providerId: Long,
+        val key: String,
+        val identity: String,
+        val addons: List<com.matflixtv.app.data.source.StremioAddon>,
+        val authMethod: com.matflixtv.app.data.source.StremioAuthMethod,
+    )
+
+    private data class PendingAccountReplace(
+        val providerId: Long,
+        val key: String,
+        val previousIdentity: String,
+        val newIdentity: String,
+        val addons: List<com.matflixtv.app.data.source.StremioAddon>,
+        val authMethod: com.matflixtv.app.data.source.StremioAuthMethod,
+    )
 
     private var reconnectProviderId: Long? = null
     private var pendingLegacyReconnect: PendingLegacyReconnect? = null
+    private var pendingAccountReplace: PendingAccountReplace? = null
+    private var lastAuthMethod: com.matflixtv.app.data.source.StremioAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.QR_CODE
+    private var pendingVerifiedAddons: List<com.matflixtv.app.data.source.StremioAddon> = emptyList()
 
     /** #42 Add-ons by address, no account. */
-    fun startAddons() { reconnectProviderId = null; pendingLegacyReconnect = null; addons.clear(); step.value = ServerStep.Address }
+    fun startAddons() {
+        reconnectProviderId = null
+        pendingLegacyReconnect = null
+        pendingAccountReplace = null
+        lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.DIRECT_ADDONS
+        addons.clear()
+        step.value = ServerStep.Address
+    }
 
     /** Reconnects an existing Stremio account in place, preserving its catalogues, favourites, history, and progress. */
     fun startReconnect(providerId: Long) {
         reconnectProviderId = providerId
         pendingLegacyReconnect = null
+        pendingAccountReplace = null
         start()
     }
 
     override fun cancel() {
         reconnectProviderId = null
         pendingLegacyReconnect = null
+        pendingAccountReplace = null
+        pendingVerifiedAddons = emptyList()
         super.cancel()
     }
 
@@ -321,10 +360,13 @@ class StremioAddFlow(
     fun addonsDone() = launchStep {
         step.value = ServerStep.Working(R.string.set_b_jf_connecting)
         if (addons.values.all { it.catalogs.isEmpty() }) { val u = com.matflixtv.app.data.source.CINEMETA; addons[u] = auth.addon(u) }
-        libraries("Stremio add-ons", auth.catalogs(addons.values.toList()), ProviderType.STREMIO, STREMIO_ADDONS_URL, "", com.matflixtv.app.data.source.STREMIO_ADDONS + addons.keys.joinToString("\n"))
+        pendingVerifiedAddons = addons.values.toList()
+        lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.DIRECT_ADDONS
+        libraries("Stremio add-ons", auth.catalogs(pendingVerifiedAddons), ProviderType.STREMIO, STREMIO_ADDONS_URL, "", com.matflixtv.app.data.source.STREMIO_ADDONS + addons.keys.joinToString("\n"))
     }
 
     override fun start() = launchStep {
+        lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.QR_CODE
         var key: String? = null
         while (key == null) { // a new code every 10 minutes
             step.value = ServerStep.Working(R.string.set_b_jf_connecting)
@@ -332,61 +374,124 @@ class StremioAddFlow(
             step.value = ServerStep.Code(l.code, R.string.set_b_stremio_code_expl, l.url.takeIf { it.isNotBlank() })
             repeat(300) { if (key == null) { delay(2_000); key = auth.readLink(l.code) } }
         }
-        signedIn(key!!, emailHint = null)
+        signedIn(key!!, emailHint = null, method = com.matflixtv.app.data.source.StremioAuthMethod.QR_CODE)
     }
 
-    override fun usePassword() = launchStep { step.value = ServerStep.SignIn("Stremio") }
+    override fun usePassword() = launchStep {
+        lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.EMAIL_PASSWORD
+        step.value = ServerStep.SignIn("Stremio")
+    }
     override fun setUser(u: String) { (step.value as? ServerStep.SignIn)?.let { step.value = it.copy(user = u, error = null) } }
     override fun setPassword(p: String) { (step.value as? ServerStep.SignIn)?.let { step.value = it.copy(password = p, error = null) } }
 
     override fun signIn() {
         val s = step.value as? ServerStep.SignIn ?: return
+        val email = s.user.trim()
+        if (email.isEmpty() || s.password.isEmpty()) {
+            step.value = s.copy(error = c.appContext.getString(R.string.set_b_stremio_sign_in_empty))
+            return
+        }
         launchStep {
+            lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.EMAIL_PASSWORD
             step.value = ServerStep.Working(R.string.set_b_jf_connecting)
-            val email = s.user.trim()
+            // Never persist or log the Stremio password — only exchange it for an authKey in memory.
             val key = try { auth.withPassword(email, s.password) } catch (e: com.matflixtv.app.data.source.StremioException) {
                 step.value = s.copy(error = e.uiText(c.appContext) ?: e.text); return@launchStep // try again, email kept
             }
-            signedIn(key, emailHint = email.takeIf { it.isNotEmpty() }?.lowercase(java.util.Locale.ROOT))
+            signedIn(
+                key = key,
+                emailHint = email.lowercase(java.util.Locale.ROOT),
+                method = com.matflixtv.app.data.source.StremioAuthMethod.EMAIL_PASSWORD,
+            )
         }
     }
 
-    private suspend fun signedIn(key: String, emailHint: String?) {
+    override suspend fun onProviderAdded(id: Long, provider: ProviderEntity) {
+        if (provider.type != ProviderType.STREMIO) return
+        val key = provider.password.orEmpty()
+        if (com.matflixtv.app.data.source.addonUrls(key) != null) {
+            c.stremioSession.recordDirectAddons(id, pendingVerifiedAddons)
+        } else {
+            c.stremioSession.recordAccountLinked(
+                providerId = id,
+                email = provider.username,
+                authMethod = lastAuthMethod,
+                authKey = key,
+                addons = pendingVerifiedAddons,
+            )
+        }
+        pendingVerifiedAddons = emptyList()
+    }
+
+    private suspend fun signedIn(
+        key: String,
+        emailHint: String?,
+        method: com.matflixtv.app.data.source.StremioAuthMethod,
+    ) {
         step.value = ServerStep.Working(R.string.set_b_jf_connecting)
         // Verify the newly issued authKey works before touching any stored credentials.
         val verifiedAddons = auth.addons(key)
         val resolvedIdentity = runCatching { auth.userIdentity(key) }.getOrNull() ?: emailHint
-        val targetReconnectId = reconnectProviderId
-        if (targetReconnectId != null) {
-            val existing = c.db.providerDao().get(targetReconnectId)
-            if (existing != null && existing.type == ProviderType.STREMIO) {
-                val previousIdentity = existing.username?.trim()?.takeIf { it.isNotEmpty() }
-                when (evaluateStremioReconnectIdentity(previousIdentity, resolvedIdentity)) {
-                    StremioReconnectIdentityCheck.MATCHED -> {
-                        commitReconnect(existing, key, previousIdentity ?: resolvedIdentity.orEmpty())
-                        return
-                    }
-                    StremioReconnectIdentityCheck.MISMATCH -> {
-                        step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_different_account))
-                        return
-                    }
-                    StremioReconnectIdentityCheck.UNVERIFIED -> {
-                        step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
-                        return
-                    }
-                    StremioReconnectIdentityCheck.CONFIRM_LEGACY -> {
-                        val verified = resolvedIdentity!!.trim()
-                        pendingLegacyReconnect = PendingLegacyReconnect(existing.id, key, verified)
-                        step.value = ServerStep.ConfirmReconnect(verified)
-                        return
-                    }
+        val existingAccount = reconnectProviderId?.let { id ->
+            c.db.providerDao().get(id)?.takeIf { it.type == ProviderType.STREMIO }
+        } ?: c.db.providerDao().all().firstOrNull {
+            it.type == ProviderType.STREMIO &&
+                it.url != STREMIO_ADDONS_URL &&
+                com.matflixtv.app.data.source.addonUrls(it.password.orEmpty()) == null
+        }
+
+        if (existingAccount != null) {
+            val previousIdentity = existingAccount.username?.trim()?.takeIf { it.isNotEmpty() }
+            when (evaluateStremioReconnectIdentity(previousIdentity, resolvedIdentity)) {
+                StremioReconnectIdentityCheck.MATCHED -> {
+                    commitReconnect(
+                        existing = existingAccount,
+                        key = key,
+                        confirmedIdentity = previousIdentity ?: resolvedIdentity.orEmpty(),
+                        addons = verifiedAddons,
+                        method = method,
+                    )
+                    return
+                }
+                StremioReconnectIdentityCheck.MISMATCH -> {
+                    val prev = previousIdentity!!
+                    val next = resolvedIdentity!!.trim()
+                    pendingAccountReplace = PendingAccountReplace(
+                        providerId = existingAccount.id,
+                        key = key,
+                        previousIdentity = prev,
+                        newIdentity = next,
+                        addons = verifiedAddons,
+                        authMethod = method,
+                    )
+                    step.value = ServerStep.ConfirmAccountReplace(previousIdentity = prev, newIdentity = next)
+                    return
+                }
+                StremioReconnectIdentityCheck.UNVERIFIED -> {
+                    step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
+                    return
+                }
+                StremioReconnectIdentityCheck.CONFIRM_LEGACY -> {
+                    val verified = resolvedIdentity!!.trim()
+                    pendingLegacyReconnect = PendingLegacyReconnect(
+                        providerId = existingAccount.id,
+                        key = key,
+                        identity = verified,
+                        addons = verifiedAddons,
+                        authMethod = method,
+                    )
+                    step.value = ServerStep.ConfirmReconnect(verified)
+                    return
                 }
             }
-            reconnectProviderId = null
-            pendingLegacyReconnect = null
         }
+        reconnectProviderId = null
+        pendingLegacyReconnect = null
+        pendingAccountReplace = null
         val cats = auth.catalogs(verifiedAddons)
         if (cats.isEmpty()) { step.value = ServerStep.Failed(c.appContext.getString(R.string.set_b_stremio_no_catalogs)); return }
+        pendingVerifiedAddons = verifiedAddons
+        lastAuthMethod = method
         libraries("Stremio", cats, ProviderType.STREMIO, "https://api.strem.io", resolvedIdentity.orEmpty(), key)
     }
 
@@ -401,11 +506,80 @@ class StremioAddFlow(
                 step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
                 return@launchStep
             }
-            commitReconnect(existing, pending.key, pending.identity)
+            commitReconnect(existing, pending.key, pending.identity, pending.addons, pending.authMethod)
         }
     }
 
-    private suspend fun commitReconnect(existing: ProviderEntity, key: String, confirmedIdentity: String) {
+    /**
+     * Replaces an existing linked Stremio account in place after explicit user confirmation when a
+     * different Stremio account signs in. Removes old account favourites, watch history/progress,
+     * catalogue rows, cached add-ons, and connection metadata without creating duplicate providers.
+     */
+    fun confirmAccountReplace() {
+        val pending = pendingAccountReplace ?: return
+        launchStep {
+            val existing = c.db.providerDao().get(pending.providerId)
+            if (existing == null || existing.type != ProviderType.STREMIO) {
+                pendingAccountReplace = null
+                reconnectProviderId = null
+                step.value = ServerStep.Failed(c.appContext.getString(R.string.stremio_reconnect_unverified))
+                return@launchStep
+            }
+            step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
+            c.db.withTransaction {
+                c.db.favouriteDao().deleteForProvider(existing.id)
+                c.db.progressDao().deleteForProvider(existing.id)
+                c.db.movieDao().deleteForProvider(existing.id)
+                c.db.seriesDao().deleteForProvider(existing.id)
+                c.db.categoryDao().deleteForProvider(existing.id)
+                c.db.providerDao().update(
+                    existing.copy(
+                        username = pending.newIdentity,
+                        password = pending.key,
+                        lastSync = null,
+                        skipLibraries = "",
+                    ),
+                )
+            }
+            reconnectProviderId = null
+            pendingLegacyReconnect = null
+            pendingAccountReplace = null
+            c.stremioSession.clearAccountData(existing.id)
+            c.stremioSession.recordAccountLinked(
+                providerId = existing.id,
+                email = pending.newIdentity,
+                authMethod = pending.authMethod,
+                authKey = pending.key,
+                addons = pending.addons,
+            )
+            c.clearStremioCaches()
+            val syncOutcome = runCatching { c.providerRepository.syncNow(existing.id) }
+                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            step.value = if (syncOutcome.isSuccess) {
+                ServerStep.Done(
+                    text = c.appContext.getString(R.string.stremio_replaced),
+                    titleRes = R.string.stremio_replaced_title,
+                )
+            } else {
+                android.util.Log.w(
+                    "Stremio",
+                    "Stremio account replaced for provider=${existing.id}, but catalogue refresh failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
+                )
+                ServerStep.Done(
+                    text = c.appContext.getString(R.string.stremio_reconnected_sync_failed),
+                    titleRes = R.string.stremio_reconnected_partial_title,
+                )
+            }
+        }
+    }
+
+    private suspend fun commitReconnect(
+        existing: ProviderEntity,
+        key: String,
+        confirmedIdentity: String,
+        addons: List<com.matflixtv.app.data.source.StremioAddon>,
+        method: com.matflixtv.app.data.source.StremioAuthMethod,
+    ) {
         val updated = existing.copy(
             password = key,
             username = confirmedIdentity,
@@ -413,7 +587,15 @@ class StremioAddFlow(
         c.db.providerDao().update(updated)
         reconnectProviderId = null
         pendingLegacyReconnect = null
-        c.stremioSession.onReconnected(existing.id)
+        pendingAccountReplace = null
+        c.stremioSession.onReconnected(existing.id, newAuthKey = key)
+        c.stremioSession.recordAccountLinked(
+            providerId = existing.id,
+            email = confirmedIdentity,
+            authMethod = method,
+            authKey = key,
+            addons = addons,
+        )
         c.clearStremioCaches()
         step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
         val syncOutcome = runCatching { c.providerRepository.syncNow(existing.id) }
@@ -518,8 +700,21 @@ fun MediaServerPage(vm: SettingsViewModel, type: ProviderType, modifier: Modifie
             SettingRow(stringResource(R.string.set_b_stremio_addon_add), stringResource(R.string.set_b_stremio_addon_add_expl), null) { runCatching { first.requestFocus() }; vm.stremio.startAddons() }
         if (type == ProviderType.STREMIO && step == null) androidx.tv.material3.Text(stringResource(R.string.set_b_stremio_limit), fontSize = 12.sp,
             color = com.matflixtv.app.ui.theme.LocalTheme.current.colors.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp))
-        if (step == null || step is ServerStep.Done || step is ServerStep.Failed) providers.filter { it.type == type }.forEach { p ->
-            SettingRow(p.name, updatedLabel(p.lastSync), "›", Modifier.focusRequester(openers.getOrPut(p.id) { FocusRequester() })) { onOpen(p.id) }
+        if (step == null || step is ServerStep.Done || step is ServerStep.Failed) {
+            val matching = providers.filter { it.type == type }
+            if (type == ProviderType.STREMIO) {
+                StremioSettingsPanel(
+                    vm = vm,
+                    stremioProviders = matching,
+                    onReconnect = { providerId ->
+                        runCatching { first.requestFocus() }
+                        vm.stremio.startReconnect(providerId)
+                    },
+                )
+            }
+            matching.forEach { p ->
+                SettingRow(p.name, updatedLabel(p.lastSync), "›", Modifier.focusRequester(openers.getOrPut(p.id) { FocusRequester() })) { onOpen(p.id) }
+            }
         }
     }
 }
@@ -534,6 +729,7 @@ internal fun serverStepHeader(flow: ServerAddFlow, s: ServerStep): Pair<String, 
     is ServerStep.SignIn -> stringResource(R.string.set_b_jf_sign_in_title, s.name) to (s.error ?: stringResource((flow as PasswordSignIn).signInExplRes))
     is ServerStep.Libraries -> stringResource(R.string.set_b_plex_pick_libraries, s.name) to ""
     is ServerStep.ConfirmReconnect -> stringResource(R.string.stremio_reconnect_confirm_title) to stringResource(R.string.stremio_reconnect_confirm_body, s.identity)
+    is ServerStep.ConfirmAccountReplace -> stringResource(R.string.stremio_replace_title) to stringResource(R.string.stremio_replace_body, s.newIdentity, s.previousIdentity)
     is ServerStep.Adding -> stringResource(R.string.set_b_plex_adding) to s.progress
     is ServerStep.Done -> stringResource(s.titleRes) to s.text
     is ServerStep.Failed -> stringResource(R.string.set_b_plex_failed_title) to s.text
@@ -579,9 +775,79 @@ internal fun ServerFlowStepBody(
         is ServerStep.Code -> if (flow is PasswordSignIn) SettingRow(stringResource(flow.usePasswordRes), "", null, firstMod.testTag("stremio_use_password_row")) { stay { flow.usePassword() } }
         is ServerStep.SignIn -> {
             val jf = flow as PasswordSignIn
-            EditRow(stringResource(jf.userRes), "", step.user.ifEmpty { null }, step.user, firstMod.testTag("stremio_email_row")) { jf.setUser(it) }
-            EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", Modifier.testTag("stremio_password_row"), secret = true) { jf.setPassword(it) }
-            SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null, Modifier.testTag("stremio_sign_in_row")) { stay { jf.signIn() } }
+            if (flow is StremioAddFlow) {
+                var showPassword by remember { mutableStateOf(false) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .testTag("stremio_inline_signin_form"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    com.matflixtv.app.ui.Field(
+                        label = stringResource(jf.userRes),
+                        value = step.user,
+                        keyboard = KeyboardType.Email,
+                        modifier = firstMod.testTag("stremio_email_input"),
+                        onChange = { jf.setUser(it) },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        com.matflixtv.app.ui.Field(
+                            label = stringResource(R.string.set_b_password),
+                            value = step.password,
+                            keyboard = KeyboardType.Password,
+                            secret = !showPassword,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stremio_password_input"),
+                            onChange = { jf.setPassword(it) },
+                        )
+                        com.matflixtv.app.ui.FocusBox(
+                            onClick = { showPassword = !showPassword },
+                            modifier = Modifier.testTag("stremio_password_toggle"),
+                        ) { focused ->
+                            androidx.tv.material3.Text(
+                                text = stringResource(if (showPassword) R.string.set_b_hide else R.string.set_b_show),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (focused) Color.Black else Color.White,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (focused) Color.White else Color(0x1EFFFFFF))
+                                    .border(1.dp, if (focused) Color.White else Color(0x38FFFFFF), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        com.matflixtv.app.ui.FormButton(
+                            label = stringResource(R.string.set_b_jf_sign_in),
+                            modifier = Modifier.testTag("stremio_sign_in_row"),
+                            onClick = { stay { jf.signIn() } },
+                        )
+                        com.matflixtv.app.ui.FormButton(
+                            label = stringResource(R.string.set_b_stremio_back_to_qr),
+                            modifier = Modifier.testTag("stremio_back_to_qr_row"),
+                            onClick = { stay { flow.start() } },
+                        )
+                    }
+                }
+            } else {
+                EditRow(stringResource(jf.userRes), "", step.user.ifEmpty { null }, step.user, firstMod.testTag("stremio_email_row")) { jf.setUser(it) }
+                EditRow(stringResource(R.string.set_b_password), "", if (step.password.isEmpty()) null else "••••", "", Modifier.testTag("stremio_password_row"), secret = true) { jf.setPassword(it) }
+                SettingRow(stringResource(R.string.set_b_jf_sign_in), "", null, Modifier.testTag("stremio_sign_in_row")) { stay { jf.signIn() } }
+            }
         }
         is ServerStep.ConfirmReconnect -> SettingRow(
             stringResource(R.string.stremio_reconnect_confirm_action, step.identity),
@@ -589,6 +855,12 @@ internal fun ServerFlowStepBody(
             null,
             firstMod.testTag("stremio_confirm_reconnect_row"),
         ) { stay { (flow as StremioAddFlow).confirmLegacyReconnect() } }
+        is ServerStep.ConfirmAccountReplace -> SettingRow(
+            stringResource(R.string.stremio_replace_confirm, step.newIdentity),
+            "",
+            null,
+            firstMod.testTag("stremio_confirm_replace_row"),
+        ) { stay { (flow as StremioAddFlow).confirmAccountReplace() } }
         is ServerStep.Libraries -> Unit // Rendered via shared ServerLibrariesSelector with a pinned bottom-right Continue button.
         else -> Unit
     }

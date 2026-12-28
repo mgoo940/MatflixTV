@@ -114,7 +114,7 @@
     <string name="set_a_not_updated_yet">Not updated yet</string>
     <string name="set_a_updated_at">Updated %1$s</string>
     <string name="set_a_add_playlist">Add Playlist</string>
-    <string name="set_a_add_playlist_expl">Add another Xtream, M3U, Dispatcharr or Stalker playlist</string>
+    <string name="set_a_add_playlist_expl">Sign in to another Matflix TV account</string>
     <string name="set_a_playlist_row">%1$s · %2$s</string>
     <string name="set_a_playlist_row_in_use">%1$s · %2$s · In use</string>
     <string name="set_a_edit">Edit</string>

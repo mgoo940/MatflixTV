@@ -80,6 +80,7 @@ fun StremioSessionPromptHost(
     if (!shouldShowStremioSessionPrompt(prompt, top)) return
     val active = prompt ?: return
     StremioSessionExpiredDialog(
+        fallbackActive = active.fallbackActive,
         onReconnect = {
             manager.acknowledgeForReconnect(active.providerId)
             onReconnect(active.providerId)
@@ -91,6 +92,7 @@ fun StremioSessionPromptHost(
 /** Compact, Fire-TV-remote-accessible dialog shown when Stremio explicitly reports an expired session. */
 @Composable
 fun StremioSessionExpiredDialog(
+    fallbackActive: Boolean = false,
     onReconnect: () -> Unit,
     onLater: () -> Unit,
 ) {
@@ -123,7 +125,10 @@ fun StremioSessionExpiredDialog(
             )
             Spacer(Modifier.height(12.dp))
             Text(
-                text = stringResource(R.string.stremio_session_expired_body),
+                text = stringResource(
+                    if (fallbackActive) R.string.stremio_session_expired_fallback_body
+                    else R.string.stremio_session_expired_body,
+                ),
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = Color(0xFFD6DCE8),

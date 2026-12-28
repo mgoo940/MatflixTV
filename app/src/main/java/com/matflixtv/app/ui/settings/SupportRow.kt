@@ -190,7 +190,7 @@ private fun VersionRow(versionInfo: AppVersionInfo, first: Modifier) {
         busy = checking,
     ) {
         if (!com.matflixtv.app.data.update.Updater.AUTO_UPDATES_ENABLED || updater == null) return@SettingRow
-        if (u != null) updater.prompt.value = true
+        if (u != null) updater.openManualPrompt()
         else if (!checking) scope.launch {
             checking = true
             val checkOutcome = updater.checkResult(manual = true)
@@ -348,8 +348,9 @@ fun SendLogsPage(extraSecrets: List<String> = emptyList(), onClose: () -> Unit) 
                     ctx.resources.configuration.let { "Screen: ${it.screenWidthDp}x${it.screenHeightDp} dp, ${it.densityDpi} dpi, font ${it.fontScale}\n" } +
                     "Theme: ${c.settings.settings.first().theme}\nPlaylists: ${providers.size} ${providers.map { it.type }}\n" +
                     installHistory(ctx) + diagText + "\n"
-                // Stalker passwords hold "serial\ndeviceId": each line is a secret.
-                val secrets = (providers.flatMap { listOfNotNull(it.username, it.password) } + extraSecrets).flatMap { it.lines() }
+                // Stalker passwords hold "serial\ndeviceId": each line is a secret. Cached Stremio add-on URLs may also contain keys.
+                val secrets = (providers.flatMap { listOfNotNull(it.username, it.password) } +
+                    c.stremioSession.cachedSecretsForRedaction() + extraSecrets).flatMap { it.lines() }
                 LogServer(addr, scrubLog(header + prev + cur, secrets).toByteArray()).also {
                     server = it // set at once so closing the page mid-build still stops it
                     qr = qrImage(it.url)

@@ -212,6 +212,20 @@ internal fun formatUnifiedDirectOptionLabel(
     return formatVariant(base, suffix)
 }
 
+/** Classified Stremio stream resolution / playback failure shown to the user with actionable recovery options. */
+data class StremioPlaybackError(
+    val reason: com.matflixtv.app.data.source.StremioStreamFailureReason,
+    val providerId: Long?,
+    val url: String,
+    val item: VodItem?,
+    val episode: String,
+    val startMs: Long,
+    val external: String?,
+    val sourceProviderId: Long?,
+    val sourceItem: VodItem?,
+    val hasOtherSources: Boolean = false,
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private val c = (app as IptvApp).container
@@ -1153,6 +1167,30 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     val nextEpisodeThresholdSec = c.settings.settings.map { it.nextEpisodeThresholdSec }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.matflixtv.app.data.settings.AppSettings().nextEpisodeThresholdSec)
 
+    val stremioPlaybackError = MutableStateFlow<StremioPlaybackError?>(null)
+
+    fun dismissStremioPlaybackError() {
+        stremioPlaybackError.value = null
+    }
+
+    fun reportStremioPlaybackError(error: StremioPlaybackError) {
+        stremioPlaybackError.value = error
+    }
+
+    fun retryStremioPlaybackError() {
+        val err = stremioPlaybackError.value ?: return
+        stremioPlaybackError.value = null
+        play(
+            url = err.url,
+            item = err.item,
+            episode = err.episode,
+            startMs = err.startMs,
+            external = err.external,
+            sourceProviderId = err.sourceProviderId,
+            sourceItem = err.sourceItem,
+        )
+    }
+
     /**
      * Plays [url] from [startMs]; for [item] (the movie, or the series [episode] belongs to: its remoteId) remembers
      * the picture height once known, and where it's left (see WatchProgress). [external]: the title, to open it in another
@@ -1171,6 +1209,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         sourceItem: VodItem? = null,
     ) {
         viewModelScope.launch {
+            stremioPlaybackError.value = null
             val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
             val effectiveSourceItem = sourceItem ?: resolveSourceItemForPlayback(url, item, episode, sourceProviderId)
             val effectiveProviderId = sourceProviderId ?: effectiveSourceItem?.providerId
@@ -1199,23 +1238,54 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (!c.parental.allow(true, unlockKey, Long.MAX_VALUE, ask = true)) return@launch
             }
             val real = if (isStremioUrl && p != null) {
-                val authKey = p.password.orEmpty()
-                if (c.stremioSession.isInvalidated(p.id, authKey)) {
-                    c.stremioSession.notifyAlreadyInvalidated(p.id, p.name, authKey, userInitiated = true)
-                    return@launch
-                }
-                val resolved = try {
-                    (source(p) as? com.matflixtv.app.data.source.StremioSource)?.stream(url)
+                val stremioSrc = source(p) as? com.matflixtv.app.data.source.StremioSource
+                val streamResult = try {
+                    stremioSrc?.streamsResult(url)
+                        ?: com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                            com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                        )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
-                } catch (e: Throwable) {
-                    if (c.stremioSession.reportError(p.id, p.name, authKey, e, userInitiated = true)) {
+                } catch (_: Throwable) {
+                    com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.SOURCE_PLAYBACK_FAILED,
+                    )
+                }
+                when (streamResult) {
+                    is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
+                        val first = streamResult.streams.firstOrNull()?.second
+                        if (first.isNullOrBlank()) {
+                            stremioPlaybackError.value = StremioPlaybackError(
+                                reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                                providerId = p.id,
+                                url = url,
+                                item = item,
+                                episode = episode,
+                                startMs = startMs,
+                                external = external,
+                                sourceProviderId = sourceProviderId,
+                                sourceItem = sourceItem,
+                                hasOtherSources = item != null && hasAnyAlternativeSource(item, episode),
+                            )
+                            return@launch
+                        }
+                        first
+                    }
+                    is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
+                        stremioPlaybackError.value = StremioPlaybackError(
+                            reason = streamResult.reason,
+                            providerId = p.id,
+                            url = url,
+                            item = item,
+                            episode = episode,
+                            startMs = startMs,
+                            external = external,
+                            sourceProviderId = sourceProviderId,
+                            sourceItem = sourceItem,
+                            hasOtherSources = item != null && hasAnyAlternativeSource(item, episode),
+                        )
                         return@launch
                     }
-                    null
-                }
-                resolved ?: return@launch run {
-                    android.widget.Toast.makeText(app, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show()
                 }
             } else url
             if (external != null) {
@@ -1317,28 +1387,48 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             ep?.season, ep?.number, s.subtitleLanguage ?: java.util.Locale.getDefault().language)
     }
 
-    /** #41: (label, direct link) for each source the Stremio add-ons have for [url]; empty for other playlists or none. */
-    suspend fun sourceChoices(url: String, item: VodItem, sourceProviderId: Long? = null): List<Pair<String, String>> {
-        if (!url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) return emptyList()
+    private fun hasAnyAlternativeSource(item: VodItem, episode: String): Boolean {
+        if (item.kind == Kind.MOVIE) return hasUnifiedSourcesForMovie(item)
+        val ep = details.value[item.detailKey]?.episodes?.firstOrNull { it.remoteId == episode } ?: return false
+        return hasUnifiedSourcesForEpisode(item, ep)
+    }
+
+    /** Classified stream choices from Stremio add-ons for [url], preserving direct add-on fallback and exact failure reasons. */
+    suspend fun sourceChoicesResult(
+        url: String,
+        item: VodItem,
+        sourceProviderId: Long? = null,
+    ): com.matflixtv.app.data.source.StremioStreamResult {
+        if (!url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) {
+            return com.matflixtv.app.data.source.StremioStreamResult.Success(emptyList())
+        }
         val p = sourceProviderId?.let { c.db.providerDao().get(it) }
             ?: resolveStremioProviderFor(item)
             ?: providerOf(item)
             ?: provider.value
-            ?: return emptyList()
-        val authKey = p.password.orEmpty()
-        if (c.stremioSession.isInvalidated(p.id, authKey)) {
-            c.stremioSession.notifyAlreadyInvalidated(p.id, p.name, authKey, userInitiated = true)
-            return emptyList()
-        }
+            ?: return com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+            )
         return try {
-            (source(p) as? com.matflixtv.app.data.source.StremioSource)?.streams(url).orEmpty()
+            (source(p) as? com.matflixtv.app.data.source.StremioSource)?.streamsResult(url)
+                ?: com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                    com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            c.stremioSession.reportError(p.id, p.name, authKey, e, userInitiated = true)
-            emptyList()
+        } catch (_: Throwable) {
+            com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                com.matflixtv.app.data.source.StremioStreamFailureReason.SOURCE_PLAYBACK_FAILED,
+            )
         }
     }
+
+    /** #41: (label, direct link) for each source the Stremio add-ons have for [url]; empty for other playlists or none. */
+    suspend fun sourceChoices(url: String, item: VodItem, sourceProviderId: Long? = null): List<Pair<String, String>> =
+        when (val res = sourceChoicesResult(url, item, sourceProviderId)) {
+            is com.matflixtv.app.data.source.StremioStreamResult.Success -> res.streams
+            is com.matflixtv.app.data.source.StremioStreamResult.Failure -> emptyList()
+        }
 
     val parentalOn: StateFlow<Boolean> = c.settings.settings.map { it.parentalOn }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     /** Empty = the provider's name again. */

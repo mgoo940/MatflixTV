@@ -724,6 +724,7 @@ fun VodDetailScreen(
     onPlay: (url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?, sourceItem: VodItem?) -> Unit,
     onOpen: (VodItem) -> Unit,
     onBeforePlayTrailer: () -> Unit = {},
+    onReconnectStremio: ((Long) -> Unit)? = null,
 ) {
     val details by vm.details.collectAsState()
     val episodeSourcesMap by vm.episodeSources.collectAsState()
@@ -768,25 +769,60 @@ fun VodDetailScreen(
         sourceItem: VodItem?,
         menuTitle: String? = null,
     ) = scope.launch {
-        val links = vm.sourceChoices(url, item, sourceProviderId)
-        if (links.isEmpty()) {
-            android.widget.Toast.makeText(context, R.string.vod_stremio_no_stream, android.widget.Toast.LENGTH_LONG).show()
-        } else {
-            sources = SourcePick(
-                title = title,
-                episode = episode,
-                startMs = startMs,
-                options = links.map { (label, link) ->
-                    VodViewModel.UnifiedPlayOption(
-                        label = context.getString(R.string.vod_source_stremio_stream, label),
-                        url = link,
-                        sourceProviderId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
-                        isStremioBrowser = false,
-                        sourceItem = sourceItem ?: item,
+        when (val result = vm.sourceChoicesResult(url, item, sourceProviderId)) {
+            is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
+                val links = result.streams
+                if (links.isEmpty()) {
+                    vm.reportStremioPlaybackError(
+                        StremioPlaybackError(
+                            reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                            providerId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
+                            url = url,
+                            item = item,
+                            episode = episode,
+                            startMs = startMs,
+                            external = null,
+                            sourceProviderId = sourceProviderId,
+                            sourceItem = sourceItem,
+                            hasOtherSources = vm.hasUnifiedSourcesForMovie(item) ||
+                                (episode.isNotEmpty() && d?.episodes?.firstOrNull { it.remoteId == episode }?.let { vm.hasUnifiedSourcesForEpisode(item, it) } == true),
+                        ),
                     )
-                },
-                menuTitle = menuTitle,
-            )
+                } else {
+                    sources = SourcePick(
+                        title = title,
+                        episode = episode,
+                        startMs = startMs,
+                        options = links.map { (label, link) ->
+                            VodViewModel.UnifiedPlayOption(
+                                label = context.getString(R.string.vod_source_stremio_stream, label),
+                                url = link,
+                                sourceProviderId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
+                                isStremioBrowser = false,
+                                sourceItem = sourceItem ?: item,
+                            )
+                        },
+                        menuTitle = menuTitle,
+                    )
+                }
+            }
+            is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
+                vm.reportStremioPlaybackError(
+                    StremioPlaybackError(
+                        reason = result.reason,
+                        providerId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
+                        url = url,
+                        item = item,
+                        episode = episode,
+                        startMs = startMs,
+                        external = null,
+                        sourceProviderId = sourceProviderId,
+                        sourceItem = sourceItem,
+                        hasOtherSources = vm.hasUnifiedSourcesForMovie(item) ||
+                            (episode.isNotEmpty() && d?.episodes?.firstOrNull { it.remoteId == episode }?.let { vm.hasUnifiedSourcesForEpisode(item, it) } == true),
+                    ),
+                )
+            }
         }
     }
     fun chooseMovieSource(title: String, startMs: Long) {
@@ -1006,6 +1042,32 @@ fun VodDetailScreen(
                 },
             ) { sources = null }
         }
+        val stremioError by vm.stremioPlaybackError.collectAsState()
+        stremioError?.let { err ->
+            StremioPlaybackErrorDialog(
+                error = err,
+                onRetry = { vm.retryStremioPlaybackError() },
+                onReconnect = if (err.reason == com.matflixtv.app.data.source.StremioStreamFailureReason.SESSION_EXPIRED && onReconnectStremio != null && err.providerId != null) {
+                    {
+                        vm.dismissStremioPlaybackError()
+                        onReconnectStremio(err.providerId)
+                    }
+                } else null,
+                onChooseAnotherSource = if (err.hasOtherSources) {
+                    {
+                        vm.dismissStremioPlaybackError()
+                        if (item.kind == Kind.MOVIE) {
+                            chooseMovieSource(shownTitle, err.startMs)
+                        } else {
+                            d?.episodes?.firstOrNull { it.remoteId == err.episode }?.let { ep ->
+                                chooseEpisodeSource(ep, episodeTitle(ep), err.startMs)
+                            }
+                        }
+                    }
+                } else null,
+                onDismiss = { vm.dismissStremioPlaybackError() },
+            )
+        }
         activeTrailer?.let { target ->
             TrailerPlayerOverlay(
                 target = target,
@@ -1024,6 +1086,47 @@ fun VodDetailScreen(
             )
         }
     }
+}
+
+@Composable
+internal fun StremioPlaybackErrorDialog(
+    error: StremioPlaybackError,
+    onRetry: () -> Unit,
+    onReconnect: (() -> Unit)?,
+    onChooseAnotherSource: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val (titleRes, bodyRes) = when (error.reason) {
+        com.matflixtv.app.data.source.StremioStreamFailureReason.SESSION_EXPIRED ->
+            R.string.vod_stremio_err_session_expired_title to R.string.vod_stremio_err_session_expired
+        com.matflixtv.app.data.source.StremioStreamFailureReason.AUTH_UNAVAILABLE ->
+            R.string.vod_stremio_err_auth_unavailable_title to R.string.vod_stremio_err_auth_unavailable
+        com.matflixtv.app.data.source.StremioStreamFailureReason.ADDON_UNAVAILABLE ->
+            R.string.vod_stremio_err_addon_unavailable_title to R.string.vod_stremio_err_addon_unavailable
+        com.matflixtv.app.data.source.StremioStreamFailureReason.ADDON_TIMEOUT ->
+            R.string.vod_stremio_err_addon_timeout_title to R.string.vod_stremio_err_addon_timeout
+        com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS ->
+            R.string.vod_stremio_err_no_streams_title to R.string.vod_stremio_err_no_streams
+        com.matflixtv.app.data.source.StremioStreamFailureReason.SOURCE_PLAYBACK_FAILED ->
+            R.string.vod_stremio_err_source_failed_title to R.string.vod_stremio_err_source_failed
+    }
+    val actions = buildList<Pair<String, () -> Unit>> {
+        if (onReconnect != null) {
+            add(stringResource(R.string.stremio_reconnect_account) to onReconnect)
+        }
+        if (error.reason != com.matflixtv.app.data.source.StremioStreamFailureReason.SESSION_EXPIRED) {
+            add(stringResource(R.string.vod_stremio_action_retry) to onRetry)
+        }
+        if (onChooseAnotherSource != null) {
+            add(stringResource(R.string.vod_stremio_action_other_source) to onChooseAnotherSource)
+        }
+        add(stringResource(R.string.set_b_close) to onDismiss)
+    }
+    ContextMenu(
+        title = "${stringResource(titleRes)}\n${stringResource(bodyRes)}",
+        items = actions,
+        onDismiss = onDismiss,
+    )
 }
 
 /**

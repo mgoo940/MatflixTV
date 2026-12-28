@@ -22,9 +22,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -32,9 +35,12 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import com.matflixtv.app.data.db.ProviderDao
 import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.db.ProviderType
@@ -105,6 +111,7 @@ class BetterPostersRepository(
     private val discoveryRefreshMs: Long = DISCOVERY_TTL_MS,
     private val discoveryRetryMs: Long = DISCOVERY_RETRY_MS,
     private val sessionManager: com.matflixtv.app.data.source.StremioSessionManager? = null,
+    private val allowAddonFallback: suspend () -> Boolean = { true },
 ) {
     private val cacheFile = File(cacheDir, CACHE_FILE_NAME)
     private val cacheLoaded = CompletableDeferred<Unit>()
@@ -477,16 +484,29 @@ class BetterPostersRepository(
         withContext(Dispatchers.IO) {
             val req = Request.Builder().url(url).header("Accept", "application/json").build()
             val call = lookupHttp.newCall(req)
-            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause is CancellationException) call.cancel()
-            }
-            try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) throw HttpStatusException(resp.code)
-                    json.parseToJsonElement(resp.body?.string().orEmpty())
-                }
-            } finally {
-                cancelHandle?.dispose()
+            suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        response.use { resp ->
+                            if (!cont.isActive) return
+                            if (!resp.isSuccessful) {
+                                cont.resumeWithException(HttpStatusException(resp.code))
+                                return
+                            }
+                            try {
+                                val parsed = json.parseToJsonElement(resp.body?.string().orEmpty())
+                                if (cont.isActive) cont.resume(parsed)
+                            } catch (t: Throwable) {
+                                if (cont.isActive) cont.resumeWithException(t)
+                            }
+                        }
+                    }
+                })
             }
         }
     }
@@ -548,24 +568,66 @@ class BetterPostersRepository(
             var found: StremioAddon? = null
             var anySucceeded = false
             var allInvalidated = true
+            val fallbackOn = allowAddonFallback()
+            sessionManager?.ensureLoaded()
             for (provider in stremioProviders) {
                 val authKey = provider.password.orEmpty()
                 if (authKey.isBlank()) continue
                 if (sessionManager?.isInvalidated(provider.id, authKey) == true) {
+                    if (fallbackOn) {
+                        val cachedUrls = sessionManager.getCachedAddonUrls(provider.id)
+                        if (cachedUrls.isNotEmpty()) {
+                            allInvalidated = false
+                            val directAddons = runCatching {
+                                stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+                            }.getOrNull()
+                            if (directAddons != null) {
+                                anySucceeded = true
+                                sessionManager.setFallbackActive(provider.id, true)
+                                val hit = directAddons.firstOrNull { isBetterPostersAddon(it) && !it.configurationRequired }
+                                if (hit != null) {
+                                    found = hit
+                                    break
+                                }
+                            }
+                        }
+                    }
                     continue
                 }
                 allInvalidated = false
                 val addons = try {
-                    stremioAuth.addons(authKey)
+                    stremioAuth.addons(authKey).also { loaded ->
+                        if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
+                            sessionManager?.recordAuthSuccess(provider.id, authKey, addons = loaded)
+                        }
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (sessionManager?.reportError(provider.id, provider.name, authKey, e, userInitiated = false) == true) {
-                        warn("BetterPosters: Stremio session expired for provider=${provider.id}; pausing discovery retries")
+                    val outcome = sessionManager?.confirmAndReportError(
+                        providerId = provider.id,
+                        providerName = provider.name,
+                        authKey = authKey,
+                        operation = "addonCollectionGet",
+                        error = e,
+                        userInitiated = false,
+                        fallbackAllowed = fallbackOn,
+                        confirmAuth = { key -> stremioAuth.userIdentity(key) },
+                    )
+                    if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
+                        warn("BetterPosters: Stremio session expired for provider=${provider.id}; fallback=$fallbackOn")
+                        if (fallbackOn) {
+                            val cachedUrls = sessionManager.getCachedAddonUrls(provider.id)
+                            if (cachedUrls.isNotEmpty()) {
+                                runCatching {
+                                    stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+                                }.getOrNull()
+                            } else null
+                        } else null
                     } else {
                         warn("BetterPosters: Stremio add-on discovery failed (${e.javaClass.simpleName})")
+                        null
                     }
-                    null
                 }
                 if (addons != null) {
                     anySucceeded = true
@@ -580,7 +642,7 @@ class BetterPostersRepository(
             lastDiscoveryAt = now()
             val allStillInvalid = stremioProviders.all { p ->
                 val k = p.password.orEmpty()
-                k.isBlank() || sessionManager?.isInvalidated(p.id, k) == true
+                k.isBlank() || (sessionManager?.isInvalidated(p.id, k) == true && !fallbackOn)
             }
             when {
                 found != null -> {

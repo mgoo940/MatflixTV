@@ -11,6 +11,7 @@ import com.matflixtv.app.work.CatalogueSyncWorker
 import com.matflixtv.app.work.EpgRefreshWorker
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.flow.first
 
 /**
  * Lightweight, redacted runtime resource snapshot attached to Send Logs diagnostics.
@@ -46,6 +47,7 @@ data class PerformanceSnapshot(
     val invalidatedStremioAccounts: Int,
     val player: PlayerDiagnostics?,
     val catchUp: CatchUpDiagnostics? = null,
+    val stremioDiagnostics: List<String> = emptyList(),
 )
 
 /** Formats [snapshot] into a compact, redacted diagnostics section for Send Logs. */
@@ -106,6 +108,11 @@ fun formatPerformanceDiagnostics(snapshot: PerformanceSnapshot): String = buildS
             ),
         )
     }
+    if (snapshot.stremioDiagnostics.isNotEmpty()) {
+        snapshot.stremioDiagnostics.forEach { line ->
+            append("  ").append(line).append('\n')
+        }
+    }
 }
 
 /** Collects a single on-demand [PerformanceSnapshot] off the main thread when Send Logs is opened. */
@@ -131,6 +138,12 @@ suspend fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): P
     val caches = container.cacheDiagnostics()
     val playerDiag = container.playerDiagnostics()
     val catchUpDiag = runCatching { container.catchUpLinker.diagnosticsSummary() }.getOrNull()
+    val stremioDiag = runCatching {
+        container.stremioSession.ensureLoaded()
+        val providers = container.db.providerDao().all()
+        val fallbackOn = container.settings.settings.first().allowStremioAddonFallback
+        container.stremioSession.diagnosticsLines(providers, fallbackOn)
+    }.getOrDefault(emptyList())
 
     return PerformanceSnapshot(
         heapUsedMb = heapUsedMb,
@@ -161,6 +174,7 @@ suspend fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): P
         invalidatedStremioAccounts = container.stremioSession.invalidatedCount(),
         player = playerDiag,
         catchUp = catchUpDiag,
+        stremioDiagnostics = stremioDiag,
     )
 }
 

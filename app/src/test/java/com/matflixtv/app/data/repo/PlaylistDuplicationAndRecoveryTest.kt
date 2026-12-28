@@ -1001,4 +1001,42 @@ class PlaylistDuplicationAndRecoveryTest {
         assertEquals(0, replayReport.pendingJournalEntries)
         assertFullyReconciled(env, fx)
     }
+
+    // 18. Corrupt or unreadable recovery journal is preserved untouched, blocks background work, and never marks complete
+    @Test
+    fun corruptRecoveryJournalIsPreservedUntouchedBlocksBackgroundWorkAndNeverMarksComplete() = runTest {
+        val env = newEnv()
+        val journalKey = stringPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_JOURNAL_KEY)
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        val corruptPayload = """{"pending":[{"canonicalId":42,"broken_truncated_json":"""
+
+        env.prefs.edit { p ->
+            p.remove(completedKey)
+            p[journalKey] = corruptPayload
+        }
+
+        // Fail-closed: background sync, EPG refresh, and recording rules see recovery as pending
+        assertTrue("Corrupt journal must be reported as pending", env.recovery.hasPendingJournal())
+
+        val report = env.recovery.runOnce()
+        assertTrue("Report must flag corruptJournal", report.corruptJournal)
+        assertFalse("Corrupt journal must not report alreadyCompleted", report.alreadyCompleted)
+        assertTrue("Corrupt journal must report pendingJournalEntries > 0", report.pendingJournalEntries > 0)
+
+        // Raw corrupt journal must be preserved byte-for-byte untouched and completion marker must NEVER be written
+        val prefsAfter = env.prefs.data.first()
+        assertEquals(corruptPayload, prefsAfter[journalKey])
+        assertNull("Completion marker must never be set while journal is corrupt", prefsAfter[completedKey])
+        assertTrue("hasPendingJournal must remain true after halted runOnce", env.recovery.hasPendingJournal())
+
+        // Blank journal string is also treated as corrupt (never silently treated as empty)
+        env.prefs.edit { p ->
+            p[journalKey] = "   "
+        }
+        assertTrue("Blank persisted journal must be treated as pending/corrupt", env.recovery.hasPendingJournal())
+        val blankReport = env.recovery.runOnce()
+        assertTrue(blankReport.corruptJournal)
+        assertEquals("   ", env.prefs.data.first()[journalKey])
+        assertNull(env.prefs.data.first()[completedKey])
+    }
 }

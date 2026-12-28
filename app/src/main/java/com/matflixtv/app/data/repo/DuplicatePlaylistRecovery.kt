@@ -48,7 +48,15 @@ data class DuplicateRecoveryReport(
     val resumedJournalEntries: Int = 0,
     val pendingJournalEntries: Int = 0,
     val canonicalByDuplicate: Map<Long, Long> = emptyMap(),
+    val corruptJournal: Boolean = false,
 )
+
+/** Outcome of reading the durable recovery journal from DataStore. */
+internal sealed interface JournalReadResult {
+    data object Empty : JournalReadResult
+    data class Loaded(val journal: RecoveryJournal) : JournalReadResult
+    data class Corrupt(val rawLength: Int, val cause: String) : JournalReadResult
+}
 
 /**
  * Durable post-transaction recovery journal stored in Preferences DataStore.
@@ -137,12 +145,35 @@ class DuplicatePlaylistRecovery internal constructor(
         val isEnabled: Boolean,
     )
 
-    /** Returns true when post-transaction recovery operations are still pending in the durable journal. */
-    suspend fun hasPendingJournal(): Boolean = readJournal().pending.isNotEmpty()
+    /**
+     * Returns true when post-transaction recovery operations are still pending OR when an unreadable/corrupt
+     * journal is present (fail-closed so normal background work stays blocked rather than risking silent state drift).
+     */
+    suspend fun hasPendingJournal(): Boolean = when (val res = readJournalResult()) {
+        is JournalReadResult.Empty -> false
+        is JournalReadResult.Loaded -> res.journal.pending.isNotEmpty()
+        is JournalReadResult.Corrupt -> {
+            Log.e(TAG, "Corrupt recovery journal detected (len=${res.rawLength}, cause=${res.cause}); treating recovery as pending")
+            true
+        }
+    }
 
     /** Runs one-time recovery (or resumes any pending journal entries). Safe to call on every app start before background work. */
     suspend fun runOnce(): DuplicateRecoveryReport = providers.withProviderMutationLock {
-        val initialPending = readJournal().pending
+        val initialJournal = readJournalResult()
+        if (initialJournal is JournalReadResult.Corrupt) {
+            Log.e(
+                TAG,
+                "Recovery halted: corrupt durable recovery journal detected (len=${initialJournal.rawLength}, cause=${initialJournal.cause}). " +
+                    "Preserving raw journal untouched and skipping completion marker.",
+            )
+            return@withProviderMutationLock DuplicateRecoveryReport(
+                alreadyCompleted = false,
+                pendingJournalEntries = 1,
+                corruptJournal = true,
+            )
+        }
+        val initialPending = (initialJournal as? JournalReadResult.Loaded)?.journal?.pending.orEmpty()
         val alreadyDone = prefs.data.first()[completedKey] == true
         if (alreadyDone && initialPending.isEmpty()) {
             return@withProviderMutationLock DuplicateRecoveryReport(alreadyCompleted = true)
@@ -243,7 +274,26 @@ class DuplicatePlaylistRecovery internal constructor(
             Log.i(TAG, "Consolidated ${duplicates.size} duplicate Xtream playlist(s) into provider=${canonical.id} (${key.safeLogLabel()})")
         }
 
-        val remainingPending = readJournal().pending.size
+        val finalJournal = readJournalResult()
+        if (finalJournal is JournalReadResult.Corrupt) {
+            Log.e(
+                TAG,
+                "Recovery journal unreadable before completion (len=${finalJournal.rawLength}, cause=${finalJournal.cause}); preserving journal and skipping completion marker",
+            )
+            return@withProviderMutationLock DuplicateRecoveryReport(
+                alreadyCompleted = false,
+                groupsFound = duplicateGroups.size,
+                groupsConsolidated = groupsConsolidated,
+                duplicatesRemoved = duplicatesRemoved,
+                deferredGroups = deferredGroups,
+                skippedConflicts = skippedConflicts,
+                resumedJournalEntries = resumedJournalEntries,
+                pendingJournalEntries = 1,
+                canonicalByDuplicate = canonicalByDuplicate,
+                corruptJournal = true,
+            )
+        }
+        val remainingPending = (finalJournal as? JournalReadResult.Loaded)?.journal?.pending?.size ?: 0
         if (deferredGroups == 0 && skippedConflicts == 0 && remainingPending == 0) {
             onStageCheckpoint(RecoveryStage.BEFORE_COMPLETION_MARKER)
             prefs.edit { it[completedKey] = true }
@@ -922,18 +972,33 @@ class DuplicatePlaylistRecovery internal constructor(
         removeJournalEntry(entry.canonicalId, entry.duplicateIds)
     }
 
-    private suspend fun readJournal(): RecoveryJournal {
-        val raw = prefs.data.first()[journalKey] ?: return RecoveryJournal()
-        return runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }
-            .onFailure { Log.w(TAG, "Corrupt recovery journal ignored", it) }
-            .getOrDefault(RecoveryJournal())
+    private suspend fun readJournalResult(): JournalReadResult {
+        val raw = prefs.data.first()[journalKey] ?: return JournalReadResult.Empty
+        if (raw.isBlank()) {
+            return JournalReadResult.Corrupt(rawLength = raw.length, cause = "BlankJournal")
+        }
+        return try {
+            val decoded = json.decodeFromString(RecoveryJournal.serializer(), raw)
+            if (decoded.pending.isEmpty()) JournalReadResult.Empty else JournalReadResult.Loaded(decoded)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            JournalReadResult.Corrupt(rawLength = raw.length, cause = e::class.simpleName ?: "DecodeError")
+        }
+    }
+
+    private fun decodeExistingJournalOrThrow(raw: String?): RecoveryJournal {
+        if (raw == null) return RecoveryJournal()
+        if (raw.isBlank()) throw IllegalStateException("Refusing to overwrite blank/corrupt recovery journal")
+        return try {
+            json.decodeFromString(RecoveryJournal.serializer(), raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Refusing to overwrite corrupt recovery journal (${e::class.simpleName})", e)
+        }
     }
 
     private suspend fun persistJournalEntry(entry: PendingRecoveryJournalEntry) {
         prefs.edit { p ->
-            val current = p[journalKey]
-                ?.let { raw -> runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }.getOrNull() }
-                ?: RecoveryJournal()
+            val current = decodeExistingJournalOrThrow(p[journalKey])
             val filtered = current.pending.filterNot {
                 it.canonicalId == entry.canonicalId && it.duplicateIds == entry.duplicateIds
             }
@@ -944,9 +1009,7 @@ class DuplicatePlaylistRecovery internal constructor(
 
     private suspend fun removeJournalEntry(canonicalId: Long, duplicateIds: List<Long>) {
         prefs.edit { p ->
-            val current = p[journalKey]
-                ?.let { raw -> runCatching { json.decodeFromString(RecoveryJournal.serializer(), raw) }.getOrNull() }
-                ?: RecoveryJournal()
+            val current = decodeExistingJournalOrThrow(p[journalKey])
             val remaining = current.pending.filterNot {
                 it.canonicalId == canonicalId && it.duplicateIds == duplicateIds
             }

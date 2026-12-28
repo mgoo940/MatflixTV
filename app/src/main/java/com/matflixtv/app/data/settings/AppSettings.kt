@@ -430,6 +430,8 @@ data class AppSettings(
     val serverUpdateHours: Int = 24,
     /** Media servers › Update media servers on app start (off by default). */
     val mediaServerUpdateOnStart: Boolean = false,
+    /** Media servers › Stremio › Allow direct add-on fallback using cached manifest URLs when the Stremio session expires. */
+    val allowStremioAddonFallback: Boolean = true,
     /** SportsHub (#26): its tab after Recordings; nothing is fetched until the screen opens. */
     val sportsTab: Boolean = true,
     /** SportsHub › Spoiler-free (#90): scores, results and match events hidden. */

@@ -110,6 +110,7 @@ abstract class CategoryDao {
 
     @Query("UPDATE category SET hidden = :hidden WHERE id = :id") abstract suspend fun setHidden(id: Long, hidden: Boolean)
     @Query("UPDATE category SET sortBy = :by WHERE id = :id") abstract suspend fun setSortBy(id: Long, by: SortBy)
+    @Query("DELETE FROM category WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
     @Query("SELECT sortBy FROM category WHERE id = :id") abstract fun observeSortBy(id: Long): Flow<SortBy?>
     @Query("UPDATE category SET hidden = :hidden WHERE providerId = :providerId AND kind = :kind")
     abstract suspend fun setHiddenForKind(providerId: Long, kind: Kind, hidden: Boolean)

@@ -550,7 +550,10 @@ class MainActivity : ComponentActivity() {
                             if (settings.externalPlayer && !url.startsWith("smb://")) vod.play(url, top.item, episode, startMs, external = title, sourceProviderId = sourceProviderId, sourceItem = sourceItem)
                             // The live preview's last picture showed until the movie loaded (Celestial Q keeps the preview playing).
                             else { live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId, sourceItem = sourceItem); app.playFullScreen(title, live = false) }
-                        }, onOpen = app::open, onBeforePlayTrailer = { live.player.stop() })
+                        }, onOpen = app::open, onBeforePlayTrailer = { live.player.stop() }, onReconnectStremio = { providerId ->
+                            settingsVm.stremioReconnectProviderId = providerId
+                            app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
+                        })
                         Screen.MultiWatch -> MultiWatchHost()
                         is Screen.Player -> Unit // drawn over the screens, below
                         // A theme without a Home page, picked while on it, goes to Live.
@@ -657,9 +660,38 @@ class MainActivity : ComponentActivity() {
                     val activeUpdateAvailable by container.updater.available.collectAsState()
                     val activeSubPrompt by app.subscriptionPrompt.collectAsState()
                     val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
+                    val activeStremioPlaybackErr by vod.stremioPlaybackError.collectAsState()
+                    LaunchedEffect(activeStremioPlaybackErr, top) {
+                        if (activeStremioPlaybackErr != null && (top as? Screen.Player)?.live == false) {
+                            app.back()
+                        }
+                    }
                     com.matflixtv.app.ui.settings.PairingPrompt(container.sync)
                     com.matflixtv.app.ui.ParentalPrompt(container.parental, settings)
-                    com.matflixtv.app.data.update.UpdatePrompt(container.updater, container.background)
+                    val activeUpdateManual by container.updater.manualPrompt.collectAsState()
+                    val activeUpdateFlow by container.updater.flowState.collectAsState()
+                    val subPromptActive = activeSubPrompt != null && com.matflixtv.app.ui.subscription.isSubscriptionPromptAllowedScreen(top)
+                    val updateModalShowing = activeUpdatePromptOpen && activeUpdateAvailable != null &&
+                        com.matflixtv.app.data.update.canShowAutomaticUpdatePrompt(
+                            top = top,
+                            manual = activeUpdateManual,
+                            flowState = activeUpdateFlow,
+                            hasSubscriptionPrompt = subPromptActive,
+                            hasStremioPrompt = activeStremioPrompt != null,
+                            hasParentalPrompt = activeParentalPrompt != null,
+                            hasPairingPrompt = activePairingPrompt != null,
+                            hasRecordingPrompt = activeRecordingPrompt != null,
+                        )
+                    com.matflixtv.app.data.update.UpdatePrompt(
+                        updater = container.updater,
+                        background = container.background,
+                        top = top,
+                        hasSubscriptionPrompt = subPromptActive,
+                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasParentalPrompt = activeParentalPrompt != null,
+                        hasPairingPrompt = activePairingPrompt != null,
+                        hasRecordingPrompt = activeRecordingPrompt != null,
+                    )
                     val subAccounts by app.subscriptionAccounts.collectAsState()
                     val subPendingRenewals by app.subscriptionPendingRenewals.collectAsState()
                     LaunchedEffect(top, subAccounts, subPendingRenewals) {
@@ -678,9 +710,9 @@ class MainActivity : ComponentActivity() {
                     com.matflixtv.app.data.update.WhatsNewPrompt(
                         updater = container.updater,
                         top = top,
-                        hasSubscriptionPrompt = activeSubPrompt != null && com.matflixtv.app.ui.subscription.isSubscriptionPromptAllowedScreen(top),
+                        hasSubscriptionPrompt = subPromptActive,
                         hasStremioPrompt = activeStremioPrompt != null,
-                        hasUpdatePrompt = activeUpdatePromptOpen && activeUpdateAvailable != null,
+                        hasUpdatePrompt = updateModalShowing,
                         hasParentalPrompt = activeParentalPrompt != null,
                         hasPairingPrompt = activePairingPrompt != null,
                         hasRecordingPrompt = activeRecordingPrompt != null,
@@ -780,6 +812,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (crashScreen) return
+        val c = (application as IptvApp).container
+        c.updater.onHostResumed(c.background)
         // Multi-Watch's tiles start again by themselves; the main player's stream waits until it closes.
         if (app.stack.value.last() != Screen.MultiWatch) app.player.toForeground()
     }

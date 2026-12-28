@@ -164,6 +164,7 @@ class StremioSearchRepository(
     private val addonCacheTtlMs: Long = 5 * 60_000L,
     maxConcurrentRequests: Int = 4,
     private val sessionManager: com.matflixtv.app.data.source.StremioSessionManager? = null,
+    private val allowAddonFallback: suspend () -> Boolean = { true },
 ) {
     private val searchHttp: OkHttpClient = http.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -172,6 +173,7 @@ class StremioSearchRepository(
         .build()
 
     private val semaphore = Semaphore(maxConcurrentRequests.coerceAtLeast(1))
+    private val inFlightSearches = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<StremioSearchResults>>()
 
     private data class CachedAddons(val addons: List<StremioAddon>, val fetchedAt: Long)
     private data class CachedResult(val results: StremioSearchResults, val fetchedAt: Long)
@@ -233,35 +235,47 @@ class StremioSearchRepository(
             resultCache[cacheKey]?.takeIf { tNow - it.fetchedAt <= resultCacheTtlMs }?.let { return it.results }
         }
 
-        val encoded = encodeStremioSearchSegment(trimmed)
-        val rawHits = coroutineScope {
-            providers.map { provider ->
-                async { searchProvider(provider, encoded, effectiveKinds) }
-            }.awaitAll().flatten()
-        }
+        val candidate = kotlinx.coroutines.CompletableDeferred<StremioSearchResults>()
+        val existing = inFlightSearches.putIfAbsent(cacheKey, candidate)
+        if (existing != null) return existing.await()
 
-        val dedupedMovies = if (Kind.MOVIE in effectiveKinds) {
-            deduplicateStremioHits(rawHits.filter { it.kind == Kind.MOVIE })
-        } else {
-            emptyList()
-        }
-        val dedupedSeries = if (Kind.SERIES in effectiveKinds) {
-            deduplicateStremioHits(rawHits.filter { it.kind == Kind.SERIES })
-        } else {
-            emptyList()
-        }
+        return try {
+            val encoded = encodeStremioSearchSegment(trimmed)
+            val rawHits = coroutineScope {
+                providers.map { provider ->
+                    async { searchProvider(provider, encoded, effectiveKinds) }
+                }.awaitAll().flatten()
+            }
 
-        val movieItems = if (dedupedMovies.isNotEmpty()) toVodItems(Kind.MOVIE, dedupedMovies.take(cap)) else emptyList()
-        val seriesItems = if (dedupedSeries.isNotEmpty()) toVodItems(Kind.SERIES, dedupedSeries.take(cap)) else emptyList()
-        val results = StremioSearchResults(
-            movies = Section(movieItems, dedupedMovies.size),
-            series = Section(seriesItems, dedupedSeries.size),
-        )
+            val dedupedMovies = if (Kind.MOVIE in effectiveKinds) {
+                deduplicateStremioHits(rawHits.filter { it.kind == Kind.MOVIE })
+            } else {
+                emptyList()
+            }
+            val dedupedSeries = if (Kind.SERIES in effectiveKinds) {
+                deduplicateStremioHits(rawHits.filter { it.kind == Kind.SERIES })
+            } else {
+                emptyList()
+            }
 
-        synchronized(cacheLock) {
-            resultCache[cacheKey] = CachedResult(results, now())
+            val movieItems = if (dedupedMovies.isNotEmpty()) toVodItems(Kind.MOVIE, dedupedMovies.take(cap)) else emptyList()
+            val seriesItems = if (dedupedSeries.isNotEmpty()) toVodItems(Kind.SERIES, dedupedSeries.take(cap)) else emptyList()
+            val results = StremioSearchResults(
+                movies = Section(movieItems, dedupedMovies.size),
+                series = Section(seriesItems, dedupedSeries.size),
+            )
+
+            synchronized(cacheLock) {
+                resultCache[cacheKey] = CachedResult(results, now())
+            }
+            candidate.complete(results)
+            results
+        } catch (t: Throwable) {
+            candidate.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightSearches.remove(cacheKey, candidate)
         }
-        return results
     }
 
     private suspend fun searchProvider(
@@ -270,7 +284,6 @@ class StremioSearchRepository(
         kinds: Set<Kind>,
     ): List<StremioSearchHit> {
         val authKey = provider.password?.takeIf { it.isNotBlank() } ?: return emptyList()
-        if (sessionManager?.isInvalidated(provider.id, authKey) == true) return emptyList()
         val wantMovie = Kind.MOVIE in kinds && provider.loads(Kind.MOVIE)
         val wantSeries = Kind.SERIES in kinds && provider.loads(Kind.SERIES)
         if (!wantMovie && !wantSeries) return emptyList()
@@ -293,18 +306,62 @@ class StremioSearchRepository(
     }
 
     private suspend fun loadSearchAddons(provider: ProviderEntity, authKey: String): List<StremioAddon> {
-        if (sessionManager?.isInvalidated(provider.id, authKey) == true) return emptyList()
+        sessionManager?.ensureLoaded()
+        val fallbackOn = allowAddonFallback()
+        val invalidated = sessionManager?.isInvalidated(provider.id, authKey) == true
+        val cacheKey = if (invalidated && fallbackOn) "${provider.id}:fallback" else authKey
         val tNow = now()
         synchronized(cacheLock) {
-            addonCache[authKey]?.takeIf { tNow - it.fetchedAt <= addonCacheTtlMs }?.let { return it.addons }
+            addonCache[cacheKey]?.takeIf { tNow - it.fetchedAt <= addonCacheTtlMs }?.let { return it.addons }
+        }
+        if (invalidated) {
+            if (!fallbackOn) return emptyList()
+            val cachedUrls = sessionManager?.getCachedAddonUrls(provider.id).orEmpty()
+            if (cachedUrls.isEmpty()) return emptyList()
+            val directLoaded = runCatching {
+                auth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+            }.getOrDefault(emptyList())
+            if (directLoaded.isEmpty()) return emptyList()
+            sessionManager?.setFallbackActive(provider.id, true)
+            val withCinemeta = ensureCinemetaSearchAddon(directLoaded)
+            synchronized(cacheLock) { addonCache[cacheKey] = CachedAddons(withCinemeta, now()) }
+            return withCinemeta
         }
         val installed = try {
-            auth.addons(authKey)
+            auth.addons(authKey).also { loaded ->
+                if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
+                    sessionManager?.recordAuthSuccess(provider.id, authKey, addons = loaded)
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (sessionManager?.reportError(provider.id, provider.name, authKey, e, userInitiated = false) == true) {
+            val outcome = sessionManager?.confirmAndReportError(
+                providerId = provider.id,
+                providerName = provider.name,
+                authKey = authKey,
+                operation = "addonCollectionGet",
+                error = e,
+                userInitiated = false,
+                fallbackAllowed = fallbackOn,
+                confirmAuth = { key -> auth.userIdentity(key) },
+            )
+            if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
                 synchronized(cacheLock) { addonCache.remove(authKey) }
+                if (fallbackOn) {
+                    val cachedUrls = sessionManager?.getCachedAddonUrls(provider.id).orEmpty()
+                    if (cachedUrls.isNotEmpty()) {
+                        val fallbackAddons = runCatching {
+                            auth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + cachedUrls.joinToString("\n"))
+                        }.getOrDefault(emptyList())
+                        if (fallbackAddons.isNotEmpty()) {
+                            sessionManager?.setFallbackActive(provider.id, true)
+                            val withCinemeta = ensureCinemetaSearchAddon(fallbackAddons)
+                            synchronized(cacheLock) { addonCache["${provider.id}:fallback"] = CachedAddons(withCinemeta, now()) }
+                            return withCinemeta
+                        }
+                    }
+                }
                 return emptyList()
             }
             Log.w(TAG, "Failed to load Stremio add-ons for search (${e.javaClass.simpleName})")

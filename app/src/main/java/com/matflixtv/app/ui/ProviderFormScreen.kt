@@ -119,32 +119,39 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
         fun f(key: String, label: String, value: String, secret: Boolean, vararg t: ProviderType) =
             com.matflixtv.app.data.support.PhoneField(key, if (secret && edit) "$label ($keep)" else label, value, secret, t.map { it.name }.toSet())
         val x = ProviderType.XTREAM; val m = ProviderType.M3U; val st = ProviderType.STALKER; val d = ProviderType.DISPATCHARR
-        val fields = listOf(
-            f("murl", stringResource(R.string.set_b_playlist_url), url.takeIf { type == m }.orEmpty(), edit, m), // an M3U address often holds the login
-            f("surl", stringResource(R.string.set_b_portal_url), url.takeIf { type == st }.orEmpty(), false, st),
-            f("durl", stringResource(R.string.set_b_server_url), url.takeIf { type == d }.orEmpty(), false, d),
-            f("dkey", stringResource(R.string.dis_api_key), "", true, d),
-            f("user", stringResource(R.string.set_b_username), user.takeIf { type == x }.orEmpty(), false, x),
-            f("pass", stringResource(R.string.set_b_password), "", true, x),
-            f("mac", stringResource(R.string.set_b_mac_form), "", true, st),
-            f("serial", stringResource(R.string.set_b_serial_optional), "", true, st),
-            f("deviceId", stringResource(R.string.set_b_device_id), "", true, st),
-            f("deviceId2", stringResource(R.string.set_b_device_id2), "", true, st),
-            f("model", stringResource(R.string.set_b_stb_model), model, false, st),
-        ) + (if (edit) emptyList() else listOf(f("epg", stringResource(R.string.set_b_epg_urls), epg, false, m))) + listOf(
-            // Simplified Matflix TV Xtream login: omit User Agent and Playlist Name on Xtream phone setup too.
-            f("agent", stringResource(R.string.set_b_user_agent), agent, false, m, st, d),
-            f("name", stringResource(R.string.set_b_name_optional), name, false, m, st, d),
-        )
+        val fields = if (!edit) {
+            listOf(
+                f("user", stringResource(R.string.set_b_username), user, false, x),
+                f("pass", stringResource(R.string.set_b_password), "", true, x),
+            )
+        } else {
+            listOf(
+                f("murl", stringResource(R.string.set_b_playlist_url), url.takeIf { type == m }.orEmpty(), edit, m), // an M3U address often holds the login
+                f("surl", stringResource(R.string.set_b_portal_url), url.takeIf { type == st }.orEmpty(), false, st),
+                f("durl", stringResource(R.string.set_b_server_url), url.takeIf { type == d }.orEmpty(), false, d),
+                f("dkey", stringResource(R.string.dis_api_key), "", true, d),
+                f("user", stringResource(R.string.set_b_username), user.takeIf { type == x }.orEmpty(), false, x),
+                f("pass", stringResource(R.string.set_b_password), "", true, x),
+                f("mac", stringResource(R.string.set_b_mac_form), "", true, st),
+                f("serial", stringResource(R.string.set_b_serial_optional), "", true, st),
+                f("deviceId", stringResource(R.string.set_b_device_id), "", true, st),
+                f("deviceId2", stringResource(R.string.set_b_device_id2), "", true, st),
+                f("model", stringResource(R.string.set_b_stb_model), model, false, st),
+                // Simplified Matflix TV Xtream login: omit User Agent and Playlist Name on Xtream phone setup too.
+                f("agent", stringResource(R.string.set_b_user_agent), agent, false, m, st, d),
+                f("name", stringResource(R.string.set_b_name_optional), name, false, m, st, d),
+            )
+        }
         com.matflixtv.app.ui.settings.PhoneFormQr(if (edit) "editplaylist" else "addplaylist",
-            if (editing == null) stringResource(R.string.set_b_add_playlist) else stringResource(R.string.set_b_edit_playlist, editing.name),
-            if (edit) emptyList() else FORM_TYPES.map { it.name }, type.name, fields,
+            if (editing == null) stringResource(R.string.set_b_matflix_sign_in_title) else stringResource(R.string.set_b_edit_playlist, editing.name),
+            emptyList(), if (edit) type.name else ProviderType.XTREAM.name, fields,
             onSubmit = { form ->
                 if (state.busy) return@PhoneFormQr
                 fun get(k: String) = form[k]?.trim().orEmpty()
                 fun secret(k: String, old: String) = get(k).ifEmpty { if (edit) old else "" }
-                if (!edit) type = FORM_TYPES.find { it.name == form["type"] } ?: type
-                when (type) {
+                val effectiveType = if (edit) type else ProviderType.XTREAM
+                type = effectiveType
+                when (effectiveType) {
                     ProviderType.XTREAM -> {
                         val effectiveUrl = editing?.url?.ifBlank { MatflixConfig.XTREAM_SERVER_URL } ?: MatflixConfig.XTREAM_SERVER_URL
                         xtreamServerUrl = effectiveUrl
@@ -316,21 +323,6 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
     }
     val formColumn: @Composable () -> Unit = {
         Column(Modifier.width(560.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (editing == null) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                FORM_TYPES.forEach { t ->
-                    com.matflixtv.app.ui.FocusBox({
-                        type = t
-                        if (t != ProviderType.XTREAM) {
-                            altServerValidationError = null
-                            pendingAltServerConfirm = null
-                        }
-                    }, if (t == FORM_TYPES.first()) Modifier.focusRequester(start) else Modifier) { f ->
-                        Text(typeName(t), fontSize = 15.sp, fontWeight = if (t == type) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal,
-                            color = if (f) Color.Black else if (t == type) Color.White else LocalTheme.current.colors.muted,
-                            modifier = Modifier.background(if (f) Color.White else if (t == type) Color(0x33FFFFFF) else Color(0x14FFFFFF), RoundedCornerShape(16.dp)).padding(horizontal = 20.dp, vertical = 8.dp))
-                    }
-                }
-            }
             if (isNewMatflixXtream && showAltServerField) {
                 FormField(
                     stringResource(R.string.set_b_alt_server_address),
@@ -397,8 +389,11 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                     modifier = if (editing == null) Modifier else Modifier.focusProperties { down = save },
                     value = name.ifBlank { stringResource(R.string.set_b_automatic) }, initial = name, saveLabel = stringResource(R.string.set_b_confirm)) { name = it } // "Save" here read as the form's Save (user, 2026-11-15)
             }
-            if (editing == null) ContentRow(contentOff, save) { contentOff = it }
-            FormButton(stringResource(R.string.set_b_save), Modifier.fillMaxWidth().focusRequester(save).testTag("provider_save_button")) {
+            if (editing == null && !isMatflixXtream) ContentRow(contentOff, save) { contentOff = it }
+            FormButton(
+                stringResource(if (isNewMatflixXtream) R.string.set_b_matflix_sign_in else R.string.set_b_save),
+                Modifier.fillMaxWidth().focusRequester(save).testTag("provider_save_button"),
+            ) {
                 if (isMatflixXtream) {
                     submitMatflixXtream(null)
                 } else {
@@ -422,7 +417,12 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
     if (isMatflixXtream) {
         // Simplified Matflix TV Xtream login: centre the remaining fields and QR panel for a balanced layout.
         Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 28.dp)) {
-            Text(if (editing == null) stringResource(R.string.set_b_add_playlist) else stringResource(R.string.set_b_edit_playlist, editing.name), style = MaterialTheme.typography.headlineSmall, color = Color.White, modifier = Modifier.padding(end = LOGO_ROOM))
+            Text(
+                if (editing == null) stringResource(R.string.set_b_matflix_sign_in_title) else stringResource(R.string.set_b_edit_playlist, editing.name),
+                style = MaterialTheme.typography.headlineSmall,
+                color = Color.White,
+                modifier = Modifier.padding(end = LOGO_ROOM).testTag("provider_form_heading"),
+            )
             Row(
                 Modifier.weight(1f).fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(40.dp, Alignment.CenterHorizontally),
@@ -547,7 +547,10 @@ private fun FormField(label: String, value: String, keyboard: KeyboardType = Key
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = LocalTheme.current.colors.muted, fontSize = 14.sp, modifier = Modifier.width(170.dp))
         Column(Modifier.weight(1f)) { Field("", value, keyboard, secret && !shown, modifier, openOnOk = true, onChange = onChange) }
-        if (secret) com.matflixtv.app.ui.FocusBox(onClick = { shown = !shown }, modifier = Modifier.padding(start = 10.dp)) { f ->
+        if (secret) com.matflixtv.app.ui.FocusBox(
+            onClick = { shown = !shown },
+            modifier = Modifier.padding(start = 10.dp).testTag("password_visibility_toggle"),
+        ) { f ->
             Text(stringResource(if (shown) R.string.set_b_hide else R.string.set_b_show), fontSize = 14.sp, color = if (f) Color.Black else Color.White,
                 modifier = Modifier.width(90.dp)
                     .background(if (f) Color.White else Color(0x14FFFFFF), RoundedCornerShape(12.dp)).padding(vertical = 12.dp),
@@ -642,5 +645,5 @@ internal fun resolveOnboardingStage(
     else -> OnboardingStage.FORM
 }
 
-/** The types this form adds (Plex and Jellyfin are added under Settings › Media servers). */
-private val FORM_TYPES = listOf(ProviderType.XTREAM, ProviderType.M3U, ProviderType.DISPATCHARR, ProviderType.STALKER)
+/** Default provider type selected automatically when signing in to Matflix TV. */
+internal val DEFAULT_ADD_PROVIDER_TYPE = ProviderType.XTREAM
