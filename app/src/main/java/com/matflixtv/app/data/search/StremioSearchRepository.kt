@@ -271,13 +271,17 @@ class StremioSearchRepository(
                 series = Section(seriesItems, dedupedSeries.size),
             )
 
-            synchronized(cacheLock) {
+            val stillCurrent = synchronized(cacheLock) {
                 if (cacheGeneration == startCacheGen) {
                     resultCache[cacheKey] = CachedResult(results, now())
+                    true
+                } else {
+                    false
                 }
             }
-            candidate.complete(results)
-            results
+            val finalResults = if (stillCurrent) results else StremioSearchResults.EMPTY
+            candidate.complete(finalResults)
+            finalResults
         } catch (t: Throwable) {
             candidate.completeExceptionally(t)
             throw t
@@ -296,13 +300,19 @@ class StremioSearchRepository(
         val wantSeries = Kind.SERIES in kinds && provider.loads(Kind.SERIES)
         if (!wantMovie && !wantSeries) return emptyList()
 
-        val addons = loadSearchAddons(provider, authKey)
+        sessionManager?.ensureLoaded()
+        val session = sessionManager?.captureSession(provider.id, authKey)
+        if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+            return emptyList()
+        }
+
+        val addons = loadSearchAddons(provider, authKey, session)
         if (addons.isEmpty()) return emptyList()
 
         val targets = buildSearchTargets(addons, wantMovie, wantSeries)
         if (targets.isEmpty()) return emptyList()
 
-        return coroutineScope {
+        val hits = coroutineScope {
             targets.map { (addon, catalog) ->
                 async {
                     semaphore.withPermit {
@@ -311,11 +321,19 @@ class StremioSearchRepository(
                 }
             }.awaitAll().flatten()
         }
+        if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+            return emptyList()
+        }
+        return hits
     }
 
-    private suspend fun loadSearchAddons(provider: ProviderEntity, authKey: String): List<StremioAddon> {
+    private suspend fun loadSearchAddons(
+        provider: ProviderEntity,
+        authKey: String,
+        capturedSession: com.matflixtv.app.data.source.StremioSessionHandle? = null,
+    ): List<StremioAddon> {
         sessionManager?.ensureLoaded()
-        val session = sessionManager?.captureSession(provider.id, authKey)
+        val session = capturedSession ?: sessionManager?.captureSession(provider.id, authKey)
         if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
             return emptyList()
         }
@@ -336,8 +354,10 @@ class StremioSearchRepository(
             }.getOrDefault(emptyList())
             if (directLoaded.isEmpty()) return emptyList()
             if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) return emptyList()
-            sessionManager?.setFallbackActive(provider.id, true, expectedGeneration = session?.generation)
+            val applied = sessionManager?.setFallbackActive(provider.id, true, expectedGeneration = session?.generation) ?: true
+            if (!applied) return emptyList()
             val withCinemeta = ensureCinemetaSearchAddon(directLoaded)
+            if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) return emptyList()
             synchronized(cacheLock) {
                 if (cacheGeneration == startCacheGen) addonCache[cacheKey] = CachedAddons(withCinemeta, now())
             }
@@ -345,17 +365,22 @@ class StremioSearchRepository(
         }
         var fetchSucceeded = false
         val installed = try {
-            auth.addons(authKey).also { loaded ->
-                fetchSucceeded = true
-                if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
-                    sessionManager?.recordAuthSuccess(
-                        providerId = provider.id,
-                        authKey = authKey,
-                        addons = loaded,
-                        expectedGeneration = session?.generation,
-                    )
-                }
+            val loaded = auth.addons(authKey)
+            fetchSucceeded = true
+            val accepted = if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
+                sessionManager?.recordAuthSuccess(
+                    providerId = provider.id,
+                    authKey = authKey,
+                    addons = loaded,
+                    expectedGeneration = session?.generation,
+                ) ?: true
+            } else {
+                sessionManager?.isStaleSession(provider.id, authKey, session?.generation) != true
             }
+            if (!accepted || sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+                return emptyList()
+            }
+            loaded
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -370,6 +395,9 @@ class StremioSearchRepository(
                 expectedGeneration = session?.generation,
                 confirmAuth = { key -> auth.userIdentity(key) },
             )
+            if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN) {
+                return emptyList()
+            }
             if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
                 synchronized(cacheLock) { addonCache.remove(authKey) }
                 if (fallbackOn) {
@@ -379,8 +407,10 @@ class StremioSearchRepository(
                             auth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + cachedUrls.joinToString("\n"))
                         }.getOrDefault(emptyList())
                         if (fallbackAddons.isNotEmpty() && sessionManager?.isStaleSession(provider.id, authKey, session?.generation) != true) {
-                            sessionManager?.setFallbackActive(provider.id, true, expectedGeneration = session?.generation)
+                            val applied = sessionManager?.setFallbackActive(provider.id, true, expectedGeneration = session?.generation) ?: true
+                            if (!applied) return emptyList()
                             val withCinemeta = ensureCinemetaSearchAddon(fallbackAddons)
+                            if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) return emptyList()
                             synchronized(cacheLock) {
                                 if (cacheGeneration == startCacheGen) addonCache["${provider.id}:fallback"] = CachedAddons(withCinemeta, now())
                             }
@@ -397,6 +427,9 @@ class StremioSearchRepository(
             return emptyList()
         }
         val withCinemeta = ensureCinemetaSearchAddon(installed)
+        if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+            return emptyList()
+        }
         if (fetchSucceeded && withCinemeta.isNotEmpty()) {
             synchronized(cacheLock) {
                 if (cacheGeneration == startCacheGen) addonCache[authKey] = CachedAddons(withCinemeta, now())

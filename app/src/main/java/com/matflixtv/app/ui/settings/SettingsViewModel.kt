@@ -249,15 +249,32 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                 val authKey = provider.password.orEmpty()
                 val directUrls = com.matflixtv.app.data.source.addonUrls(authKey)
                 if (directUrls != null) {
+                    val session = c.stremioSession.captureSession(providerId, authKey)
                     val loaded = directUrls.mapNotNull { url ->
                         runCatching { c.stremioAuth.addon(url) }.getOrNull()
                     }
+                    if (c.stremioSession.isStaleSession(providerId, authKey, session.generation)) {
+                        return@launch
+                    }
                     if (loaded.isNotEmpty()) {
-                        c.stremioSession.recordDirectAddons(providerId, loaded)
-                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                        val accepted = c.stremioSession.recordDirectAddons(
+                            providerId = providerId,
+                            addons = loaded,
+                            expectedGeneration = session.generation,
+                        )
+                        if (accepted) {
+                            stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                        }
                     } else {
-                        c.stremioSession.recordTransientError(providerId, "test_connection", isAddon = true)
-                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_unavailable))
+                        c.stremioSession.recordTransientError(
+                            providerId = providerId,
+                            operation = "test_connection",
+                            isAddon = true,
+                            expectedGeneration = session.generation,
+                        )
+                        if (!c.stremioSession.isStaleSession(providerId, authKey, session.generation)) {
+                            stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_unavailable))
+                        }
                     }
                     return@launch
                 }
@@ -290,7 +307,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                         expectedGeneration = session.generation,
                         confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
                     )
-                    if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN) {
+                    if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ||
+                        c.stremioSession.isStaleSession(providerId, authKey, session.generation)
+                    ) {
                         return@launch
                     }
                     val msg = when (outcome) {
@@ -307,7 +326,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         else -> str(R.string.stremio_test_unavailable)
                     }
-                    stremioTestMessage.value = stremioTestMessage.value + (providerId to msg)
+                    if (!c.stremioSession.isStaleSession(providerId, authKey, session.generation)) {
+                        stremioTestMessage.value = stremioTestMessage.value + (providerId to msg)
+                    }
                 }
             } finally {
                 stremioTesting.value = stremioTesting.value - providerId
@@ -341,7 +362,11 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun editServer(id: Long, resync: Boolean, change: (com.matflixtv.app.data.db.ProviderEntity) -> com.matflixtv.app.data.db.ProviderEntity) {
         viewModelScope.launch {
             val p = c.db.providerDao().get(id) ?: return@launch
-            c.providerRepository.update(change(p))
+            val updated = change(p)
+            c.providerRepository.update(updated)
+            if (updated.type == com.matflixtv.app.data.db.ProviderType.STREMIO && updated.password != p.password) {
+                c.stremioSession.onReconnected(id, newAuthKey = updated.password)
+            }
             if (resync) updatePlaylist(id, forceAfterCurrent = true)
         }
     }

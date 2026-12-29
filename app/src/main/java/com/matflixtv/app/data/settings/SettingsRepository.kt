@@ -220,6 +220,50 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         return migrated
     }
 
+    /**
+     * One-time fresh-installation initialisation that configures the physical remote Menu button
+     * (`KEYCODE_MENU` = 82) to navigate to Home (`82=HOME`).
+     *
+     * Strict preservation guarantees:
+     * - Runs at most once per installation (tracked via [KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT]).
+     * - Only applies on a genuine fresh installation: if DataStore already holds persisted user/app
+     *   preferences, if [remoteButtons] was already saved (even empty), if Room already has playlists
+     *   ([hasExistingProviders]), or if Android reports an app upgrade ([packageWasUpdated]), existing
+     *   configuration is preserved untouched and the marker is written so it never re-runs.
+     * - Any user customisation, removal, backup restore, or LAN sync sets the marker via [write], so
+     *   removed or modified shortcuts persist across restarts and updates.
+     */
+    suspend fun initializeFreshInstallRemoteButtons(
+        hasExistingProviders: suspend () -> Boolean = { false },
+        packageWasUpdated: () -> Boolean = { false },
+        currentVersionName: String? = null,
+        currentVersionCode: Int? = null,
+    ): Boolean {
+        val providersExist = runCatching { hasExistingProviders() }.getOrDefault(false)
+        val upgraded = runCatching { packageWasUpdated() }.getOrDefault(false)
+        var applied = false
+        prefs.edit { p ->
+            if (p[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] == true) return@edit
+            val hasStoredRemoteButtons = p.contains(remoteButtons)
+            val hasNonStartupPrefs = p.asMap().keys.any { it.name !in FRESH_INSTALL_IGNORABLE_KEYS }
+            val storedVersion = p[KEY_UPDATER_LAST_INSTALLED_VERSION]
+            val storedVersionCode = p[KEY_UPDATER_LAST_INSTALLED_VERSION_CODE]
+            val hasEarlierVersionStamp = (storedVersion != null && currentVersionName != null && storedVersion != currentVersionName) ||
+                (storedVersionCode != null && currentVersionCode != null && storedVersionCode != currentVersionCode)
+            val isFreshInstall = !hasStoredRemoteButtons &&
+                !hasNonStartupPrefs &&
+                !providersExist &&
+                !upgraded &&
+                !hasEarlierVersionStamp
+            if (isFreshInstall) {
+                p[remoteButtons] = DEFAULT_FRESH_REMOTE_BUTTONS
+                applied = true
+            }
+            p[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] = true
+        }
+        return applied
+    }
+
     suspend fun update(change: (AppSettings) -> AppSettings) {
         prefs.edit { p -> p.write(change(p.toSettings()).clamped()) }
     }
@@ -405,6 +449,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[zapLeftRight] = s.zapLeftRight
         this[dpadKeys] = s.dpadKeys
         this[remoteButtons] = s.remoteButtons
+        this[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] = true
         this[numberKeysForChannels] = s.numberKeysForChannels
         this[backToFullScreen] = s.backToFullScreen
         this[backToCategories] = s.backToCategories
@@ -545,6 +590,20 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
 
     companion object {
         internal val KEY_POSTER_SOURCE_V132_MIGRATED = booleanPreferencesKey("poster_source_v132_migrated")
+        internal val KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT = booleanPreferencesKey("remote_buttons_fresh_default_v1")
+        private val KEY_UPDATER_LAST_INSTALLED_VERSION = stringPreferencesKey("last_installed_version")
+        private val KEY_UPDATER_LAST_INSTALLED_VERSION_CODE = intPreferencesKey("last_installed_version_code")
+
+        /**
+         * Updater keys that may be stamped concurrently by `MainActivity.onStart()` on first launch.
+         * Any other persisted preference key proves this is an existing installation rather than a fresh install.
+         */
+        private val FRESH_INSTALL_IGNORABLE_KEYS = setOf(
+            "last_installed_version",
+            "last_installed_version_code",
+            "notes_seen",
+            "notes_seen_code",
+        )
 
         private val OLD_LOGO = mapOf("PLAYLIST" to "PLAYLIST", "PLAYLIST_FILLED" to "PLAYLIST,OPEN_SOURCE", "TV_LOGOS" to "OPEN_SOURCE",
             "MY_PACK" to "PACK,PLAYLIST", "MY_PACK_FILLED" to "PACK,OPEN_SOURCE,PLAYLIST")

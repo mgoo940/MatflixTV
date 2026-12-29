@@ -217,22 +217,33 @@ class AppContainer(context: Context) {
                     if (fallbackOn) {
                         val urls = stremioSession.getCachedAddonUrls(prov.id)
                         if (urls.isNotEmpty()) {
-                            runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
-                                .onSuccess { stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation) }
-                                .getOrDefault(emptyList())
+                            val loaded = runCatching {
+                                stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n"))
+                            }.getOrNull()
+                            if (loaded != null && !stremioSession.isStaleSession(prov.id, authKey, session.generation)) {
+                                if (stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation)) {
+                                    loaded
+                                } else emptyList()
+                            } else emptyList()
                         } else emptyList()
                     } else emptyList()
                 } else {
                     try {
-                        stremioAuth.addons(authKey).also { loaded ->
-                            if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
-                                stremioSession.recordAuthSuccess(
-                                    providerId = prov.id,
-                                    authKey = authKey,
-                                    addons = loaded,
-                                    expectedGeneration = session.generation,
-                                )
-                            }
+                        val loaded = stremioAuth.addons(authKey)
+                        val accepted = if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
+                            stremioSession.recordAuthSuccess(
+                                providerId = prov.id,
+                                authKey = authKey,
+                                addons = loaded,
+                                expectedGeneration = session.generation,
+                            )
+                        } else {
+                            !stremioSession.isStaleSession(prov.id, authKey, session.generation)
+                        }
+                        if (accepted && !stremioSession.isStaleSession(prov.id, authKey, session.generation)) {
+                            loaded
+                        } else {
+                            emptyList()
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -248,12 +259,20 @@ class AppContainer(context: Context) {
                             expectedGeneration = session.generation,
                             confirmAuth = { key -> stremioAuth.userIdentity(key) },
                         )
-                        if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED && fallbackOn) {
+                        if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED &&
+                            fallbackOn &&
+                            !stremioSession.isStaleSession(prov.id, authKey, session.generation)
+                        ) {
                             val urls = stremioSession.getCachedAddonUrls(prov.id)
                             if (urls.isNotEmpty()) {
-                                runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
-                                    .onSuccess { stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation) }
-                                    .getOrDefault(emptyList())
+                                val loaded = runCatching {
+                                    stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n"))
+                                }.getOrNull()
+                                if (loaded != null && !stremioSession.isStaleSession(prov.id, authKey, session.generation)) {
+                                    if (stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation)) {
+                                        loaded
+                                    } else emptyList()
+                                } else emptyList()
                             } else emptyList()
                         } else emptyList()
                     }

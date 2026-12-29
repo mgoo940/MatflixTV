@@ -410,7 +410,7 @@ class StremioAddFlow(
         if (provider.type != ProviderType.STREMIO) return
         val key = provider.password.orEmpty()
         if (com.matflixtv.app.data.source.addonUrls(key) != null) {
-            c.stremioSession.recordDirectAddons(id, pendingVerifiedAddons)
+            c.stremioSession.recordDirectAddons(id, pendingVerifiedAddons, isExplicitLink = true)
         } else {
             c.stremioSession.recordAccountLinked(
                 providerId = id,

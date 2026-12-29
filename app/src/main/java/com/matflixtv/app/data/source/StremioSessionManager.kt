@@ -654,34 +654,63 @@ class StremioSessionManager(
         }
     }
 
-    /** Updates the cached add-on summaries for standalone add-on-URL providers (no account key). */
-    suspend fun recordDirectAddons(providerId: Long, addons: List<StremioAddon>) {
+    /**
+     * Updates the cached add-on summaries for standalone add-on-URL providers (no account key).
+     *
+     * Rejects stale or post-removal responses unless [isExplicitLink] is `true` (used exclusively
+     * when the user explicitly adds/links a direct add-on provider).
+     */
+    suspend fun recordDirectAddons(
+        providerId: Long,
+        addons: List<StremioAddon>,
+        expectedGeneration: Long? = null,
+        isExplicitLink: Boolean = false,
+    ): Boolean {
         ensureLoaded()
         val ts = now()
         var addonsChanged = false
-        synchronized(lock) {
-            removedProviders.remove(providerId)
+        val accepted = synchronized(lock) {
+            if (isExplicitLink) {
+                removedProviders.remove(providerId)
+                sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
+                activeTokens.remove(providerId)
+                invalidatedTokens.remove(providerId)
+                dismissedTokens.remove(providerId)
+                cachedAddonUrls.remove(providerId)
+                if (_prompt.value?.providerId == providerId) _prompt.value = null
+            } else if (isRequestStaleLocked(providerId, digest = null, expectedGeneration = expectedGeneration)) {
+                return@synchronized false
+            }
             val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
             val nextSummaries = buildAddonSummaries(addons, cur.addons)
-            addonsChanged = cur.addons.map { it.urlDigest } != nextSummaries.map { it.urlDigest }
+            addonsChanged = isExplicitLink || cur.addons.map { it.urlDigest } != nextSummaries.map { it.urlDigest }
             accounts[providerId] = cur.copy(
                 authMethod = StremioAuthMethod.DIRECT_ADDONS,
-                linkedAtMs = cur.linkedAtMs ?: ts,
+                linkedAtMs = if (isExplicitLink) ts else (cur.linkedAtMs ?: ts),
                 addons = nextSummaries,
+                fallbackActive = false,
                 temporarilyUnavailable = false,
+                activeTokenDigest = null,
+                invalidatedTokenDigest = null,
             )
             _metaByProvider.value = accounts.toMap()
+            true
         }
-        persistProviderState(providerId, syncAddonUrls = false)
+        if (!accepted) {
+            logInfo("Ignoring stale Stremio direct add-ons update for provider=$providerId")
+            return false
+        }
+        persistProviderState(providerId, syncAddonUrls = isExplicitLink)
         if (addonsChanged) {
             notifySessionChanged(providerId)
         }
+        return true
     }
 
     /** Updates whether direct add-on fallback is actively serving [providerId]. */
-    suspend fun setFallbackActive(providerId: Long, active: Boolean, expectedGeneration: Long? = null) {
+    suspend fun setFallbackActive(providerId: Long, active: Boolean, expectedGeneration: Long? = null): Boolean {
         ensureLoaded()
-        updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
+        return updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
             val effective = active && hasUsableFallbackAddonsLocked(providerId)
             cur.copy(fallbackActive = effective)
         }
@@ -833,19 +862,25 @@ class StremioSessionManager(
 
     /** Clears invalidation and prompt state and advances the session generation after a reconnect. */
     fun onReconnected(providerId: Long, newAuthKey: String? = null) {
-        val newDigest = newAuthKey?.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
+        val isDirectKey = newAuthKey != null && addonUrls(newAuthKey) != null
+        val newDigest = newAuthKey?.takeIf { it.isNotBlank() && !isDirectKey }?.let(::tokenDigest)
         synchronized(lock) {
             removedProviders.remove(providerId)
             sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
-            if (newDigest != null) activeTokens[providerId] = newDigest
+            if (isDirectKey) {
+                activeTokens.remove(providerId)
+                cachedAddonUrls.remove(providerId)
+            } else if (newDigest != null) {
+                activeTokens[providerId] = newDigest
+            }
             accounts[providerId]?.let { cur ->
                 accounts[providerId] = cur.copy(
                     fallbackActive = false,
                     temporarilyUnavailable = false,
                     lastAuthSuccessMs = now(),
-                    activeTokenDigest = newDigest ?: cur.activeTokenDigest,
+                    activeTokenDigest = if (isDirectKey) null else (newDigest ?: cur.activeTokenDigest),
                     invalidatedTokenDigest = null,
                     lastErrorClass = StremioAuthErrorClass.NONE,
                     lastErrorOperation = null,

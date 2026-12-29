@@ -17,11 +17,34 @@ enum class RemoteAction(@StringRes val labelRes: Int) {
     SETTINGS(R.string.live_tab_settings),
 }
 
+/** Default remote button mapping applied once on fresh installations: Menu (KEYCODE_MENU = 82) → Home. */
+val DEFAULT_FRESH_REMOTE_BUTTONS: String = "${KeyEvent.KEYCODE_MENU}=${RemoteAction.HOME.name}"
+
 /** Shared capture-mode flag so global remote shortcut dispatch ignores keys while the user is binding a button. */
 object RemoteCaptureState {
     @Volatile
     var capturing: Boolean = false
 }
+
+/**
+ * Pure guard deciding whether a physical remote shortcut press may be dispatched on the current screen.
+ * Blocks shortcuts during onboarding, initial loading, button capture, trailer playback, text entry,
+ * parental PIN dialogs, and critical confirmation/system modals.
+ */
+fun canDispatchRemoteShortcut(
+    isOnboardingOrLoading: Boolean,
+    capturing: Boolean,
+    trailerActive: Boolean,
+    parentalOpen: Boolean,
+    inSearchTyping: Boolean,
+    criticalModalOpen: Boolean,
+): Boolean =
+    !isOnboardingOrLoading &&
+        !capturing &&
+        !trailerActive &&
+        !parentalOpen &&
+        !inSearchTyping &&
+        !criticalModalOpen
 
 /** True for physical 0–9 and numpad 0–9 keys. */
 fun isNumberKeyCode(keyCode: Int): Boolean =

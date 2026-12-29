@@ -1,6 +1,8 @@
 package com.matflixtv.app.data.search
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,23 +82,68 @@ class SearchRepository(private val db: AppDatabase) {
         listOf("provider", "category", tableOf(kind)).joinToString(",") { "${writes[it] ?: 0}" } + "|" +
             (if (kind == Kind.LIVE) strip.joinToString("\u001f") else "")
 
-    /** Builds the indexes ahead of the first query (about 4 s for the whole catalogue on a Chromecast). */
+    /** Builds the name indexes ahead of the first query without blocking an active per-kind lookup on another kind. */
     suspend fun warm(providerId: Long, strip: List<String>, kinds: List<Kind> = Kind.entries) =
-        withContext(Dispatchers.Default) { kinds.forEach { index(providerId, it, strip) } }
+        withContext(Dispatchers.Default) {
+            for (k in kinds) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                index(providerId, k, strip)
+            }
+        }
+
+    /**
+     * Searches visible live channels across [providerIds] (in order) using the cached folded live index,
+     * hydrating only up to [cap] matching rows while returning the full match count.
+     */
+    suspend fun searchChannels(
+        providerIds: List<Long>,
+        strip: List<String>,
+        query: String,
+        cap: Int = DEFAULT_VOD_PAGE_SIZE,
+    ): Section<ChannelEntity> = withContext(Dispatchers.Default) {
+        val words = queryWords(query)
+        if (words.isEmpty() || providerIds.isEmpty() || cap <= 0) return@withContext Section(emptyList(), 0)
+        val ids = buildList {
+            for (pid in providerIds) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                addAll(find(pid, Kind.LIVE, strip, words, null))
+            }
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        Section(load(ids.take(cap)) { db.channelDao().byIds(it).associateBy { c -> c.id } }, ids.size)
+    }
+
+    /**
+     * Searches visible movies or series across [providerIds] (in order), reusing the optimised
+     * [inCategoryPage] index and hydrated query cache shared with the Movies & Series search screens.
+     */
+    suspend fun searchVod(
+        providerIds: List<Long>,
+        kind: Kind,
+        query: String,
+        cap: Int = DEFAULT_VOD_PAGE_SIZE,
+    ): Section<VodItem> {
+        require(kind != Kind.LIVE) { "Use searchChannels for live channels" }
+        return inCategoryPage(providerIds, kind, categoryId = null, query = query, limit = cap)
+    }
 
     /** Channels, movies and series from every playlist [vod] gives per kind (that one's matches first; channels: [providerId] only by default). */
     suspend fun universal(providerId: Long, strip: List<String>, query: String, cap: Int = 50,
                           vod: suspend (Kind) -> List<Long> = { listOf(providerId) }, live: Boolean = false): SearchResults = withContext(Dispatchers.Default) {
         val words = queryWords(query)
         if (words.isEmpty()) return@withContext SearchResults.EMPTY
-        val ch = (if (live) vod(Kind.LIVE) else listOf(providerId)).flatMap { find(it, Kind.LIVE, strip, words, null) }
-        val mv = vod(Kind.MOVIE).flatMap { find(it, Kind.MOVIE, strip, words, null) }
-        val se = vod(Kind.SERIES).flatMap { find(it, Kind.SERIES, strip, words, null) }
-        SearchResults(
-            Section(load(ch.take(cap)) { db.channelDao().byIds(it).associateBy { c -> c.id } }, ch.size),
-            Section(load(mv.take(cap)) { db.movieDao().byIds(it).associate { m -> m.id to m.item() } }, mv.size),
-            Section(load(se.take(cap)) { db.seriesDao().byIds(it).associate { s -> s.id to s.item() } }, se.size),
-        )
+        coroutineScope {
+            val chDeferred = async {
+                searchChannels(if (live) vod(Kind.LIVE) else listOf(providerId), strip, query, cap)
+            }
+            val mvDeferred = async {
+                searchVod(vod(Kind.MOVIE), Kind.MOVIE, query, cap)
+            }
+            val seDeferred = async {
+                searchVod(vod(Kind.SERIES), Kind.SERIES, query, cap)
+            }
+            SearchResults(chDeferred.await(), mvDeferred.await(), seDeferred.await())
+        }
     }
 
     /**
@@ -261,7 +308,9 @@ class SearchRepository(private val db: AppDatabase) {
         val entries = index(providerId, kind, strip)
         return withContext(Dispatchers.Default) {
             val hits = ArrayList<Hit<Long>>()
+            var seen = 0
             for (e in entries) {
+                if ((++seen and 511) == 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if ((categoryId == null || e.categoryId == categoryId) && matchesAll(e.folded, words)) {
                     hits += Hit(e.id, e.folded, e.number)
                 }
@@ -286,14 +335,18 @@ class SearchRepository(private val db: AppDatabase) {
                 Kind.SERIES -> db.seriesDao().searchable(providerId)
             }
             val entries = withContext(Dispatchers.Default) {
-                rows.mapNotNull { r ->
+                val out = ArrayList<Entry>(rows.size)
+                var processed = 0
+                for (r in rows) {
+                    if ((++processed and 255) == 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     when {
-                        kind != Kind.LIVE -> Entry(r.id, foldForSearch(r.name), null, r.categoryId)
-                        isHeaderChannel(r.name) -> null // "#### SKY CINEMA ####" divider rows are not channels
+                        kind != Kind.LIVE -> out += Entry(r.id, foldForSearch(r.name), null, r.categoryId)
+                        isHeaderChannel(r.name) -> Unit // "#### SKY CINEMA ####" divider rows are not channels
                         // Shown name first (ranking reads its start), then the provider name so a stripped tag still matches.
-                        else -> Entry(r.id, foldForSearch(displayName(r.name, r.customName, strip)) + " " + foldForSearch(r.name), r.number, r.categoryId)
+                        else -> out += Entry(r.id, foldForSearch(displayName(r.name, r.customName, strip)) + " " + foldForSearch(r.name), r.number, r.categoryId)
                     }
                 }
+                out
             }
             cache[pair] = Index(key, entries)
             entries

@@ -29,6 +29,18 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             com.matflixtv.app.data.support.LogCollector.start(this@IptvApp)
             try {
+                runCatching {
+                    val pkgUpdated = runCatching {
+                        val info = packageManager.getPackageInfo(packageName, 0)
+                        info.lastUpdateTime > info.firstInstallTime
+                    }.getOrDefault(false)
+                    container.settings.initializeFreshInstallRemoteButtons(
+                        hasExistingProviders = { container.db.providerDao().all().isNotEmpty() },
+                        packageWasUpdated = { pkgUpdated },
+                        currentVersionName = BuildConfig.VERSION_NAME,
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                    )
+                }.onFailure { android.util.Log.w("MatflixApp", "Fresh install remote button init failed", it) }
                 runCatching { container.settings.migratePosterSourceDefaultV132() }
                     .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
                 runCatching { container.providerRepository.sealOldRows() }

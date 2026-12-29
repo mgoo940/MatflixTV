@@ -388,7 +388,14 @@ class MainActivity : ComponentActivity() {
                         }
                         com.matflixtv.app.data.settings.RemoteAction.HOME -> {
                             popToRoot()
-                            if (settings.homePage) selectTab(Tab.HOME) else selectTab(Tab.LIVE)
+                            if (themeId == ThemeId.CELESTIAL_Q) {
+                                live.qHome = true
+                                selectTab(Tab.LIVE)
+                            } else if (settings.homePage) {
+                                selectTab(Tab.HOME)
+                            } else {
+                                selectTab(Tab.LIVE)
+                            }
                             true
                         }
                         com.matflixtv.app.data.settings.RemoteAction.LIVE -> {
@@ -427,20 +434,70 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                val container = (application as IptvApp).container
+                val activeRecordingPrompt by container.recordings.prompt.collectAsState()
+                val activePairingPrompt by container.sync.pairing.collectAsState()
+                val activeParentalPrompt by container.parental.request.collectAsState()
+                val activeUpdatePromptOpen by container.updater.prompt.collectAsState()
+                val activeUpdateAvailable by container.updater.available.collectAsState()
+                val activeUpdateManual by container.updater.manualPrompt.collectAsState()
+                val activeUpdateFlow by container.updater.flowState.collectAsState()
+                val activeSubPrompt by app.subscriptionPrompt.collectAsState()
+                val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
+                val activeStremioPlaybackErr by vod.stremioPlaybackError.collectAsState()
+                val activeWhatsNew by container.updater.whatsNewRelease.collectAsState()
+                val corruptRecoveryJournal by container.duplicatePlaylistRecovery.corruptJournalDetected.collectAsState()
+                val recoveryWarningDismissed by container.duplicatePlaylistRecovery.warningDismissedThisSession.collectAsState()
+                val subPromptActive = activeSubPrompt != null && com.matflixtv.app.ui.subscription.isSubscriptionPromptAllowedScreen(top)
+                val updateModalShowing = activeUpdatePromptOpen && activeUpdateAvailable != null &&
+                    com.matflixtv.app.data.update.canShowAutomaticUpdatePrompt(
+                        top = top,
+                        manual = activeUpdateManual,
+                        flowState = activeUpdateFlow,
+                        hasSubscriptionPrompt = subPromptActive,
+                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasParentalPrompt = activeParentalPrompt != null,
+                        hasPairingPrompt = activePairingPrompt != null,
+                        hasRecordingPrompt = activeRecordingPrompt != null,
+                    )
+                val showRecoveryWarning = com.matflixtv.app.ui.canShowRecoveryMaintenanceWarning(
+                    top = top,
+                    corruptJournalDetected = corruptRecoveryJournal,
+                    dismissedThisSession = recoveryWarningDismissed,
+                    hasOtherModal = subPromptActive ||
+                        activeStremioPrompt != null ||
+                        updateModalShowing ||
+                        activeParentalPrompt != null ||
+                        activePairingPrompt != null ||
+                        activeRecordingPrompt != null ||
+                        activeWhatsNew != null,
+                )
+                val criticalModalOpen = activeParentalPrompt != null ||
+                    activePairingPrompt != null ||
+                    activeRecordingPrompt != null ||
+                    subPromptActive ||
+                    updateModalShowing ||
+                    activeStremioPrompt != null ||
+                    activeStremioPlaybackErr != null ||
+                    activeWhatsNew != null ||
+                    showRecoveryWarning
                 Box(Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { e ->
                     lastKey[0] = android.os.SystemClock.uptimeMillis()
                     if (e.key != Key.Back) {
                         val keyCode = e.nativeKeyEvent.keyCode
-                        val parentalOpen = (application as IptvApp).container.parental.request.value != null
+                        val parentalOpen = container.parental.request.value != null
                         val inSearchTyping = top == Screen.Search && (com.matflixtv.app.data.settings.isNumberKeyCode(keyCode) || e.nativeKeyEvent.unicodeChar != 0)
-                        val action = if (
-                            !com.matflixtv.app.data.settings.RemoteCaptureState.capturing &&
-                            !com.matflixtv.app.ui.vod.TrailerPlaybackState.active &&
-                            !parentalOpen &&
-                            !inSearchTyping &&
-                            top !is Screen.Setup &&
-                            top != Screen.Loading
-                        ) com.matflixtv.app.data.settings.resolveRemoteAction(keyCode, remoteMap, settings.numberKeysForChannels) else null
+                        val canDispatch = com.matflixtv.app.data.settings.canDispatchRemoteShortcut(
+                            isOnboardingOrLoading = top is Screen.Setup || top == Screen.Loading,
+                            capturing = com.matflixtv.app.data.settings.RemoteCaptureState.capturing,
+                            trailerActive = com.matflixtv.app.ui.vod.TrailerPlaybackState.active,
+                            parentalOpen = parentalOpen,
+                            inSearchTyping = inSearchTyping,
+                            criticalModalOpen = criticalModalOpen,
+                        )
+                        val action = if (canDispatch) {
+                            com.matflixtv.app.data.settings.resolveRemoteAction(keyCode, remoteMap, settings.numberKeysForChannels)
+                        } else null
                         if (action != null) {
                             if (e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0) {
                                 handleRemoteAction(action)
@@ -652,15 +709,6 @@ class MainActivity : ComponentActivity() {
                         while (app.stack.value.last() is Screen.Player && app.back()) Unit
                         selectTab(Tab.LIVE); searchChannel(ch)
                     }, onMatch = app::openMatch)
-                    val container = (application as IptvApp).container
-                    val activeRecordingPrompt by container.recordings.prompt.collectAsState()
-                    val activePairingPrompt by container.sync.pairing.collectAsState()
-                    val activeParentalPrompt by container.parental.request.collectAsState()
-                    val activeUpdatePromptOpen by container.updater.prompt.collectAsState()
-                    val activeUpdateAvailable by container.updater.available.collectAsState()
-                    val activeSubPrompt by app.subscriptionPrompt.collectAsState()
-                    val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
-                    val activeStremioPlaybackErr by vod.stremioPlaybackError.collectAsState()
                     LaunchedEffect(activeStremioPlaybackErr, top) {
                         if (activeStremioPlaybackErr != null && (top as? Screen.Player)?.live == false) {
                             app.back()
@@ -668,20 +716,6 @@ class MainActivity : ComponentActivity() {
                     }
                     com.matflixtv.app.ui.settings.PairingPrompt(container.sync)
                     com.matflixtv.app.ui.ParentalPrompt(container.parental, settings)
-                    val activeUpdateManual by container.updater.manualPrompt.collectAsState()
-                    val activeUpdateFlow by container.updater.flowState.collectAsState()
-                    val subPromptActive = activeSubPrompt != null && com.matflixtv.app.ui.subscription.isSubscriptionPromptAllowedScreen(top)
-                    val updateModalShowing = activeUpdatePromptOpen && activeUpdateAvailable != null &&
-                        com.matflixtv.app.data.update.canShowAutomaticUpdatePrompt(
-                            top = top,
-                            manual = activeUpdateManual,
-                            flowState = activeUpdateFlow,
-                            hasSubscriptionPrompt = subPromptActive,
-                            hasStremioPrompt = activeStremioPrompt != null,
-                            hasParentalPrompt = activeParentalPrompt != null,
-                            hasPairingPrompt = activePairingPrompt != null,
-                            hasRecordingPrompt = activeRecordingPrompt != null,
-                        )
                     com.matflixtv.app.data.update.UpdatePrompt(
                         updater = container.updater,
                         background = container.background,
@@ -716,21 +750,6 @@ class MainActivity : ComponentActivity() {
                         hasParentalPrompt = activeParentalPrompt != null,
                         hasPairingPrompt = activePairingPrompt != null,
                         hasRecordingPrompt = activeRecordingPrompt != null,
-                    )
-                    val activeWhatsNew by container.updater.whatsNewRelease.collectAsState()
-                    val corruptRecoveryJournal by container.duplicatePlaylistRecovery.corruptJournalDetected.collectAsState()
-                    val recoveryWarningDismissed by container.duplicatePlaylistRecovery.warningDismissedThisSession.collectAsState()
-                    val showRecoveryWarning = com.matflixtv.app.ui.canShowRecoveryMaintenanceWarning(
-                        top = top,
-                        corruptJournalDetected = corruptRecoveryJournal,
-                        dismissedThisSession = recoveryWarningDismissed,
-                        hasOtherModal = subPromptActive ||
-                            activeStremioPrompt != null ||
-                            updateModalShowing ||
-                            activeParentalPrompt != null ||
-                            activePairingPrompt != null ||
-                            activeRecordingPrompt != null ||
-                            activeWhatsNew != null,
                     )
                     if (showRecoveryWarning) {
                         com.matflixtv.app.ui.RecoveryMaintenanceDialog(
