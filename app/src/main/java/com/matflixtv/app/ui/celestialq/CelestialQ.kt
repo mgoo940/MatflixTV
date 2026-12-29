@@ -62,10 +62,15 @@ import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.settings.HeaderSize
 import com.matflixtv.app.ui.AppLogo
 import com.matflixtv.app.ui.ChannelLogo
+import com.matflixtv.app.ui.ContextMenu
 import com.matflixtv.app.ui.FocusBox
+import com.matflixtv.app.ui.InfoBar
+import com.matflixtv.app.ui.displayTitle
 import com.matflixtv.app.ui.hasCatchUp
 import com.matflixtv.app.ui.clockTime
 import com.matflixtv.app.ui.dayDate
+import com.matflixtv.app.ui.onLongOk
+import com.matflixtv.app.ui.resolveFocusKeyAfterRemoval
 import com.matflixtv.app.ui.live.CategoryRail
 import com.matflixtv.app.ui.live.GridStyle
 import com.matflixtv.app.ui.live.GuideGrid
@@ -333,9 +338,16 @@ private fun QHome(live: LiveViewModel, vod: VodViewModel, nav: QNav, onOpen: (Vo
     val strip by live.strip.collectAsState()
     val logoSource by live.logoSource.collectAsState()
     val now by live.now.collectAsState()
+    val favouriteIds by live.favouriteIds.collectAsState()
     var hero by remember { mutableStateOf<Any?>(null) }
     val first = remember { FocusRequester() }
     val loaded = movies != null && series != null
+    var cwMenu by remember { mutableStateOf<Triple<String, Int, VodItem>?>(null) }
+    var recentMenu by remember { mutableStateOf<Pair<Int, ChannelEntity>?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var pendingFocusKey by remember { mutableStateOf<String?>(null) }
+    var pendingRemovedKey by remember { mutableStateOf<String?>(null) }
+    val removalFocus = remember { FocusRequester() }
     // The card opened last (user, 15 Dec: Back always landed on the first card), else the first one.
     val back = remember { live.qHomeKey }
     // Something must hold focus: the first card, else (nothing watched yet) the menu.
@@ -376,18 +388,109 @@ private fun QHome(live: LiveViewModel, vod: VodViewModel, nav: QNav, onOpen: (Vo
             if (loaded && rows.isEmpty() && recents.isEmpty())
                 Text(stringResource(R.string.q_home_empty), fontSize = 15.sp, color = Color.White, modifier = Modifier.padding(start = 20.dp, top = 200.dp, end = 40.dp))
             // Recent channels first (user, 15 Dec: on top, so Home never opens scrolled down to an empty-looking page).
-            val keyRows = listOfNotNull(recents.takeIf { it.isNotEmpty() }?.map { "c${it.id}" }) + rows.map { (_, items) -> items.map { "v${it.id}" } }
-            val target = back?.takeIf { k -> keyRows.any { k in it } } ?: keyRows.firstOrNull()?.firstOrNull()
+            val keyRowsWithIds = listOfNotNull(recents.takeIf { it.isNotEmpty() }?.let { "channels" to it.map { c -> "c${c.id}" } }) +
+                rows.map { (label, items) -> "r$label" to items.map { "v${it.id}" } }
+            val keyRows = keyRowsWithIds.map { it.second }
+            val allKeys = keyRows.flatten()
+            val target = back?.takeIf { k -> k in allKeys } ?: keyRows.firstOrNull()?.firstOrNull()
             val targetRow = keyRows.indexOfFirst { target in it }.coerceAtLeast(0)
             fun rowState(r: Int) = keyRows.getOrNull(r)?.indexOf(target)?.takeIf { it >= 0 } ?: 0
             val col = androidx.compose.foundation.lazy.rememberLazyListState(targetRow)
+
+            LaunchedEffect(pendingFocusKey, pendingRemovedKey, allKeys, cwMenu, recentMenu) {
+                val removedKey = pendingRemovedKey ?: return@LaunchedEffect
+                if (cwMenu != null || recentMenu != null) return@LaunchedEffect
+                if (removedKey in allKeys) return@LaunchedEffect
+                val nextKey = pendingFocusKey
+                if (nextKey != null && nextKey in allKeys) {
+                    val nextRow = keyRows.indexOfFirst { nextKey in it }.coerceAtLeast(0)
+                    col.scrollToItem(nextRow)
+                    for (attempt in 0 until 5) {
+                        androidx.compose.runtime.withFrameNanos { }
+                        if (runCatching { removalFocus.requestFocus() }.isSuccess) break
+                    }
+                } else {
+                    androidx.compose.runtime.withFrameNanos { }
+                    runCatching { nav.menuFocus.requestFocus() }
+                }
+                pendingFocusKey = null
+                pendingRemovedKey = null
+            }
+
+            val removeCwLabel = stringResource(R.string.vod_menu_remove_continue_watching)
+            val removedCwNotice = stringResource(R.string.vod_removed_continue_watching)
+            cwMenu?.let { (rowId, idx, item) ->
+                ContextMenu(
+                    title = item.displayTitle(),
+                    items = listOf(
+                        removeCwLabel to {
+                            val nextKey = resolveFocusKeyAfterRemoval(keyRowsWithIds, rowId, idx)
+                            pendingRemovedKey = "v${item.id}"
+                            pendingFocusKey = nextKey
+                            live.qHomeKey = nextKey
+                            if (hero == item) hero = null
+                            vod.removeFromContinueWatching(item)
+                            notice = removedCwNotice
+                            cwMenu = null
+                        },
+                    ),
+                ) { cwMenu = null }
+            }
+
+            val removeRecentLabel = stringResource(R.string.live_menu_remove_channel_history)
+            val removedRecentNotice = stringResource(R.string.live_removed_channel_history)
+            val favAddLabel = stringResource(R.string.live_menu_fav_add)
+            val favRemoveLabel = stringResource(R.string.live_menu_fav_remove)
+            recentMenu?.let { (idx, ch) ->
+                val isFav = ch.id in favouriteIds
+                ContextMenu(
+                    title = ch.displayName(strip),
+                    items = listOf(
+                        removeRecentLabel to {
+                            val nextKey = resolveFocusKeyAfterRemoval(keyRowsWithIds, "channels", idx)
+                            pendingRemovedKey = "c${ch.id}"
+                            pendingFocusKey = nextKey
+                            live.qHomeKey = nextKey
+                            if (hero == ch) hero = null
+                            live.removeRecent(ch)
+                            notice = removedRecentNotice
+                            recentMenu = null
+                        },
+                        (if (isFav) favRemoveLabel else favAddLabel) to {
+                            live.toggleFavourite(ch)
+                            recentMenu = null
+                        },
+                    ),
+                ) { recentMenu = null }
+            }
+
+            notice?.let { msg ->
+                LaunchedEffect(msg) {
+                    kotlinx.coroutines.delay(2_200)
+                    if (notice == msg) notice = null
+                }
+                androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter) {
+                    InfoBar(msg, Modifier.padding(bottom = 40.dp))
+                }
+            }
+
             LazyColumn(Modifier.padding(top = 176.dp).fillMaxSize(), col, contentPadding = PaddingValues(bottom = 200.dp)) {
                 if (recents.isNotEmpty()) item(key = "channels") {
                     QRowTitle(stringResource(R.string.q_home_channels))
-                    LazyRow(state = androidx.compose.foundation.lazy.rememberLazyListState(rowState(0)), horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(start = 16.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)) {
-                        itemsIndexed(recents, key = { _, it -> it.id }) { _, ch ->
-                            FocusBox(onClick = { live.qHomeKey = "c${ch.id}"; onChannel(ch) }, onFocused = { hero = ch },
-                                modifier = if (target == "c${ch.id}") Modifier.focusRequester(first) else Modifier) { f ->
+                    val chRowState = androidx.compose.foundation.lazy.rememberLazyListState(rowState(0))
+                    val pendingChIdx = pendingFocusKey?.let { pk -> recents.indexOfFirst { "c${it.id}" == pk }.takeIf { it >= 0 } }
+                    LaunchedEffect(pendingChIdx) { if (pendingChIdx != null) chRowState.scrollToItem(pendingChIdx) }
+                    LazyRow(state = chRowState, horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(start = 16.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)) {
+                        itemsIndexed(recents, key = { _, it -> it.id }) { idx, ch ->
+                            val cardKey = "c${ch.id}"
+                            FocusBox(
+                                onClick = { live.qHomeKey = cardKey; onChannel(ch) },
+                                onFocused = { hero = ch },
+                                modifier = Modifier
+                                    .then(if (target == cardKey) Modifier.focusRequester(first) else Modifier)
+                                    .then(if (pendingFocusKey == cardKey) Modifier.focusRequester(removalFocus) else Modifier)
+                                    .onLongOk { recentMenu = idx to ch },
+                            ) { f ->
                                 Column(Modifier.width(150.dp)) {
                                     Box(Modifier.size(150.dp, 84.dp).clip(RoundedCornerShape(4.dp)).background(Color(0x33000000))
                                         .border(2.dp, if (f) Color.White else Color(0x339CC4FF), RoundedCornerShape(4.dp)).padding(14.dp)) {
@@ -403,10 +506,23 @@ private fun QHome(live: LiveViewModel, vod: VodViewModel, nav: QNav, onOpen: (Vo
                     item(key = label) {
                         QRowTitle(stringResource(label))
                         val kr = r + if (recents.isNotEmpty()) 1 else 0
-                        LazyRow(state = androidx.compose.foundation.lazy.rememberLazyListState(rowState(kr)), horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(start = 16.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)) {
-                            itemsIndexed(items, key = { _, it -> it.id }) { _, item ->
-                                Poster(item, if (target == "v${item.id}") Modifier.focusRequester(first) else Modifier, progress = progressFraction(item, progress), height = 132.dp,
-                                    onFocused = { hero = item }, onClick = { live.qHomeKey = "v${item.id}"; onOpen(item) })
+                        val vodRowState = androidx.compose.foundation.lazy.rememberLazyListState(rowState(kr))
+                        val pendingVodIdx = pendingFocusKey?.let { pk -> items.indexOfFirst { "v${it.id}" == pk }.takeIf { it >= 0 } }
+                        LaunchedEffect(pendingVodIdx) { if (pendingVodIdx != null) vodRowState.scrollToItem(pendingVodIdx) }
+                        LazyRow(state = vodRowState, horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(start = 16.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)) {
+                            itemsIndexed(items, key = { _, it -> it.id }) { idx, item ->
+                                val cardKey = "v${item.id}"
+                                Poster(
+                                    item,
+                                    Modifier
+                                        .then(if (target == cardKey) Modifier.focusRequester(first) else Modifier)
+                                        .then(if (pendingFocusKey == cardKey) Modifier.focusRequester(removalFocus) else Modifier)
+                                        .onLongOk { cwMenu = Triple("r$label", idx, item) },
+                                    progress = progressFraction(item, progress),
+                                    height = 132.dp,
+                                    onFocused = { hero = item },
+                                    onClick = { live.qHomeKey = cardKey; onOpen(item) },
+                                )
                             }
                         }
                     }

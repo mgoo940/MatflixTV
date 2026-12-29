@@ -265,16 +265,88 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** Movies left part-way, and series with an episode in progress or one watched in the last 30 days (the next is due). */
-    val continueWatching: StateFlow<List<VodItem>> = combine(progress, kind) { rows, k -> rows to k }
-        .mapLatest { (rows, k) -> continueItems(k, rows) }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val continueWatching: StateFlow<List<VodItem>> = combine(progress, kind, c.continueWatchingDismissals.dismissed) { rows, k, dismissed -> Triple(rows, k, dismissed) }
+        .mapLatest { (rows, k, dismissed) -> continueItems(k, rows, dismissed) }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** Celestial Q's Home: one kind's Continue watching, whichever tab was last open. */
-    fun continueWatchingOf(k: Kind): kotlinx.coroutines.flow.Flow<List<VodItem>> = progress.mapLatest { continueItems(k, it) }
+    fun continueWatchingOf(k: Kind): kotlinx.coroutines.flow.Flow<List<VodItem>> =
+        combine(progress, c.continueWatchingDismissals.dismissed) { rows, dismissed -> rows to dismissed }
+            .mapLatest { (rows, dismissed) -> continueItems(k, rows, dismissed) }
 
-    private suspend fun continueItems(k: Kind, rows: List<ProgressEntity>): List<VodItem> {
+    private suspend fun continueItems(k: Kind, rows: List<ProgressEntity>, dismissed: Map<String, Long>): List<VodItem> {
         val recent = System.currentTimeMillis() - 30L * 24 * 3600_000
-        return items(k, rows.filter { it.kind == k }.distinctBy { it.itemId } // newest row per movie/series
-            .filter { !it.completed || (k == Kind.SERIES && it.updatedAt > recent) }.map { it.itemId }).let(::oncePerTitle)
+        val latestByItem = rows.filter { it.kind == k }
+            .distinctBy { it.itemId } // newest row per movie/series (observeShown is ordered newest first)
+            .filter { !it.completed || (k == Kind.SERIES && it.updatedAt > recent) }
+        if (latestByItem.isEmpty()) return emptyList()
+        val updatedAtByItem = latestByItem.associate { it.itemId to it.updatedAt }
+        val loaded = items(k, latestByItem.map { it.itemId })
+        val visible = loaded.filterNot { item ->
+            com.matflixtv.app.data.repo.ContinueWatchingDismissals.isDismissed(
+                dismissed = dismissed,
+                providerId = item.providerId,
+                kind = item.kind,
+                itemId = item.id,
+                remoteId = item.remoteId,
+                name = item.name,
+                year = item.year,
+                latestUpdatedAt = updatedAtByItem[item.id] ?: 0L,
+            )
+        }
+        return oncePerTitle(visible)
+    }
+
+    /**
+     * Removes [item] (a movie or an entire series) from Continue Watching while preserving all saved
+     * playback positions and watched episode statuses. Handles IPTV, Stremio, merged/unified sources,
+     * and media servers consistently, persists across restarts and playlist refreshes, and automatically
+     * reappears if the user resumes watching the title in the future.
+     */
+    fun removeFromContinueWatching(item: VodItem) {
+        viewModelScope.launch {
+            val rows = progress.value.filter { it.kind == item.kind }
+            val latestByItemId = rows.groupBy { it.itemId }.mapValues { (_, list) -> list.maxOfOrNull { it.updatedAt } ?: 0L }
+            val targets = LinkedHashMap<Pair<Long, Long>, com.matflixtv.app.data.repo.ContinueWatchingDismissals.Target>()
+
+            fun addTarget(candidate: VodItem) {
+                val cid = resolvedId(candidate).takeIf { it > 0L } ?: candidate.id
+                val key = candidate.providerId to cid
+                val latestAt = latestByItemId[cid] ?: latestByItemId[candidate.id] ?: 0L
+                val existing = targets[key]
+                if (existing == null || latestAt > existing.latestProgressUpdatedAt) {
+                    targets[key] = com.matflixtv.app.data.repo.ContinueWatchingDismissals.Target(
+                        providerId = candidate.providerId,
+                        kind = candidate.kind,
+                        itemId = cid,
+                        remoteId = candidate.remoteId,
+                        name = candidate.name,
+                        year = candidate.year,
+                        latestProgressUpdatedAt = latestAt,
+                    )
+                }
+            }
+
+            addTarget(item)
+            unifiedGroupFor(item)?.allSources?.forEach { addTarget(it.item) }
+
+            // Also cover any other provider/playlist copy of the same title currently present in progress rows
+            // (which oncePerTitle collapses under this single card) so a hidden sibling doesn't pop in behind it.
+            val otherProgressIds = latestByItemId.keys.filter { it != item.id }
+            if (otherProgressIds.isNotEmpty()) {
+                items(item.kind, otherProgressIds).forEach { sibling ->
+                    if (com.matflixtv.app.data.repo.ContinueWatchingDismissals.sameContinueTitle(
+                            item.name, item.year, sibling.name, sibling.year,
+                        )
+                    ) {
+                        addTarget(sibling)
+                    }
+                }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val maxAt = targets.values.maxOfOrNull { it.latestProgressUpdatedAt } ?: 0L
+            c.continueWatchingDismissals.dismiss(targets.values, atMs = maxOf(nowMs, maxAt))
+        }
     }
 
     /** Automatic library and Trending: genre id → item ids, and the trending ids, for this tab's kind (worked out off the main thread). */
@@ -1543,6 +1615,46 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             )
         }
         if (item == null) return
+        // Resuming or re-watching a previously removed title restores it to Continue Watching automatically.
+        viewModelScope.launch {
+            val restoreTargets = buildList {
+                add(
+                    com.matflixtv.app.data.repo.ContinueWatchingDismissals.Target(
+                        providerId = item.providerId,
+                        kind = item.kind,
+                        itemId = item.id,
+                        remoteId = item.remoteId,
+                        name = item.name,
+                        year = item.year,
+                    ),
+                )
+                selectedSourceItem?.takeIf { it.id != item.id || it.providerId != item.providerId }?.let { src ->
+                    add(
+                        com.matflixtv.app.data.repo.ContinueWatchingDismissals.Target(
+                            providerId = src.providerId,
+                            kind = src.kind,
+                            itemId = src.id,
+                            remoteId = src.remoteId,
+                            name = src.name,
+                            year = src.year,
+                        ),
+                    )
+                }
+                unifiedGroupFor(item)?.allSources?.forEach { opt ->
+                    add(
+                        com.matflixtv.app.data.repo.ContinueWatchingDismissals.Target(
+                            providerId = opt.item.providerId,
+                            kind = opt.item.kind,
+                            itemId = opt.item.id,
+                            remoteId = opt.item.remoteId,
+                            name = opt.item.name,
+                            year = opt.item.year,
+                        ),
+                    )
+                }
+            }
+            c.continueWatchingDismissals.clearFor(restoreTargets)
+        }
         // Anchor Watch Progress and Continue Watching to the primary unified item so switching sources stays unified.
         val progressProviderId = item.providerId.takeIf { it > 0L } ?: p?.id
         progressProviderId?.let { c.watchProgress.start(it, item.kind, item.id, episode, url) }

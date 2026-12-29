@@ -238,11 +238,28 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         combine(channels, windowStart, c.db.epgDao().observeGuideVersion(), guideBump, inPast) { ch, w, _, _, past -> Triple(ch, w, past) } // reload after an EPG import
         .mapLatest { (ch, w, past) ->
             if (provider.value == null) return@mapLatest emptyMap()
-            // In the past, Left needs the programme before the window too.
-            val from = minOf(w, System.currentTimeMillis()) - if (past) 6 * 3_600_000L else 0
-            guide.programmes(ch, from, w + WINDOW)
+            // In the past, both Left and Right need buffered programmes outside the visible window so consecutive
+            // page transitions never run out of guide entries and prematurely reset to now.
+            val nowMs = System.currentTimeMillis()
+            val from = minOf(w, nowMs) - if (past) 6 * 3_600_000L else 0L
+            val to = w + WINDOW + if (past) 6 * 3_600_000L else 2 * 3_600_000L
+            guide.programmes(ch, from, to)
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    init {
+        // Keep a scrolled or historical timeline pinned to the same timestamp if the clock crosses a half-hour mark.
+        var prevBase = Timeline.windowStart(System.currentTimeMillis())
+        viewModelScope.launch {
+            now.map { Timeline.windowStart(it) }.distinctUntilChanged().drop(1).collect { newBase ->
+                val delta = ((newBase - prevBase) / HALF_HOUR).toInt()
+                prevBase = newBase
+                if (delta != 0 && (inPast.value || cursor.value != null)) {
+                    timeShift.value -= delta
+                }
+            }
+        }
+    }
 
     val focused = MutableStateFlow<ChannelEntity?>(null)
 
@@ -512,12 +529,21 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         if (inPast.value) {
             val to = Timeline.stepPast(progs, cursor.value ?: now, now, dir, now - (archiveDays ?: 0) * DAY, current = pastOnly)
-            if (to == null) { if (pastOnly) return false; leavePast() } else if (to != cursor.value) showCursor(to, windowMin) else return false // at the archive limit
+            if (to == null) {
+                if (pastOnly) return false
+                leavePast()
+            } else if (to != cursor.value) {
+                val stop = progs.firstOrNull { it.start == to }?.stop
+                showCursor(to, windowMin, progStop = stop)
+            } else {
+                return false // at the archive limit
+            }
             return true
         }
         val to = Timeline.stepCursor(progs, cursor.value, now, dir)
         if (to == cursor.value) return false
-        return showCursor(to, windowMin)
+        val stop = to?.let { t -> progs.firstOrNull { it.start == t }?.stop }
+        return showCursor(to, windowMin, progStop = stop)
     }
 
     /** Left held on now (catch-up channel): the cursor goes to the programme before the one on now. */
@@ -526,7 +552,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis()
             val p = catchUpProgrammes(ch).firstOrNull { it.stop <= now } ?: return@launch
             inPast.value = true
-            showCursor(p.start, windowMin)
+            showCursor(p.start, windowMin, progStop = p.stop)
         }
     }
 
@@ -535,20 +561,21 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val p = catchUpProgrammes(ch).lastOrNull { it.start >= dayStart } ?: return@launch
             inPast.value = true
-            showCursor(p.start, windowMin)
+            showCursor(p.start, windowMin, progStop = p.stop, alignStart = true)
         }
     }
 
-    private fun showCursor(to: Long?, windowMin: Int): Boolean {
+    private fun showCursor(to: Long?, windowMin: Int, progStop: Long? = null, alignStart: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         val base = Timeline.windowStart(now)
-        val ws = base + timeShift.value * HALF_HOUR
-        // Keep the highlighted programme's start on screen, clear of the last half-hour.
-        val shift = when {
-            to == null -> 0
-            to < ws || to >= ws + windowMin * 60_000L - HALF_HOUR -> Math.floorDiv(to - base, HALF_HOUR).toInt()
-            else -> timeShift.value
-        }
+        val shift = Timeline.shiftForCursor(
+            to = to,
+            currentShift = timeShift.value,
+            base = base,
+            windowMin = windowMin,
+            progStop = progStop,
+            alignStart = alignStart,
+        )
         if (shift > MAX_SHIFT) return false
         cursor.value = to
         timeShift.value = shift
@@ -570,8 +597,13 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [ch]'s programmes over the guide window, for a hero showing a channel outside the listed category (#186). */
-    suspend fun windowProgrammes(ch: ChannelEntity): List<com.matflixtv.app.data.repo.GuideProgramme> =
-        guide.programmes(listOf(ch), minOf(windowStart.value, System.currentTimeMillis()), windowStart.value + WINDOW)[ch.id].orEmpty()
+    suspend fun windowProgrammes(ch: ChannelEntity): List<com.matflixtv.app.data.repo.GuideProgramme> {
+        val past = inPast.value
+        val w = windowStart.value
+        val from = minOf(w, System.currentTimeMillis()) - if (past) 6 * 3_600_000L else 0L
+        val to = w + WINDOW + if (past) 6 * 3_600_000L else 2 * 3_600_000L
+        return guide.programmes(listOf(ch), from, to)[ch.id].orEmpty()
+    }
 
     // --- Catch-up (Xtream) ---
 
@@ -914,7 +946,10 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun removeRecent(ch: ChannelEntity) { viewModelScope.launch { c.db.recentDao().delete(ch.id) } }
+    fun removeRecent(ch: ChannelEntity) {
+        history.remove(ch)
+        viewModelScope.launch { c.db.recentDao().delete(ch.id) }
+    }
 
     /** Now and next for the overlay's Recents cards, which may be outside the selected category. */
     val recentProgrammes: StateFlow<Map<Long, List<GuideProgramme>>> =

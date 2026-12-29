@@ -495,8 +495,19 @@ class AppContainer(context: Context) {
         return com.matflixtv.app.data.source.catchUpUrls(ch.streamUrl, start + shift, stop + shift, zone)
     }
 
+    /** Persists Continue Watching removals without deleting saved playback progress or watched status. */
+    val continueWatchingDismissals by lazy { com.matflixtv.app.data.repo.ContinueWatchingDismissals(prefs) }
+
     /** #67: keeps the TV home screen's Play Next row up to date; started on first use. */
-    val watchNext by lazy { com.matflixtv.app.home.WatchNext(appContext, db, settings.settings, providerRepository.activeProviderId).also { it.start(background) } }
+    val watchNext by lazy {
+        com.matflixtv.app.home.WatchNext(
+            appContext,
+            db,
+            settings.settings,
+            providerRepository.activeProviderId,
+            continueWatchingDismissals.dismissed,
+        ).also { it.start(background) }
+    }
 
     /** The player is showing a provider stream (read from any thread; false before the player exists). */
     fun isWatching(): Boolean = player.isInitialized() && playerManager.playingUrl.value?.let { !com.matflixtv.app.recording.isRecordingLocation(it) } == true

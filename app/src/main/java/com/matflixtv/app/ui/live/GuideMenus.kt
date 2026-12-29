@@ -89,6 +89,16 @@ internal sealed interface GuideMenu {
 /** The long-press menus of a channel row and a rail category, shared by every theme. */
 @Composable
 fun GuideMenus(vm: LiveViewModel, state: GuideState) {
+    val notice = state.notice
+    if (notice != null) {
+        androidx.compose.runtime.LaunchedEffect(notice) {
+            kotlinx.coroutines.delay(2_200)
+            if (state.notice == notice) state.notice = null
+        }
+        androidx.compose.ui.window.Popup(alignment = androidx.compose.ui.Alignment.BottomCenter) {
+            com.matflixtv.app.ui.InfoBar(notice, Modifier.padding(bottom = 40.dp))
+        }
+    }
     val m = state.menu ?: return
     val logoSource by vm.logoSource.collectAsState()
     val ch = (m as? GuideMenu.Channel)?.ch ?: (m as? GuideMenu.Player)?.ch
@@ -123,8 +133,15 @@ private fun GuideMenusFor(vm: LiveViewModel, state: GuideState, m: GuideMenu) {
             (entry as? RailEntry.Custom)?.let { e ->
                 add(stringResource(R.string.live_menu_remove_from_group, e.group.name) to { state.refocusOnChange = true; vm.removeFromGroup(m.ch, e.group.id); state.menu = null })
             }
-            if (entry == RailEntry.Recent) add(stringResource(R.string.live_menu_remove_from_group, stringResource(R.string.live_rail_recent)) to {
-                state.refocusOnChange = true; vm.removeRecent(m.ch); state.menu = null })
+            if (entry == RailEntry.Recent) {
+                val removedNotice = stringResource(R.string.live_removed_channel_history)
+                add(stringResource(R.string.live_menu_remove_channel_history) to {
+                    state.refocusOnChange = true
+                    vm.removeRecent(m.ch)
+                    state.notice = removedNotice
+                    state.menu = null
+                })
+            }
             if (recordingOn) add(stringResource(R.string.live_menu_recording) to { state.menu = GuideMenu.Recording(m.ch) })
             if (m.ch.hasCatchUp) add(stringResource(R.string.live_menu_from_start) to { state.menu = null; vm.jumpBack(m.ch, fromStart = true) }) // #140
             if (m.ch.hasCatchUp) add(stringResource(R.string.live_menu_catchup) to { state.menu = GuideMenu.CatchUp(m.ch) })

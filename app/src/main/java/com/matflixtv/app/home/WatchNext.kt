@@ -31,7 +31,13 @@ import com.matflixtv.app.data.settings.AppSettings
  * watching. The same cards also go in the app's own channel, for launchers that show app channels but not Play Next
  * (Projectivy). Only this app's rows are read or changed. Boxes without the TV provider (Fire TV, Android 7) get nothing.
  */
-class WatchNext(private val context: Context, private val db: AppDatabase, private val settings: Flow<AppSettings>, private val active: Flow<Long?>) {
+class WatchNext(
+    private val context: Context,
+    private val db: AppDatabase,
+    private val settings: Flow<AppSettings>,
+    private val active: Flow<Long?>,
+    private val dismissed: Flow<Map<String, Long>> = kotlinx.coroutines.flow.flowOf(emptyMap()),
+) {
     private data class Card(val key: String, val type: Int, val next: Int, val title: String, val poster: String?, val ratio: Int,
                             val engaged: Long, val positionMs: Long = 0, val durationMs: Long = 0, val live: Boolean = false)
 
@@ -42,12 +48,12 @@ class WatchNext(private val context: Context, private val db: AppDatabase, priva
     fun start(scope: CoroutineScope) {
         if (Build.VERSION.SDK_INT < 26) return
         scope.launch {
-            combine(settings, active.filterNotNull().flatMapLatest { db.progressDao().observeShown(it) }) { s, rows -> s to rows }
-                .mapLatest { (s, rows) -> cards(s, rows) }.distinctUntilChanged().collect { publish(it) }
+            combine(settings, active.filterNotNull().flatMapLatest { db.progressDao().observeShown(it) }, dismissed) { s, rows, d -> Triple(s, rows, d) }
+                .mapLatest { (s, rows, d) -> cards(s, rows, d) }.distinctUntilChanged().collect { publish(it) }
         }
     }
 
-    private suspend fun cards(s: AppSettings, rows: List<ProgressEntity>): List<Card> {
+    private suspend fun cards(s: AppSettings, rows: List<ProgressEntity>, dismissedMap: Map<String, Long>): List<Card> {
         if (s.parentalOn) return emptyList() // locked channels and films would show on the home screen
         val out = ArrayList<Card>()
         if (s.homeLive) s.lastLiveChannelId?.let { db.channelDao().get(it) }?.let { ch ->
@@ -59,17 +65,31 @@ class WatchNext(private val context: Context, private val db: AppDatabase, priva
         if (s.homeVod) {
             // As Continue watching: movies left part-way, series with an episode in progress or watched in the last 30 days.
             val recent = System.currentTimeMillis() - 30L * 24 * 3600_000
-            val shown = rows.distinctBy { it.kind to it.itemId }
-                .filter { (it.kind == Kind.MOVIE && !it.completed) || (it.kind == Kind.SERIES && (!it.completed || it.updatedAt > recent)) }.take(MAX_VOD)
-            val movies = db.movieDao().byIds(shown.filter { it.kind == Kind.MOVIE }.map { it.itemId }).associateBy { it.id }
-            val series = db.seriesDao().byIds(shown.filter { it.kind == Kind.SERIES }.map { it.itemId }).associateBy { it.id }
-            shown.forEach { r ->
+            val candidates = rows.distinctBy { it.kind to it.itemId }
+                .filter { (it.kind == Kind.MOVIE && !it.completed) || (it.kind == Kind.SERIES && (!it.completed || it.updatedAt > recent)) }
+            val movies = db.movieDao().byIds(candidates.filter { it.kind == Kind.MOVIE }.map { it.itemId }).associateBy { it.id }
+            val series = db.seriesDao().byIds(candidates.filter { it.kind == Kind.SERIES }.map { it.itemId }).associateBy { it.id }
+            var added = 0
+            for (r in candidates) {
+                if (added >= MAX_VOD) break
                 if (r.kind == Kind.MOVIE) movies[r.itemId]?.let { m ->
-                    out += Card("MOVIE:${m.id}", W.TYPE_MOVIE, W.WATCH_NEXT_TYPE_CONTINUE, m.name, m.poster.web(), W.ASPECT_RATIO_2_3,
-                        r.updatedAt, r.positionMs, r.durationMs)
+                    if (!com.matflixtv.app.data.repo.ContinueWatchingDismissals.isDismissed(
+                            dismissedMap, m.providerId, Kind.MOVIE, m.id, m.remoteId, m.name, m.year, r.updatedAt,
+                        )
+                    ) {
+                        out += Card("MOVIE:${m.id}", W.TYPE_MOVIE, W.WATCH_NEXT_TYPE_CONTINUE, m.name, m.poster.web(), W.ASPECT_RATIO_2_3,
+                            r.updatedAt, r.positionMs, r.durationMs)
+                        added++
+                    }
                 } else series[r.itemId]?.let { se ->
-                    out += Card("SERIES:${se.id}", W.TYPE_TV_SERIES, if (r.completed) W.WATCH_NEXT_TYPE_NEXT else W.WATCH_NEXT_TYPE_CONTINUE, se.name,
-                        se.poster.web(), W.ASPECT_RATIO_2_3, r.updatedAt)
+                    if (!com.matflixtv.app.data.repo.ContinueWatchingDismissals.isDismissed(
+                            dismissedMap, se.providerId, Kind.SERIES, se.id, se.remoteId, se.name, se.year, r.updatedAt,
+                        )
+                    ) {
+                        out += Card("SERIES:${se.id}", W.TYPE_TV_SERIES, if (r.completed) W.WATCH_NEXT_TYPE_NEXT else W.WATCH_NEXT_TYPE_CONTINUE, se.name,
+                            se.poster.web(), W.ASPECT_RATIO_2_3, r.updatedAt)
+                        added++
+                    }
                 }
             }
         }

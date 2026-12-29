@@ -36,6 +36,8 @@ class GuideState internal constructor(
         // Opening drops [heldFocus]: a pick or Right out of the rail goes to the guide, not back to the menu it came from.
         set(v) { if (v && !railOpenState) { railOpenedAt = android.os.SystemClock.uptimeMillis(); heldFocus = null }; railOpenState = v }
     internal var menu by mutableStateOf<GuideMenu?>(null)
+    /** Transient confirmation banner shown via InfoBar (e.g. after removing a channel from history). */
+    internal var notice by mutableStateOf<String?>(null)
     internal var railMove by mutableStateOf<RailMove?>(null)
     /** A channel picked up from its long-press menu: the guide shows [RowMove.order] until OK drops it or Back cancels. */
     internal var rowMove by mutableStateOf<RowMove?>(null)
@@ -95,7 +97,12 @@ fun rememberGuideState(vm: LiveViewModel, previews: Boolean = true): GuideState 
     LaunchedEffect(channels) {
         if (!state.refocusOnChange) return@LaunchedEffect
         state.refocusOnChange = false
-        state.focusIndex = state.focusIndex.coerceAtMost((channels.size - 1).coerceAtLeast(0))
+        if (channels.isEmpty()) {
+            state.focusIndex = 0
+            if (state.hasGrid) state.railOpen = true
+        } else {
+            state.focusIndex = state.focusIndex.coerceAtMost(channels.lastIndex)
+        }
         state.refocus()
     }
     DisposableEffect(Unit) {

@@ -77,6 +77,8 @@
 
     <!-- Movies and series -->
     <string name="vod_continue_watching">Continue Watching</string>
+    <string name="vod_menu_remove_continue_watching">Remove from Continue Watching</string>
+    <string name="vod_removed_continue_watching">Removed from Continue Watching</string>
     <string name="vod_updating_movies">Updating movies…</string>
     <string name="vod_updating_series">Updating series…</string>
     <string name="vod_category">Category</string>

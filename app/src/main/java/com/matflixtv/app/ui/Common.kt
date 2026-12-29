@@ -240,6 +240,42 @@ fun Modifier.onLongOk(action: () -> Unit): Modifier = composed {
     }
 }
 
+/**
+ * Computes the next D-pad focus key after removing the card at [removedIndex] in [removedRowKey]
+ * from [rows] (`rowKey to orderedCardKeys` captured immediately before removal).
+ *
+ * - If the row still has cards after removal: selects the next card sliding into [removedIndex],
+ *   or the previous card if the last item in the row was removed.
+ * - If the row becomes empty: selects the first card of the next non-empty row below, else the
+ *   previous non-empty row above, else [fallbackKey].
+ */
+fun resolveFocusKeyAfterRemoval(
+    rows: List<Pair<String, List<String>>>,
+    removedRowKey: String,
+    removedIndex: Int,
+    fallbackKey: String? = null,
+): String? {
+    val rowIdx = rows.indexOfFirst { it.first == removedRowKey }
+    if (rowIdx < 0) return rows.firstOrNull { it.second.isNotEmpty() }?.second?.firstOrNull() ?: fallbackKey
+    val keys = rows[rowIdx].second
+    if (removedIndex !in keys.indices) return keys.firstOrNull() ?: fallbackKey
+    val remaining = keys.filterIndexed { i, _ -> i != removedIndex }
+    if (remaining.isNotEmpty()) {
+        return remaining[removedIndex.coerceAtMost(remaining.lastIndex)]
+    }
+    for (r in (rowIdx + 1) until rows.size) {
+        rows[r].second.firstOrNull()?.let { return it }
+    }
+    for (r in (rowIdx - 1) downTo 0) {
+        rows[r].second.firstOrNull()?.let { return it }
+    }
+    return fallbackKey
+}
+
+/** Computes the next focus index inside a single list/grid after removing [removedIndex], or null if empty. */
+fun resolveFocusIndexAfterRemoval(remainingSize: Int, removedIndex: Int): Int? =
+    if (remainingSize <= 0) null else removedIndex.coerceIn(0, remainingSize - 1)
+
 /** A touch tap (a still finger lifted), for what a remote reaches by a key with no click of its own. Not consumed. */
 fun Modifier.onTouchTap(action: (Offset) -> Unit): Modifier = composed {
     val act by androidx.compose.runtime.rememberUpdatedState(action)

@@ -276,20 +276,19 @@ fun GuideGrid(
                                 if (vm.numberKey(e, false)) return@onPreviewKeyEvent true
                                 if (e.key == Key.DirectionLeft) return@onPreviewKeyEvent leftKey(e, leftHold, ch, programmes[ch.id].orEmpty(), style.windowMin, vm, { state.focusIndex = i; (onHoldLeft ?: onLeftAtStart)() }) { state.focusIndex = i; onLeftAtStart() }
                                 if (e.key == Key.DirectionRight) {
-                                    // Tap steps the cursor on key-up; hold jumps to the top channel, as hold Left opens the rail.
-                                    val repeat = e.nativeKeyEvent.repeatCount > 0
-                                    when {
-                                        e.type == KeyEventType.KeyDown && !repeat -> rightHold[0] = 1
-                                        e.type == KeyEventType.KeyDown -> if (rightHold[0] == 1) {
-                                            rightHold[0] = 2; state.focusIndex = 0
+                                    return@onPreviewKeyEvent rightKey(
+                                        e = e,
+                                        hold = rightHold,
+                                        rowIndex = i,
+                                        ch = ch,
+                                        progs = programmes[ch.id].orEmpty(),
+                                        windowMin = style.windowMin,
+                                        vm = vm,
+                                        onJumpTop = {
+                                            state.focusIndex = 0
                                             scope.launch { state.list.scrollToItem(0); state.refocus() }
-                                        }
-                                        e.type == KeyEventType.KeyUp -> {
-                                            if (rightHold[0] == 1) vm.moveCursor(programmes[ch.id].orEmpty(), 1, style.windowMin, ch.effectiveArchiveDays)
-                                            rightHold[0] = 0
-                                        }
-                                    }
-                                    return@onPreviewKeyEvent true
+                                        },
+                                    )
                                 }
                                 if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                                 if (vm.settings.value.wrapChannelList) wrapRow(i, channels.size, e.key)?.let { j ->
@@ -364,9 +363,11 @@ fun GuideGrid(
 }
 
 /**
- * Left on a guide row, on key-up so a hold can be told from a tap. A tap steps the cursor back one programme; on now, a
- * catch-up channel goes into the past, any other opens the rail (as does Left at the archive limit). Held, it opens the
- * rail once and nothing else.
+ * Left on a guide row:
+ * - While browsing historical or future programmes (`inPast` or `cursor != null`), both single presses and held
+ *   directional repeats step smoothly backwards through programmes (entering past when crossing `now` on catch-up).
+ * - At `now` (`!inPast && cursor == null`), distinguishes tap vs hold so catch-up entry and category-rail shortcuts
+ *   (including `#230 leftHoldCatchUp`) continue working as before.
  */
 private fun leftKey(e: androidx.compose.ui.input.key.KeyEvent, hold: IntArray, ch: ChannelEntity, progs: List<GuideProgramme>, windowMin: Int,
                     vm: LiveViewModel, onHold: () -> Unit, openRail: () -> Unit): Boolean {
@@ -374,12 +375,77 @@ private fun leftKey(e: androidx.compose.ui.input.key.KeyEvent, hold: IntArray, c
     // #230 (setting): a tap at the start opens the categories, a hold goes back in time on a catch-up channel.
     val swap = vm.settings.value.leftHoldCatchUp && ch.hasCatchUp && !vm.inPast.value
     when {
-        e.type == KeyEventType.KeyDown && !repeat -> hold[0] = 1
-        e.type == KeyEventType.KeyDown -> if (hold[0] == 1) { hold[0] = 2; if (swap) vm.enterPast(ch, windowMin) else onHold() }
+        e.type == KeyEventType.KeyDown && !repeat -> {
+            if (vm.inPast.value || vm.cursor.value != null) {
+                hold[0] = 3
+                if (!vm.moveCursor(progs, -1, windowMin, ch.effectiveArchiveDays)) {
+                    openRail()
+                }
+            } else {
+                hold[0] = 1
+            }
+        }
+        e.type == KeyEventType.KeyDown -> when (hold[0]) {
+            3 -> {
+                if (!vm.moveCursor(progs, -1, windowMin, ch.effectiveArchiveDays) && !vm.inPast.value && ch.hasCatchUp) {
+                    vm.enterPast(ch, windowMin)
+                }
+            }
+            1 -> {
+                hold[0] = 2
+                if (swap) vm.enterPast(ch, windowMin) else onHold()
+            }
+        }
         e.type == KeyEventType.KeyUp -> {
             if (hold[0] == 1 && !vm.moveCursor(progs, -1, windowMin, ch.effectiveArchiveDays)) {
                 if (ch.hasCatchUp && !vm.inPast.value && !swap) vm.enterPast(ch, windowMin) else openRail()
             }
+            hold[0] = 0
+        }
+    }
+    return true
+}
+
+/**
+ * Right on a guide row:
+ * - While browsing historical or future programmes (`inPast` or `cursor != null`), both single presses and held
+ *   directional repeats step smoothly forwards across historical, current, and future programmes without jumping
+ *   back to the top channel or resetting to `now`.
+ * - At `now` (`!inPast && cursor == null`), tap steps forward on key-up; hold jumps to the top channel when not
+ *   already on row 0, or steps forward continuously when already on row 0.
+ */
+private fun rightKey(
+    e: androidx.compose.ui.input.key.KeyEvent,
+    hold: IntArray,
+    rowIndex: Int,
+    ch: ChannelEntity,
+    progs: List<GuideProgramme>,
+    windowMin: Int,
+    vm: LiveViewModel,
+    onJumpTop: () -> Unit,
+): Boolean {
+    val repeat = e.nativeKeyEvent.repeatCount > 0
+    when {
+        e.type == KeyEventType.KeyDown && !repeat -> {
+            if (vm.inPast.value || vm.cursor.value != null) {
+                hold[0] = 3
+                vm.moveCursor(progs, 1, windowMin, ch.effectiveArchiveDays)
+            } else {
+                hold[0] = 1
+            }
+        }
+        e.type == KeyEventType.KeyDown -> when (hold[0]) {
+            3 -> vm.moveCursor(progs, 1, windowMin, ch.effectiveArchiveDays)
+            1 -> if (rowIndex > 0) {
+                hold[0] = 2
+                onJumpTop()
+            } else {
+                hold[0] = 3
+                vm.moveCursor(progs, 1, windowMin, ch.effectiveArchiveDays)
+            }
+        }
+        e.type == KeyEventType.KeyUp -> {
+            if (hold[0] == 1) vm.moveCursor(progs, 1, windowMin, ch.effectiveArchiveDays)
             hold[0] = 0
         }
     }

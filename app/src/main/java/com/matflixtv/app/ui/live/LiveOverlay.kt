@@ -34,11 +34,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
@@ -64,8 +66,12 @@ import com.matflixtv.app.data.catalogue.displayName
 import com.matflixtv.app.data.db.ChannelEntity
 import com.matflixtv.app.data.repo.GuideProgramme
 import com.matflixtv.app.player.badges
+import com.matflixtv.app.ui.ContextMenu
 import com.matflixtv.app.ui.FocusBox
+import com.matflixtv.app.ui.InfoBar
 import com.matflixtv.app.ui.clockTime
+import com.matflixtv.app.ui.onLongOk
+import com.matflixtv.app.ui.resolveFocusIndexAfterRemoval
 
 /**
  * Info overlay over live full screen (spec §4.2): now/next, then a row of TV guide, Settings and Restart cards and the
@@ -102,8 +108,63 @@ fun LiveOverlay(vm: LiveViewModel, showClock: Boolean, onGuide: () -> Unit, onPi
     val anchorX = if (small) 48.dp else 48.dp + 190.dp + 10.dp
     val anchor = with(androidx.compose.ui.platform.LocalDensity.current) { androidx.compose.ui.unit.IntOffset(anchorX.roundToPx(), -(ROW_BOTTOM + ROW_HEIGHT + 8.dp).roundToPx()) }
     androidx.compose.runtime.CompositionLocalProvider(com.matflixtv.app.ui.LocalMenuAnchor provides anchor) { GuideMenus(vm, menus) }
+    val favouriteIds by vm.favouriteIds.collectAsState()
+    var recentMenu by remember { mutableStateOf<Pair<Int, ChannelEntity>?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var pendingRecentIdx by remember { mutableStateOf<Int?>(null) }
+    var pendingRemovedId by remember { mutableStateOf<Long?>(null) }
+    var pendingEmptyFallback by remember { mutableStateOf(false) }
+    val recentRemovalFocus = remember { FocusRequester() }
+    val removeRecentLabel = stringResource(R.string.live_menu_remove_channel_history)
+    val removedRecentNotice = stringResource(R.string.live_removed_channel_history)
+    val favAddLabel = stringResource(R.string.live_menu_fav_add)
+    val favRemoveLabel = stringResource(R.string.live_menu_fav_remove)
+    recentMenu?.let { (idx, targetCh) ->
+        val isFav = targetCh.id in favouriteIds
+        ContextMenu(
+            title = targetCh.displayName(strip),
+            items = listOf(
+                removeRecentLabel to {
+                    val nextIdx = resolveFocusIndexAfterRemoval((recents.size - 1).coerceAtLeast(0), idx)
+                    pendingRemovedId = targetCh.id
+                    pendingRecentIdx = nextIdx
+                    pendingEmptyFallback = nextIdx == null
+                    vm.removeRecent(targetCh)
+                    notice = removedRecentNotice
+                    recentMenu = null
+                },
+                (if (isFav) favRemoveLabel else favAddLabel) to {
+                    vm.toggleFavourite(targetCh)
+                    recentMenu = null
+                },
+            ),
+        ) { recentMenu = null }
+    }
+    notice?.let { msg ->
+        LaunchedEffect(msg) {
+            kotlinx.coroutines.delay(2_200)
+            if (notice == msg) notice = null
+        }
+        androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter) {
+            InfoBar(msg, Modifier.padding(bottom = 40.dp))
+        }
+    }
+    LaunchedEffect(pendingRecentIdx, pendingRemovedId, pendingEmptyFallback, recents, recentMenu) {
+        val removedId = pendingRemovedId ?: return@LaunchedEffect
+        if (recentMenu != null) return@LaunchedEffect
+        if (recents.any { it.id == removedId }) return@LaunchedEffect
+        val nextIdx = pendingRecentIdx
+        for (attempt in 0 until 5) {
+            withFrameNanos { }
+            val target = if (nextIdx != null) recentRemovalFocus else if (pendingEmptyFallback) guideFocus else break
+            if (runCatching { target.requestFocus() }.isSuccess) break
+        }
+        pendingRecentIdx = null
+        pendingRemovedId = null
+        pendingEmptyFallback = false
+    }
     // Keys in a menu (a dialog) don't reach the full-screen timer: hold the overlay open while one shows.
-    val menuOpen = menus.menu != null
+    val menuOpen = menus.menu != null || recentMenu != null
     LaunchedEffect(menuOpen) { onMenuOpen(menuOpen) }
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { onMenuOpen(false) } }
     LaunchedEffect(Unit) { withFrameNanos { }; runCatching { guideFocus.requestFocus() } }
@@ -191,9 +252,14 @@ fun LiveOverlay(vm: LiveViewModel, showClock: Boolean, onGuide: () -> Unit, onPi
                 }
                 // Small buttons aren't channels: a line sets them apart from the history (#31).
                 if (small && recents.isNotEmpty()) item(key = "line") { Box(Modifier.padding(horizontal = 4.dp, vertical = 12.dp).width(1.dp).fillMaxHeight().background(Color(0x4DFFFFFF))) }
-                items(recents, key = { it.id }) { r ->
+                itemsIndexed(recents, key = { _, it -> it.id }) { idx, r ->
                     val rp = recentProgs[r.id].orEmpty().firstOrNull { it.start <= now && now < it.stop }
-                    OverlayCard(onClick = { onPick(r) }) { f -> RecentCard(r, r.displayName(strip), rp, f, logoSource) }
+                    OverlayCard(
+                        onClick = { onPick(r) },
+                        modifier = Modifier
+                            .then(if (idx == pendingRecentIdx) Modifier.focusRequester(recentRemovalFocus) else Modifier)
+                            .onLongOk { recentMenu = idx to r },
+                    ) { f -> RecentCard(r, r.displayName(strip), rp, f, logoSource) }
                 }
             }
         }
@@ -228,7 +294,14 @@ private fun GlassLiveOverlay(vm: LiveViewModel, showClock: Boolean, onPick: (Cha
 
     val menus = remember(vm) { GuideState(vm, 0, androidx.compose.foundation.lazy.LazyListState(), false, previews = false) }
     GuideMenus(vm, menus)
-    val menuOpen = menus.menu != null
+    val favouriteIds by vm.favouriteIds.collectAsState()
+    var recentMenu by remember { mutableStateOf<Pair<Int, ChannelEntity>?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var pendingRecentIdx by remember { mutableStateOf<Int?>(null) }
+    var pendingRemovedId by remember { mutableStateOf<Long?>(null) }
+    var pendingEmptyFallback by remember { mutableStateOf(false) }
+    val recentRemovalFocus = remember { FocusRequester() }
+    val menuOpen = menus.menu != null || recentMenu != null
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { onMenuOpen(false) } }
     val start = remember { FocusRequester() }
     LaunchedEffect(Unit) { withFrameNanos { }; runCatching { start.requestFocus() } }
@@ -239,6 +312,57 @@ private fun GlassLiveOverlay(vm: LiveViewModel, showClock: Boolean, onPick: (Cha
     androidx.activity.compose.BackHandler(enabled = recentsOpen) { recentsOpen = false }
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { recentsOpen }.drop(1).collect { open -> withFrameNanos { }; runCatching { (if (open) firstCard else start).requestFocus() } }
+    }
+    val removeRecentLabel = stringResource(R.string.live_menu_remove_channel_history)
+    val removedRecentNotice = stringResource(R.string.live_removed_channel_history)
+    val favAddLabel = stringResource(R.string.live_menu_fav_add)
+    val favRemoveLabel = stringResource(R.string.live_menu_fav_remove)
+    recentMenu?.let { (idx, targetCh) ->
+        val isFav = targetCh.id in favouriteIds
+        ContextMenu(
+            title = targetCh.displayName(strip),
+            items = listOf(
+                removeRecentLabel to {
+                    val nextIdx = resolveFocusIndexAfterRemoval((recents.size - 1).coerceAtLeast(0), idx)
+                    pendingRemovedId = targetCh.id
+                    pendingRecentIdx = nextIdx
+                    pendingEmptyFallback = nextIdx == null
+                    vm.removeRecent(targetCh)
+                    notice = removedRecentNotice
+                    recentMenu = null
+                },
+                (if (isFav) favRemoveLabel else favAddLabel) to {
+                    vm.toggleFavourite(targetCh)
+                    recentMenu = null
+                },
+            ),
+        ) { recentMenu = null }
+    }
+    notice?.let { msg ->
+        LaunchedEffect(msg) {
+            kotlinx.coroutines.delay(2_200)
+            if (notice == msg) notice = null
+        }
+        androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter) {
+            InfoBar(msg, Modifier.padding(bottom = 40.dp))
+        }
+    }
+    LaunchedEffect(pendingRecentIdx, pendingRemovedId, pendingEmptyFallback, recents, recentMenu) {
+        val removedId = pendingRemovedId ?: return@LaunchedEffect
+        if (recentMenu != null) return@LaunchedEffect
+        if (recents.any { it.id == removedId }) return@LaunchedEffect
+        val nextIdx = pendingRecentIdx
+        if (nextIdx != null) {
+            for (attempt in 0 until 5) {
+                withFrameNanos { }
+                if (runCatching { recentRemovalFocus.requestFocus() }.isSuccess) break
+            }
+        } else if (pendingEmptyFallback) {
+            recentsOpen = false
+        }
+        pendingRecentIdx = null
+        pendingRemovedId = null
+        pendingEmptyFallback = false
     }
     // Up guide (user, 20 Dec): Up onto the pill above the logo swaps the info for the category's channels with now and next.
     var guideOpen by remember { androidx.compose.runtime.mutableStateOf(false) }
@@ -322,9 +446,15 @@ private fun GlassLiveOverlay(vm: LiveViewModel, showClock: Boolean, onPick: (Cha
                     (e.key == androidx.compose.ui.input.key.Key.DirectionUp).also { if (it && e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown) recentsOpen = false }
                 }, horizontalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 48.dp)) {
-                    items(recents, key = { it.id }) { r ->
+                    itemsIndexed(recents, key = { _, it -> it.id }) { idx, r ->
                         val rp = recentProgs[r.id].orEmpty().firstOrNull { it.start <= now && now < it.stop }
-                        OverlayCard(onClick = { onPick(r) }, if (r.id == recents.first().id) Modifier.focusRequester(firstCard) else Modifier) { f -> RecentCard(r, r.displayName(strip), rp, f, logoSource) }
+                        OverlayCard(
+                            onClick = { onPick(r) },
+                            modifier = Modifier
+                                .then(if (idx == 0) Modifier.focusRequester(firstCard) else Modifier)
+                                .then(if (idx == pendingRecentIdx) Modifier.focusRequester(recentRemovalFocus) else Modifier)
+                                .onLongOk { recentMenu = idx to r },
+                        ) { f -> RecentCard(r, r.displayName(strip), rp, f, logoSource) }
                     }
                 }
             }

@@ -40,15 +40,58 @@ object Timeline {
     /**
      * Left/Right among past programmes (catch-up): the start of the previous/next one. Left stays on [at] when the one
      * before starts before [limit] (or isn't known); null = Right reached the programme on now.
+     *
+     * When stepping forward ([dir] > 0) and no later programme is currently loaded in [progs] (for example across an
+     * EPG gap or while the shifted window is loading), advance chronologically in half-hour steps rather than
+     * prematurely jumping back to [now] while still in historical time.
      */
     fun stepPast(progs: List<com.matflixtv.app.data.repo.GuideProgramme>, at: Long, now: Long, dir: Int, limit: Long, current: Boolean = false): Long? {
         val cur = progs.firstOrNull { it.start <= at && at < it.stop }
         if (dir > 0) {
-            val next = progs.firstOrNull { it.start >= (cur?.stop ?: (at + 1)) } ?: return null
-            // [current]: Catch-Up TV goes on to the programme on now, to watch it from the start (user, 15 Dec).
-            return next.start.takeIf { next.stop <= now || current && next.start < now }
+            val next = progs.firstOrNull { it.start >= (cur?.stop ?: (at + 1)) }
+            if (next != null) {
+                // [current]: Catch-Up TV goes on to the programme on now, to watch it from the start (user, 15 Dec).
+                return next.start.takeIf { next.stop <= now || current && next.start < now }
+            }
+            val after = cur?.stop ?: (windowStart(at) + HALF_HOUR)
+            return after.takeIf { it > at && it < windowStart(now) }
         }
         return progs.lastOrNull { it.stop <= (cur?.start ?: at) && it.start >= limit }?.start ?: at
+    }
+
+    /**
+     * Computes the guide's half-hour [timeShift] needed to keep the programme starting at [to] visible within a
+     * [windowMin]-minute viewport anchored at [base] (`windowStart(now)`).
+     *
+     * - Returns `0` when [to] is `null` (current time).
+     * - When [alignStart] is true (explicit day jump), aligns the viewport start to [to].
+     * - When [to] falls before the visible window, scrolls backwards only enough to reveal [to] at the left edge.
+     * - When [to] falls past the visible window (or is narrowly clipped at the right edge), scrolls forwards only
+     *   enough to reveal [to] (at least up to `min(progStop, to + 30m)`) without jumping ahead to current time.
+     * - Otherwise keeps [currentShift] unchanged so in-page navigation does not shift the timeline.
+     */
+    fun shiftForCursor(
+        to: Long?,
+        currentShift: Int,
+        base: Long,
+        windowMin: Int,
+        progStop: Long? = null,
+        alignStart: Boolean = false,
+    ): Int {
+        if (to == null) return 0
+        if (alignStart) return Math.floorDiv(to - base, HALF_HOUR).toInt()
+        val windowMs = windowMin.coerceAtLeast(30) * MIN
+        val ws = base + currentShift * HALF_HOUR
+        val we = ws + windowMs
+        if (to < ws) return Math.floorDiv(to - base, HALF_HOUR).toInt()
+        val targetEnd = if (progStop != null && progStop > to) minOf(progStop, to + HALF_HOUR) else to + HALF_HOUR
+        if (to >= we || (targetEnd > we && we - to < HALF_HOUR)) {
+            val minWs = targetEnd - windowMs
+            val neededShift = Math.floorDiv(minWs - base + HALF_HOUR - 1, HALF_HOUR).toInt()
+            val maxShift = Math.floorDiv(to - base, HALF_HOUR).toInt()
+            return minOf(neededShift, maxShift)
+        }
+        return currentShift
     }
 }
 
@@ -81,6 +124,19 @@ class ChannelHistory<T>(private val max: Int = 20, private val key: (T) -> Any) 
         list.add(ch)
         if (list.size > max) list.removeAt(0)
         at = list.lastIndex
+    }
+
+    /** Removes a single channel from history without disturbing the remaining entries or current playback. */
+    fun remove(ch: T) {
+        val idx = list.indexOfFirst { key(it) == key(ch) }
+        if (idx < 0) return
+        list.removeAt(idx)
+        at = when {
+            list.isEmpty() -> -1
+            idx < at -> at - 1
+            at > list.lastIndex -> list.lastIndex
+            else -> at
+        }
     }
 
     /** [dir] 1 = one older, -1 = one newer; null at either end. */

@@ -175,6 +175,36 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
         LaunchedEffect(Unit) { if (wantFirst.value) { withFrameNanos { }; runCatching { firstItem.requestFocus(); wantFirst.value = false; vm.reopen = null } } }
     }
 
+    val continueItems by vm.continueWatching.collectAsState()
+    var cwMenu by remember { mutableStateOf<Pair<Int, VodItem>?>(null) }
+    var cwNotice by remember { mutableStateOf<String?>(null) }
+    var pendingCwFocusIndex by remember { mutableStateOf<Int?>(null) }
+    var pendingCwRemovedId by remember { mutableStateOf<Long?>(null) }
+    var pendingCwEmptyRefocus by remember { mutableStateOf(false) }
+    val cwRemovalFocus = remember { FocusRequester() }
+    LaunchedEffect(pendingCwFocusIndex, pendingCwEmptyRefocus, pendingCwRemovedId, continueItems, grid, gridCat?.id, cwMenu) {
+        val removedId = pendingCwRemovedId ?: return@LaunchedEffect
+        if (cwMenu != null) return@LaunchedEffect
+        val activeList = if (gridCat?.id == VodViewModel.CONTINUE_ID) grid else continueItems
+        if (activeList.any { it.id == removedId }) return@LaunchedEffect
+        if (pendingCwEmptyRefocus) {
+            pendingCwEmptyRefocus = false
+            pendingCwFocusIndex = null
+            pendingCwRemovedId = null
+            refocus++
+            return@LaunchedEffect
+        }
+        val targetIdx = pendingCwFocusIndex
+        if (targetIdx != null) {
+            for (attempt in 0 until 5) {
+                withFrameNanos { }
+                if (runCatching { cwRemovalFocus.requestFocus() }.isSuccess) break
+            }
+        }
+        pendingCwFocusIndex = null
+        pendingCwRemovedId = null
+    }
+
     val focusedBackdrop = focused?.let { details[it.detailKey]?.backdrop?.takeIf { b -> b.isNotBlank() } }
     val focusedPoster = rememberPreferredPoster(focused, enabled = focusedBackdrop == null)
     Box(Modifier.fillMaxSize().themeBackground(LocalTheme.current.colors.vodBg)) {
@@ -359,11 +389,19 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, top = 6.dp, end = 42.dp, bottom = 20.dp),
                     state = gridState, modifier = Modifier.fillMaxSize().offset(x = (-8).dp)) {
                     val home = back?.index?.takeIf { it < grid.size } ?: 0
+                    val isContinueGrid = gridCat?.id == VodViewModel.CONTINUE_ID
                     itemsIndexed(grid, key = { _, it -> it.id }) { i, item ->
                         if (i == home) claim()
-                        Poster(item, Modifier.then(if (i == home) Modifier.focusRequester(firstItem) else Modifier)
-                            .onPreviewKeyEvent { i % 7 == 0 && railLeft(it) },
-                            onFocused = { vm.focused.value = item }, onClick = { opened(null, i, rows = false); onOpen(item) })
+                        Poster(
+                            item,
+                            Modifier
+                                .then(if (i == home) Modifier.focusRequester(firstItem) else Modifier)
+                                .then(if (isContinueGrid && i == pendingCwFocusIndex) Modifier.focusRequester(cwRemovalFocus) else Modifier)
+                                .then(if (isContinueGrid) Modifier.onLongOk { cwMenu = i to item } else Modifier)
+                                .onPreviewKeyEvent { i % 7 == 0 && railLeft(it) },
+                            onFocused = { vm.focused.value = item },
+                            onClick = { opened(null, i, rows = false); onOpen(item) },
+                        )
                     }
                 } }
             } else {
@@ -391,7 +429,9 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                         PosterRow(rc.category.name.ifEmpty { stringResource(R.string.vod_uncategorised) }, items, firstItem.takeIf { back == null && i == 0 && favs.isEmpty() }, vm, onOpen, openRail, claim,
                             progress = { if (cont) progressFraction(it, rows) else null }, poster = poster, gap = gap, sideways = sideways,
                             back = back?.takeIf { it.row == rc.category.id }?.index?.let { it to firstItem }, onOpened = { opened(rc.category.id, it, rows = true) },
-                            onMore = { vm.gridCategory.value = rc.category })
+                            onMore = { vm.gridCategory.value = rc.category },
+                            onLongClick = if (cont) { idx, item -> cwMenu = idx to item } else null,
+                            removalFocus = if (cont) pendingCwFocusIndex?.let { it to cwRemovalFocus } else null)
                     }
                     // All covers every playlist in use: the other playlists' categories follow, "Plex (Home) › Films".
                     others.forEach { o ->
@@ -406,6 +446,48 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                         }
                     }
                 } } }
+            }
+        }
+        val removeCwLabel = stringResource(R.string.vod_menu_remove_continue_watching)
+        val removedCwNotice = stringResource(R.string.vod_removed_continue_watching)
+        cwMenu?.let { (idx, item) ->
+            ContextMenu(
+                title = item.displayTitle(),
+                items = listOf(
+                    removeCwLabel to {
+                        val inGrid = gridCat?.id == VodViewModel.CONTINUE_ID
+                        val remainingCount = if (inGrid) {
+                            (grid.size - 1).coerceAtLeast(0)
+                        } else {
+                            minOf((continueItems.size - 1).coerceAtLeast(0), ROW_SHOWN)
+                        }
+                        val nextIdx = com.matflixtv.app.ui.resolveFocusIndexAfterRemoval(remainingCount, idx)
+                        pendingCwRemovedId = item.id
+                        if (nextIdx != null) {
+                            pendingCwFocusIndex = nextIdx
+                            pendingCwEmptyRefocus = false
+                        } else {
+                            pendingCwFocusIndex = null
+                            pendingCwEmptyRefocus = true
+                            if (inGrid) vm.gridCategory.value = null
+                            back = null
+                            vm.reopen = null
+                        }
+                        if (focused?.id == item.id) vm.focused.value = null
+                        vm.removeFromContinueWatching(item)
+                        cwNotice = removedCwNotice
+                        cwMenu = null
+                    },
+                ),
+            ) { cwMenu = null }
+        }
+        cwNotice?.let { notice ->
+            LaunchedEffect(notice) {
+                delay(2_200)
+                if (cwNotice == notice) cwNotice = null
+            }
+            androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter) {
+                com.matflixtv.app.ui.InfoBar(notice, Modifier.padding(bottom = 40.dp))
             }
         }
         var catMenu by remember { mutableStateOf<CategoryEntity?>(null) }
@@ -495,7 +577,8 @@ private fun rowHeight(poster: androidx.compose.ui.unit.Dp, gap: androidx.compose
 private fun PosterRow(title: String, items: List<VodItem>?, focus: FocusRequester?, vm: VodViewModel, onOpen: (VodItem) -> Unit, openRail: () -> Unit, claim: @Composable () -> Unit,
                       progress: (VodItem) -> Float? = { null }, poster: androidx.compose.ui.unit.Dp = 165.dp, gap: androidx.compose.ui.unit.Dp = 18.dp,
                       sideways: androidx.compose.foundation.gestures.BringIntoViewSpec,
-                      back: Pair<Int, FocusRequester>? = null, onOpened: (Int) -> Unit = {}, onMore: (() -> Unit)? = null) {
+                      back: Pair<Int, FocusRequester>? = null, onOpened: (Int) -> Unit = {}, onMore: (() -> Unit)? = null,
+                      onLongClick: ((Int, VodItem) -> Unit)? = null, removalFocus: Pair<Int, FocusRequester>? = null) {
     val railLeft = rememberRailLeft(openRail)
     // [back]: the poster opened before (#55) takes the screen's first focus, with the row scrolled to it.
     val target = (back?.first ?: 0).let { if (items != null) it.coerceAtMost(items.lastIndex.coerceAtLeast(0)) else it }
@@ -516,9 +599,18 @@ private fun PosterRow(title: String, items: List<VodItem>?, focus: FocusRequeste
             // placeholder that has focus becomes the real poster in the same slot and keeps it.
             itemsIndexed((if (onMore != null) items?.take(ROW_SHOWN) else items) ?: List(PLACEHOLDERS) { null }, key = { i, _ -> i }) { i, item ->
                 if (i == target && req != null) claim()
-                Poster(item, Modifier.then(if (i == target && req != null) Modifier.focusRequester(req) else Modifier)
-                    .onPreviewKeyEvent { i == 0 && railLeft(it) },
-                    progress = item?.let(progress), height = poster, onFocused = { item?.let { vm.focused.value = it } }, onClick = { item?.let { onOpened(i); onOpen(it) } })
+                Poster(
+                    item,
+                    Modifier
+                        .then(if (i == target && req != null) Modifier.focusRequester(req) else Modifier)
+                        .then(if (removalFocus != null && i == removalFocus.first) Modifier.focusRequester(removalFocus.second) else Modifier)
+                        .then(if (onLongClick != null && item != null) Modifier.onLongOk { onLongClick(i, item) } else Modifier)
+                        .onPreviewKeyEvent { i == 0 && railLeft(it) },
+                    progress = item?.let(progress),
+                    height = poster,
+                    onFocused = { item?.let { vm.focused.value = it } },
+                    onClick = { item?.let { onOpened(i); onOpen(it) } },
+                )
             }
             // User, 21 Dec: a row stops at six posters and a See More card opens the whole category (less to lay out per row).
             if (onMore != null && items != null && items.size > ROW_SHOWN) item(key = "more") { SeeMore(poster, onMore) }

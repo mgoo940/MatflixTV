@@ -86,13 +86,17 @@ import com.matflixtv.app.data.db.ChannelEntity
 import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.repo.GuideProgramme
 import com.matflixtv.app.ui.ChannelLogo
+import com.matflixtv.app.ui.ContextMenu
 import com.matflixtv.app.ui.FocusBox
+import com.matflixtv.app.ui.InfoBar
 import com.matflixtv.app.ui.live.LiveViewModel
 import com.matflixtv.app.ui.live.Preview
 import com.matflixtv.app.data.search.GuideHit
 import com.matflixtv.app.ui.clockTime
 import com.matflixtv.app.ui.live.PreviewEdge
 import com.matflixtv.app.ui.live.backgroundBitmap
+import com.matflixtv.app.ui.onLongOk
+import com.matflixtv.app.ui.resolveFocusKeyAfterRemoval
 import com.matflixtv.app.ui.theme.LocalGlassBackdrop
 import com.matflixtv.app.ui.theme.LocalTheme
 import com.matflixtv.app.ui.theme.glass
@@ -291,6 +295,14 @@ fun HomeScreen(
     val menus = remember(live) { com.matflixtv.app.ui.live.GuideState(live, 0, androidx.compose.foundation.lazy.LazyListState(), false, previews = false) }
     com.matflixtv.app.ui.live.GuideMenus(live, menus)
 
+    val favouriteIds by live.favouriteIds.collectAsState()
+    var cwMenu by remember { mutableStateOf<Triple<String, Int, VodItem>?>(null) }
+    var recentMenu by remember { mutableStateOf<Triple<String, Int, ChannelEntity>?>(null) }
+    var removalNotice by remember { mutableStateOf<String?>(null) }
+    var pendingFocusKey by remember { mutableStateOf<String?>(null) }
+    var pendingRemovedKey by remember { mutableStateOf<String?>(null) }
+    val removalFocus = remember { FocusRequester() }
+
     // Rows arrive at different times (Sport On Now last): until a key is pressed, focus follows the target as they do,
     // so a fresh Home always starts on its top row. Guard autoplay-on-scroll with `touched` so initial focus on Home
     // never overrides a channel resumed via Last channel on start (Home Page Preview).
@@ -345,6 +357,88 @@ fun HomeScreen(
             col.scrollToItem(targetRow)
             androidx.compose.runtime.withFrameNanos { }
             runCatching { first.requestFocus() }
+        }
+    }
+
+    val currentValidKeys = remember(rows, multi) {
+        rows.flatMap { r -> (0 until r.cardCount).map { r.keyAt(it) } } + listOfNotNull("multiview".takeIf { multi })
+    }
+    LaunchedEffect(pendingFocusKey, pendingRemovedKey, currentValidKeys, cwMenu, recentMenu) {
+        val nextKey = pendingFocusKey
+        val removedKey = pendingRemovedKey ?: return@LaunchedEffect
+        if (cwMenu != null || recentMenu != null) return@LaunchedEffect
+        if (removedKey in currentValidKeys) return@LaunchedEffect
+        if (nextKey != null && nextKey in currentValidKeys) {
+            val nextRowIdx = rows.indexOfFirst { r -> nextKey.startsWith(r.key + ":") }
+                .takeIf { it >= 0 } ?: if (nextKey == "multiview") rows.size else 0
+            col.scrollToItem(nextRowIdx)
+            for (attempt in 0 until 5) {
+                androidx.compose.runtime.withFrameNanos { }
+                if (runCatching { removalFocus.requestFocus() }.isSuccess) break
+            }
+        }
+        pendingFocusKey = null
+        pendingRemovedKey = null
+    }
+
+    val removeCwLabel = stringResource(R.string.vod_menu_remove_continue_watching)
+    val removedCwNotice = stringResource(R.string.vod_removed_continue_watching)
+    cwMenu?.let { (rowKey, slot, item) ->
+        ContextMenu(
+            title = item.displayTitle(),
+            items = listOf(
+                removeCwLabel to {
+                    val rowKeysBefore = rows.map { r -> r.key to (0 until r.cardCount).map { r.keyAt(it) } }
+                    val removedKey = rows.firstOrNull { it.key == rowKey }?.keyAt(slot)
+                    val nextKey = resolveFocusKeyAfterRemoval(rowKeysBefore, rowKey, slot, fallbackKey = "multiview".takeIf { multi })
+                    pendingRemovedKey = removedKey
+                    pendingFocusKey = nextKey
+                    live.homeKey = nextKey
+                    if (hero == item) hero = null
+                    vod.removeFromContinueWatching(item)
+                    removalNotice = removedCwNotice
+                    cwMenu = null
+                },
+            ),
+        ) { cwMenu = null }
+    }
+
+    val removeRecentLabel = stringResource(R.string.live_menu_remove_channel_history)
+    val removedRecentNotice = stringResource(R.string.live_removed_channel_history)
+    val favAddLabel = stringResource(R.string.live_menu_fav_add)
+    val favRemoveLabel = stringResource(R.string.live_menu_fav_remove)
+    recentMenu?.let { (rowKey, slot, ch) ->
+        val isFav = ch.id in favouriteIds
+        ContextMenu(
+            title = ch.displayName(strip),
+            items = listOf(
+                removeRecentLabel to {
+                    val rowKeysBefore = rows.map { r -> r.key to (0 until r.cardCount).map { r.keyAt(it) } }
+                    val removedKey = rows.firstOrNull { it.key == rowKey }?.keyAt(slot)
+                    val nextKey = resolveFocusKeyAfterRemoval(rowKeysBefore, rowKey, slot, fallbackKey = "multiview".takeIf { multi })
+                    pendingRemovedKey = removedKey
+                    pendingFocusKey = nextKey
+                    live.homeKey = nextKey
+                    if (hero == ch) hero = null
+                    live.removeRecent(ch)
+                    removalNotice = removedRecentNotice
+                    recentMenu = null
+                },
+                (if (isFav) favRemoveLabel else favAddLabel) to {
+                    live.toggleFavourite(ch)
+                    recentMenu = null
+                },
+            ),
+        ) { recentMenu = null }
+    }
+
+    removalNotice?.let { notice ->
+        LaunchedEffect(notice) {
+            delay(2_200)
+            if (removalNotice == notice) removalNotice = null
+        }
+        androidx.compose.ui.window.Popup(alignment = Alignment.BottomCenter) {
+            InfoBar(notice, Modifier.padding(bottom = 40.dp))
         }
     }
 
@@ -417,6 +511,13 @@ fun HomeScreen(
                             runCatching { first.requestFocus() }
                         }
                     }
+                    val pendingSlot = pendingFocusKey?.let { pk -> (0 until r.cardCount).firstOrNull { r.keyAt(it) == pk } }
+                    LaunchedEffect(pendingSlot) {
+                        if (pendingSlot != null) rowState.scrollToItem(pendingSlot)
+                    }
+                    fun cardFocusMod(cardKey: String): Modifier = Modifier
+                        .then(if (cardKey == target) Modifier.focusRequester(first) else Modifier)
+                        .then(if (cardKey == pendingFocusKey) Modifier.focusRequester(removalFocus) else Modifier)
                     LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(start = start, end = 48.dp, top = 6.dp, bottom = 6.dp)) {
                         r.nowPlaying?.let { (nowCh, nowProg) ->
@@ -428,7 +529,7 @@ fun HomeScreen(
                                     now = now,
                                     name = nowCh.displayName(strip),
                                     logoSource = logoSource,
-                                    modifier = if (nowKey == target) Modifier.focusRequester(first) else Modifier,
+                                    modifier = cardFocusMod(nowKey),
                                     onFocused = { hero = nowCh },
                                     onClick = { live.homeKey = nowKey; onNowPlayingFullScreen(nowCh) },
                                 )
@@ -439,7 +540,7 @@ fun HomeScreen(
                             val guideKey = r.keyAt(guideSlot)
                             item(key = guideKey) {
                                 GuideTileCard(
-                                    modifier = if (guideKey == target) Modifier.focusRequester(first) else Modifier,
+                                    modifier = cardFocusMod(guideKey),
                                     onFocused = { hero = GuideTileHero },
                                     onClick = { live.homeKey = guideKey; onOpenGuide() },
                                 )
@@ -448,14 +549,27 @@ fun HomeScreen(
                         if (r.posters.isNotEmpty()) items(r.posters.size, key = { r.posters[it].id }) { i ->
                             val item = r.posters[i]
                             val slot = r.leadingCount + i
-                            Poster(item, if (r.keyAt(slot) == target) Modifier.focusRequester(first) else Modifier, progress = progressFraction(item, progress), height = 150.dp,
-                                onFocused = { hero = item }, onClick = { live.homeKey = r.keyAt(slot); onOpen(item) })
+                            val cardKey = r.keyAt(slot)
+                            val canDismissCw = r.key == "movies" || r.key == "series"
+                            Poster(
+                                item,
+                                cardFocusMod(cardKey).then(if (canDismissCw) Modifier.onLongOk { cwMenu = Triple(r.key, slot, item) } else Modifier),
+                                progress = progressFraction(item, progress),
+                                height = 150.dp,
+                                onFocused = { hero = item },
+                                onClick = { live.homeKey = cardKey; onOpen(item) },
+                            )
                         } else items(r.channels.size, key = { r.channels[it].first.id }) { i ->
                             val (ch, p) = r.channels[i]
                             val slot = r.leadingCount + i
+                            val cardKey = r.keyAt(slot)
                             val rowArtworkRepo = LocalHomeEpgArtwork.current
                                 ?: (LocalContext.current.applicationContext as? com.matflixtv.app.IptvApp)?.container?.homeEpgArtwork
-                            ChannelCard(ch, p, now, (if (r.later && p != null) clockTime(p.start) + " · " else "") + ch.displayName(strip), logoSource, if (r.keyAt(slot) == target) Modifier.focusRequester(first) else Modifier,
+                            ChannelCard(
+                                ch, p, now,
+                                (if (r.later && p != null) clockTime(p.start) + " · " else "") + ch.displayName(strip),
+                                logoSource,
+                                cardFocusMod(cardKey).then(if (r.key == "recent") Modifier.onLongOk { recentMenu = Triple(r.key, slot, ch) } else Modifier),
                                 onFocused = {
                                     hero = if (r.later && p != null) GuideHit(ch, p) else ch
                                     // Gentle on-demand prefetch for the next 2 visible cards in this row only (never bulk EPG).
@@ -463,8 +577,9 @@ fun HomeScreen(
                                         val nearby = (i + 1..minOf(r.channels.lastIndex, i + 2)).mapNotNull { idx -> r.channels[idx].second }
                                         if (nearby.isNotEmpty()) rowArtworkRepo.prefetch(nearby)
                                     }
-                                }) {
-                                live.homeKey = r.keyAt(slot)
+                                },
+                            ) {
+                                live.homeKey = cardKey
                                 if (r.later && p != null) menus.menu = com.matflixtv.app.ui.live.GuideMenu.Programme(ch, p) else onFullScreen(ch)
                             }
                         }
@@ -474,7 +589,9 @@ fun HomeScreen(
             if (multi && settled) item("multiview") {
                 RowTitle(stringResource(R.string.home_row_multiview), start)
                 FocusBox(onClick = { live.homeKey = "multiview"; onMultiWatch() }, onFocused = { hero = null },
-                    modifier = Modifier.padding(start = start, top = 6.dp, bottom = 6.dp).then(if (target == "multiview") Modifier.focusRequester(first) else Modifier)) { f ->
+                    modifier = Modifier.padding(start = start, top = 6.dp, bottom = 6.dp)
+                        .then(if (target == "multiview") Modifier.focusRequester(first) else Modifier)
+                        .then(if (pendingFocusKey == "multiview") Modifier.focusRequester(removalFocus) else Modifier)) { f ->
                     Row2(f) {
                         Icon(painterResource(R.drawable.ic_multiwatch), contentDescription = null, tint = if (f) Color.Black else Color.White, modifier = Modifier.size(22.dp))
                         Text("  " + stringResource(R.string.home_multiview_card), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (f) Color.Black else Color.White)
