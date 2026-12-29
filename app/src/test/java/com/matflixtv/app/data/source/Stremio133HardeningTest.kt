@@ -411,4 +411,311 @@ class Stremio133HardeningTest {
         assertTrue(expiredRes is StremioStreamResult.Failure)
         assertEquals(StremioStreamFailureReason.SESSION_EXPIRED, (expiredRes as StremioStreamResult.Failure).reason)
     }
+
+    @Test
+    fun backgroundSyncRoutesAuthErrorsThroughConfirmAndAvoidsRepeatConfirmOrTransientInvalidation() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val manager = StremioSessionManager(prefs = newPrefs("bg_sync_confirm", scope))
+            val key = "bg_sync_auth_key_123"
+            val provider = ProviderEntity(
+                id = 77L,
+                name = "Stremio",
+                type = ProviderType.STREMIO,
+                url = "https://api.strem.io",
+                username = "bg@example.com",
+                password = key,
+                userAgent = null,
+                streamFormat = StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+            )
+            manager.recordAccountLinked(
+                providerId = 77L,
+                email = "bg@example.com",
+                authMethod = StremioAuthMethod.QR_CODE,
+                authKey = key,
+                addons = emptyList(),
+            )
+            val handle = manager.captureSession(77L, key)
+
+            // 1. Network / timeout failure must never call confirmAuth or invalidate session
+            val confirmCalls = AtomicInteger(0)
+            val netOutcome = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = IOException("socket timeout"),
+                sessionManager = manager,
+                fallbackAllowed = true,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); "bg@example.com" },
+            )
+            assertEquals(StremioAuthConfirmOutcome.NOT_AUTH_ERROR, netOutcome)
+            assertEquals(0, confirmCalls.get())
+            assertFalse(manager.isInvalidated(77L, key))
+
+            // 2. Spurious auth error where Stremio confirms session is still valid -> RECOVERED_VALID
+            val recoveredOutcome = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = StremioException(1, "Session does not exist"),
+                sessionManager = manager,
+                fallbackAllowed = true,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); "bg@example.com" },
+            )
+            assertEquals(StremioAuthConfirmOutcome.RECOVERED_VALID, recoveredOutcome)
+            assertEquals(1, confirmCalls.get())
+            assertFalse("Recovered session must stay valid", manager.isInvalidated(77L, key))
+
+            // 3. Transient failure during confirmation must NOT invalidate session
+            val transientOutcome = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = StremioException(1, "Session does not exist"),
+                sessionManager = manager,
+                fallbackAllowed = true,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); throw IOException("temporary 503") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.TRANSIENT_UNAVAILABLE, transientOutcome)
+            assertEquals(2, confirmCalls.get())
+            assertFalse(manager.isInvalidated(77L, key))
+
+            // 4. Genuine expiry confirmed by Stremio invalidates session once
+            val expiredOutcome = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = StremioException(1, "Session does not exist"),
+                sessionManager = manager,
+                fallbackAllowed = false,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); throw StremioException(1, "Session does not exist") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.CONFIRMED_EXPIRED, expiredOutcome)
+            assertEquals(3, confirmCalls.get())
+            assertTrue(manager.isInvalidated(77L, key))
+
+            // 5. Repeat call or StremioSessionExpiredException must NOT repeat confirmAuth
+            val repeat1 = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = StremioSessionExpiredException(77L),
+                sessionManager = manager,
+                fallbackAllowed = false,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); throw StremioException(1, "Session does not exist") },
+            )
+            val repeat2 = com.matflixtv.app.work.CatalogueSyncWorker.handleBackgroundStremioSyncError(
+                provider = provider,
+                error = StremioException(1, "Session does not exist"),
+                sessionManager = manager,
+                fallbackAllowed = false,
+                expectedGeneration = handle.generation,
+                confirmAuth = { confirmCalls.incrementAndGet(); throw StremioException(1, "Session does not exist") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.CONFIRMED_EXPIRED, repeat1)
+            assertEquals(StremioAuthConfirmOutcome.CONFIRMED_EXPIRED, repeat2)
+            assertEquals("Already-invalidated session must not repeat confirmation", 3, confirmCalls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleResponsesAfterReconnectOrRemovalCannotOverwriteNewSessionOrResurrectRemovedProvider() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val prefs = newPrefs("stale_race_guard", scope)
+            val manager = StremioSessionManager(
+                prefs = prefs,
+                encrypt = { "enc1:$it" },
+                decrypt = { it.removePrefix("enc1:") },
+            )
+            val oldAddon = StremioAddon(
+                id = "org.old",
+                name = "Old Addon",
+                base = "https://old.example/addon",
+                manifestUrl = "https://old.example/addon/manifest.json",
+                catalogs = emptyList(),
+                searchCatalogs = emptyList(),
+                resources = listOf(Triple("stream", setOf("movie"), null)),
+            )
+            val newAddon = StremioAddon(
+                id = "org.new",
+                name = "New Addon",
+                base = "https://new.example/addon",
+                manifestUrl = "https://new.example/addon/manifest.json",
+                catalogs = emptyList(),
+                searchCatalogs = emptyList(),
+                resources = listOf(Triple("stream", setOf("movie"), null)),
+            )
+
+            val oldKey = "old_auth_token_111"
+            manager.recordAccountLinked(
+                providerId = 20L,
+                email = "old@example.com",
+                authMethod = StremioAuthMethod.EMAIL_PASSWORD,
+                authKey = oldKey,
+                addons = listOf(oldAddon),
+            )
+            val oldHandle = manager.captureSession(20L, oldKey)
+
+            // Reconnect / replace same provider with a fresh account & token
+            val newKey = "new_auth_token_222"
+            manager.recordAccountLinked(
+                providerId = 20L,
+                email = "new@example.com",
+                authMethod = StremioAuthMethod.QR_CODE,
+                authKey = newKey,
+                addons = listOf(newAddon),
+            )
+            val newHandle = manager.captureSession(20L, newKey)
+            assertTrue(newHandle.generation > oldHandle.generation)
+
+            // Delayed success & error callbacks from oldHandle must be completely ignored
+            val staleSuccessAccepted = manager.recordAuthSuccess(
+                providerId = 20L,
+                authKey = oldKey,
+                email = "old@example.com",
+                addons = listOf(oldAddon),
+                expectedGeneration = oldHandle.generation,
+            )
+            assertFalse("Stale auth success from old session must be rejected", staleSuccessAccepted)
+            manager.setFallbackActive(20L, true, expectedGeneration = oldHandle.generation)
+            manager.recordTransientError(20L, operation = "addonCollectionGet", isAddon = false, expectedGeneration = oldHandle.generation)
+            val staleErrOutcome = manager.confirmAndReportError(
+                providerId = 20L,
+                providerName = "Stremio",
+                authKey = oldKey,
+                operation = "addonCollectionGet",
+                error = StremioException(1, "Session does not exist"),
+                userInitiated = false,
+                fallbackAllowed = true,
+                expectedGeneration = oldHandle.generation,
+                confirmAuth = { error("Must never confirm superseded session") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN, staleErrOutcome)
+
+            // New session metadata and add-ons remain intact
+            val metaAfterStale = manager.accountMeta(20L)
+            assertEquals("new@example.com", metaAfterStale?.email)
+            assertEquals(StremioAuthMethod.QR_CODE, metaAfterStale?.authMethod)
+            assertFalse(metaAfterStale?.temporarilyUnavailable == true)
+            assertFalse(manager.isFallbackActive(20L))
+            assertEquals(listOf(newAddon.manifestUrl), manager.getCachedAddonUrls(20L))
+
+            // Remove/disconnect provider and verify delayed responses from newHandle cannot resurrect it
+            manager.clearAccountData(20L)
+            assertEquals(null, manager.accountMeta(20L))
+            assertEquals(emptyList<String>(), manager.getCachedAddonUrls(20L))
+
+            val resurrected = manager.recordAuthSuccess(
+                providerId = 20L,
+                authKey = newKey,
+                email = "new@example.com",
+                addons = listOf(newAddon),
+                expectedGeneration = newHandle.generation,
+            )
+            assertFalse("Delayed success after provider removal must not resurrect state", resurrected)
+            val errAfterRemove = manager.confirmAndReportError(
+                providerId = 20L,
+                providerName = "Stremio",
+                authKey = newKey,
+                operation = "addonCollectionGet",
+                error = StremioException(1, "Session does not exist"),
+                userInitiated = false,
+                fallbackAllowed = true,
+                expectedGeneration = newHandle.generation,
+                confirmAuth = { error("Must never confirm removed provider") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN, errAfterRemove)
+            assertEquals(null, manager.accountMeta(20L))
+            assertEquals(emptyList<String>(), manager.getCachedAddonUrls(20L))
+            val snap = prefs.data.first()
+            assertEquals(null, snap[stringPreferencesKey("stremio_addon_urls_enc_20")])
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun authoritativeEmptyAddonListReplacesPreviousCacheAndPreventsFalseFallbackActive() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val prefs = newPrefs("empty_addons_cache", scope)
+            val encrypt: (String) -> String = { "enc1:$it" }
+            val decrypt: (String) -> String = { it.removePrefix("enc1:") }
+            val manager = StremioSessionManager(prefs = prefs, encrypt = encrypt, decrypt = decrypt)
+            val changeEvents = AtomicInteger(0)
+            manager.addSessionChangeListener { changeEvents.incrementAndGet() }
+
+            val key = "stremio_key_empty_test"
+            val addon = StremioAddon(
+                id = "org.streams",
+                name = "My Streams",
+                base = "https://streams.example/u1",
+                manifestUrl = "https://streams.example/u1/manifest.json",
+                catalogs = emptyList(),
+                searchCatalogs = emptyList(),
+                resources = listOf(Triple("stream", setOf("movie"), null)),
+            )
+            val provider = ProviderEntity(
+                id = 30L,
+                name = "Stremio",
+                type = ProviderType.STREMIO,
+                url = "https://api.strem.io",
+                username = "clean@example.com",
+                password = key,
+                userAgent = null,
+                streamFormat = StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+            )
+
+            manager.recordAccountLinked(30L, "clean@example.com", StremioAuthMethod.QR_CODE, key, listOf(addon))
+            val revBefore = manager.sessionRevision.value
+            val eventsBefore = changeEvents.get()
+            assertEquals(listOf(addon.manifestUrl), manager.getCachedAddonUrls(30L))
+            assertNotNull(prefs.data.first()[stringPreferencesKey("stremio_addon_urls_enc_30")])
+
+            // Transient network error preserves existing cached add-ons
+            val handle = manager.captureSession(30L, key)
+            manager.recordTransientError(30L, operation = "addonCollectionGet", isAddon = false, expectedGeneration = handle.generation)
+            assertEquals(listOf(addon.manifestUrl), manager.getCachedAddonUrls(30L))
+
+            // Authoritative authenticated fetch returning emptyList() MUST clear old add-on cache & bump revision
+            val accepted = manager.recordAuthSuccess(
+                providerId = 30L,
+                authKey = key,
+                addons = emptyList(),
+                expectedGeneration = handle.generation,
+            )
+            assertTrue(accepted)
+            assertEquals(emptyList<String>(), manager.getCachedAddonUrls(30L))
+            assertEquals(emptyList<StremioAddonSummary>(), manager.accountMeta(30L)?.addons)
+            assertEquals(null, prefs.data.first()[stringPreferencesKey("stremio_addon_urls_enc_30")])
+            assertTrue("sessionRevision must increment when authoritative add-on list changes", manager.sessionRevision.value > revBefore)
+            assertTrue("sessionChangeListener must fire to invalidate dependent caches", changeEvents.get() > eventsBefore)
+
+            // Confirmed expiry with zero cached add-ons must report SESSION_EXPIRED, NEVER FALLBACK_ACTIVE
+            val outcome = manager.confirmAndReportError(
+                providerId = 30L,
+                providerName = "Stremio",
+                authKey = key,
+                operation = "addonCollectionGet",
+                error = StremioException(1, "Session does not exist"),
+                userInitiated = false,
+                fallbackAllowed = true,
+                expectedGeneration = handle.generation,
+                confirmAuth = { throw StremioException(1, "Session does not exist") },
+            )
+            assertEquals(StremioAuthConfirmOutcome.CONFIRMED_EXPIRED, outcome)
+            assertFalse("Fallback must never be active without usable cached add-ons", manager.isFallbackActive(30L))
+            assertEquals(StremioConnectionStatus.SESSION_EXPIRED, manager.connectionStatus(provider, fallbackAllowed = true))
+
+            // Fresh manager reloading from DataStore must also never claim FALLBACK_ACTIVE
+            val reloaded = StremioSessionManager(prefs = prefs, encrypt = encrypt, decrypt = decrypt)
+            reloaded.ensureLoaded()
+            assertEquals(emptyList<String>(), reloaded.getCachedAddonUrls(30L))
+            assertFalse(reloaded.isFallbackActive(30L))
+        } finally {
+            scope.cancel()
+        }
+    }
 }

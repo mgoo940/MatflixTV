@@ -1039,4 +1039,70 @@ class PlaylistDuplicationAndRecoveryTest {
         assertEquals("   ", env.prefs.data.first()[journalKey])
         assertNull(env.prefs.data.first()[completedKey])
     }
+
+    // 19. Corrupt recovery journal exposes warning state, diagnostics status, and single-session dismissal without altering journal
+    @Test
+    fun corruptJournalSetsWarningStateDiagnosticsStatusAndSingleSessionDismissalWithoutModifyingJournal() = runTest {
+        val env = newEnv()
+        val journalKey = stringPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_JOURNAL_KEY)
+        val completedKey = booleanPreferencesKey(DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)
+        val corruptPayload = """{"pending":[not_valid_json"""
+
+        env.prefs.edit { p ->
+            p.remove(completedKey)
+            p[journalKey] = corruptPayload
+        }
+
+        // Initially clean before runOnce / check
+        assertEquals("CORRUPT_JOURNAL_ATTENTION_REQUIRED", env.recovery.diagnosticsStatus())
+        assertTrue(env.recovery.corruptJournalDetected.value)
+        assertFalse(env.recovery.warningDismissedThisSession.value)
+
+        // Diagnostics formatting includes the redacted maintenance status
+        val diagText = com.matflixtv.app.data.support.formatPerformanceDiagnostics(
+            com.matflixtv.app.data.support.PerformanceSnapshot(
+                heapUsedMb = 64,
+                heapMaxMb = 256,
+                ramAvailMb = 512,
+                ramTotalMb = 2048,
+                lowMemory = false,
+                internalFreeMb = 1024,
+                coilMemUsedMb = 8,
+                coilMemMaxMb = 64,
+                coilDiskUsedMb = 12,
+                timeshiftCacheMb = 0,
+                trimCount = 0,
+                lastTrimLevel = null,
+                searchIndexEntries = 0,
+                searchVodQueries = 0,
+                stremioAddonEntries = 0,
+                stremioResultEntries = 0,
+                unifiedVodGroups = 0,
+                betterPostersImdb = 0,
+                betterPostersUrls = 0,
+                vodPosterFallback = 0,
+                homeEpgResolutions = 0,
+                homeEpgJsonEntries = 0,
+                keptPreviewBitmaps = 0,
+                catalogueSyncBusy = false,
+                epgRefreshBusy = false,
+                invalidatedStremioAccounts = 0,
+                player = null,
+                playlistRecoveryStatus = env.recovery.diagnosticsStatus(),
+            ),
+        )
+        assertTrue(
+            "Expected diagnostics output to include CORRUPT_JOURNAL_ATTENTION_REQUIRED, got:\n$diagText",
+            diagText.contains("Playlist recovery: CORRUPT_JOURNAL_ATTENTION_REQUIRED"),
+        )
+
+        // Dismissing the session modal prevents repeat display within the session while keeping corrupt status visible
+        env.recovery.dismissCorruptJournalWarning()
+        assertTrue(env.recovery.warningDismissedThisSession.value)
+        assertTrue(env.recovery.corruptJournalDetected.value)
+
+        // Raw corrupt journal remains byte-for-byte untouched and completion marker is still absent
+        assertEquals(corruptPayload, env.prefs.data.first()[journalKey])
+        assertNull(env.prefs.data.first()[completedKey])
+    }
 }

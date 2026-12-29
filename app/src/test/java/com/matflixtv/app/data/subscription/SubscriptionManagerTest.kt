@@ -389,12 +389,13 @@ class SubscriptionManagerTest {
             )
             val oldGen = repo.currentAccountGeneration(1L)
 
-            // User starts editing to "bob", clearing baseline, then validation fails -> rollback
+            // User starts editing to "bob" (existing cached baseline is preserved non-destructively until new account succeeds)
             val editGen = repo.beginAccountEdit(1L, newUsername = "bob", newServerUrl = p.url)
             assertTrue(editGen > oldGen)
-            assertNull(repo.accounts.first()[1L])
+            assertEquals("alice", repo.accounts.first()[1L]?.username)
+            assertEquals(exp1, repo.accounts.first()[1L]?.expiryEpochMs)
 
-            // Stale in-flight response from oldGen must be ignored
+            // Stale in-flight response from oldGen must be ignored and must not mutate Alice's preserved baseline
             val staleRes = repo.recordServerAccount(
                 1L, p.name, "alice",
                 parseXtreamAccountSnapshot(userInfoJson(username = "alice", expDateRaw = (epochMs(2026, 8, 10) / 1000).toString()), json)!!,
@@ -402,9 +403,10 @@ class SubscriptionManagerTest {
                 expectedGeneration = oldGen,
             )
             assertNull(staleRes)
-            assertNull(repo.accounts.first()[1L])
+            assertEquals("alice", repo.accounts.first()[1L]?.username)
+            assertEquals(exp1, repo.accounts.first()[1L]?.expiryEpochMs)
 
-            // Rollback restores Alice's previous baseline so future renewals still work
+            // Rollback restores Alice's expected account identity so future renewals still work
             repo.rollbackAccountEdit(1L, restoredUsername = "alice", restoredServerUrl = p.url)
             assertEquals("alice", repo.accounts.first()[1L]?.username)
             assertEquals(exp1, repo.accounts.first()[1L]?.expiryEpochMs)

@@ -717,6 +717,26 @@ class MainActivity : ComponentActivity() {
                         hasPairingPrompt = activePairingPrompt != null,
                         hasRecordingPrompt = activeRecordingPrompt != null,
                     )
+                    val activeWhatsNew by container.updater.whatsNewRelease.collectAsState()
+                    val corruptRecoveryJournal by container.duplicatePlaylistRecovery.corruptJournalDetected.collectAsState()
+                    val recoveryWarningDismissed by container.duplicatePlaylistRecovery.warningDismissedThisSession.collectAsState()
+                    val showRecoveryWarning = com.matflixtv.app.ui.canShowRecoveryMaintenanceWarning(
+                        top = top,
+                        corruptJournalDetected = corruptRecoveryJournal,
+                        dismissedThisSession = recoveryWarningDismissed,
+                        hasOtherModal = subPromptActive ||
+                            activeStremioPrompt != null ||
+                            updateModalShowing ||
+                            activeParentalPrompt != null ||
+                            activePairingPrompt != null ||
+                            activeRecordingPrompt != null ||
+                            activeWhatsNew != null,
+                    )
+                    if (showRecoveryWarning) {
+                        com.matflixtv.app.ui.RecoveryMaintenanceDialog(
+                            onContinue = container.duplicatePlaylistRecovery::dismissCorruptJournalWarning,
+                        )
+                    }
                     if (exitHint) com.matflixtv.app.ui.InfoBar(
                         buildAnnotatedString {
                             val hint = androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.live_exit_hint, "\u0000")

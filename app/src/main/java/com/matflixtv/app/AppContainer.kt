@@ -117,7 +117,11 @@ class AppContainer(context: Context) {
     /** Jellyfin's Authorization header without the token; the same device id as Plex. */
     val jellyfinHeader by lazy { com.matflixtv.app.data.source.jellyfinAuthHeader(android.os.Build.MODEL ?: "Android TV", plexClientId, com.matflixtv.app.BuildConfig.VERSION_NAME) }
     val stremioAuth by lazy { com.matflixtv.app.data.source.StremioAuth(http, json) }
-    val stremioSession by lazy { com.matflixtv.app.data.source.StremioSessionManager(prefs, json) }
+    val stremioSession by lazy {
+        com.matflixtv.app.data.source.StremioSessionManager(prefs, json).also { sm ->
+            sm.addSessionChangeListener { clearStremioCaches() }
+        }
+    }
     val jellyfinAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader) }
     val embyAuth by lazy { com.matflixtv.app.data.source.JellyfinAuth(http, json, jellyfinHeader, emby = true) }
 
@@ -206,12 +210,15 @@ class AppContainer(context: Context) {
             .filter { it.type == ProviderType.STREMIO && it.enabled && !it.password.isNullOrBlank() }
             .flatMap { prov ->
                 val authKey = prov.password.orEmpty()
-                if (stremioSession.isInvalidated(prov.id, authKey)) {
+                val session = stremioSession.captureSession(prov.id, authKey)
+                if (stremioSession.isStaleSession(prov.id, authKey, session.generation)) {
+                    emptyList()
+                } else if (stremioSession.isInvalidated(prov.id, authKey)) {
                     if (fallbackOn) {
                         val urls = stremioSession.getCachedAddonUrls(prov.id)
                         if (urls.isNotEmpty()) {
                             runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
-                                .onSuccess { stremioSession.setFallbackActive(prov.id, true) }
+                                .onSuccess { stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation) }
                                 .getOrDefault(emptyList())
                         } else emptyList()
                     } else emptyList()
@@ -219,7 +226,12 @@ class AppContainer(context: Context) {
                     try {
                         stremioAuth.addons(authKey).also { loaded ->
                             if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
-                                stremioSession.recordAuthSuccess(prov.id, authKey, addons = loaded)
+                                stremioSession.recordAuthSuccess(
+                                    providerId = prov.id,
+                                    authKey = authKey,
+                                    addons = loaded,
+                                    expectedGeneration = session.generation,
+                                )
                             }
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -233,13 +245,14 @@ class AppContainer(context: Context) {
                             error = e,
                             userInitiated = false,
                             fallbackAllowed = fallbackOn,
+                            expectedGeneration = session.generation,
                             confirmAuth = { key -> stremioAuth.userIdentity(key) },
                         )
                         if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED && fallbackOn) {
                             val urls = stremioSession.getCachedAddonUrls(prov.id)
                             if (urls.isNotEmpty()) {
                                 runCatching { stremioAuth.addons(com.matflixtv.app.data.source.STREMIO_ADDONS + urls.joinToString("\n")) }
-                                    .onSuccess { stremioSession.setFallbackActive(prov.id, true) }
+                                    .onSuccess { stremioSession.setFallbackActive(prov.id, true, expectedGeneration = session.generation) }
                                     .getOrDefault(emptyList())
                             } else emptyList()
                         } else emptyList()
@@ -345,17 +358,17 @@ class AppContainer(context: Context) {
         if (vodTrailersLazy.isInitialized()) vodTrailers.trimMemory(aggressive = true)
         if (homeEpgArtworkLazy.isInitialized()) homeEpgArtwork.trimMemory(aggressive = true)
         if (betterPostersLazy.isInitialized()) {
+            betterPosters.invalidateStremioAddons()
             synchronized(betterPostersRefreshLock) {
-                if (betterPostersRefreshJob?.isActive != true) {
-                    betterPostersRefreshJob = background.launch {
-                        runCatching {
-                            if (settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
-                                betterPosters.refresh(force = true)
-                            } else {
-                                betterPosters.cancelInFlightLookups()
-                            }
-                        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-                    }
+                betterPostersRefreshJob?.cancel()
+                betterPostersRefreshJob = background.launch {
+                    runCatching {
+                        if (settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
+                            betterPosters.refresh(force = true)
+                        } else {
+                            betterPosters.cancelInFlightLookups()
+                        }
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 }
             }
         }

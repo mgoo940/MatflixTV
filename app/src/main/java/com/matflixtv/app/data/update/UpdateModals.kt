@@ -616,17 +616,19 @@ internal fun UpdateHandoverModal(
             fontSize = 13.sp,
             lineHeight = 19.sp,
             color = UpdModalBody,
+            modifier = Modifier.testTag("update_handover_body_text"),
         )
         Text(
-            text = stringResource(R.string.upd_retention_note),
+            text = stringResource(R.string.upd_handover_do_not_switch_off),
             fontSize = 12.sp,
-            lineHeight = 16.sp,
-            color = UpdModalSubtle,
+            fontWeight = FontWeight.Medium,
+            color = SubAmber,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color(0x14FFFFFF))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .background(SubAmberTint)
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .testTag("update_handover_warning_text"),
         )
     }
 }

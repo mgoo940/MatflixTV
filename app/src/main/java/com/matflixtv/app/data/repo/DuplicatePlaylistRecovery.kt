@@ -33,6 +33,9 @@ import com.matflixtv.app.data.settings.parseChannelDelays
 import com.matflixtv.app.data.subscription.SubscriptionRepository
 import com.matflixtv.app.recording.RecStatus
 import com.matflixtv.app.recording.RecordRuleEntity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -145,14 +148,53 @@ class DuplicatePlaylistRecovery internal constructor(
         val isEnabled: Boolean,
     )
 
+    private val _corruptJournalDetected = MutableStateFlow(false)
+    /** True when an unreadable/corrupt durable recovery journal has been detected and preserved untouched. */
+    val corruptJournalDetected: StateFlow<Boolean> = _corruptJournalDetected.asStateFlow()
+
+    private val _warningDismissedThisSession = MutableStateFlow(false)
+    /** Session-only dismissal state so the maintenance warning modal appears at most once per app session. */
+    val warningDismissedThisSession: StateFlow<Boolean> = _warningDismissedThisSession.asStateFlow()
+
+    /** Dismisses the maintenance warning modal for the remainder of this app session without modifying stored data. */
+    fun dismissCorruptJournalWarning() {
+        _warningDismissedThisSession.value = true
+    }
+
+    /**
+     * Redacted playlist recovery maintenance status for Settings and Send Logs diagnostics.
+     * Strictly read-only: never modifies, deletes, or overwrites stored journal data and never includes credentials.
+     */
+    suspend fun diagnosticsStatus(): String = when (val res = readJournalResult()) {
+        is JournalReadResult.Corrupt -> {
+            _corruptJournalDetected.value = true
+            "CORRUPT_JOURNAL_ATTENTION_REQUIRED"
+        }
+        is JournalReadResult.Loaded -> {
+            _corruptJournalDetected.value = false
+            if (res.journal.pending.isNotEmpty()) "PENDING_RECOVERY(${res.journal.pending.size})" else "OK"
+        }
+        is JournalReadResult.Empty -> {
+            _corruptJournalDetected.value = false
+            "OK"
+        }
+    }
+
     /**
      * Returns true when post-transaction recovery operations are still pending OR when an unreadable/corrupt
      * journal is present (fail-closed so normal background work stays blocked rather than risking silent state drift).
      */
     suspend fun hasPendingJournal(): Boolean = when (val res = readJournalResult()) {
-        is JournalReadResult.Empty -> false
-        is JournalReadResult.Loaded -> res.journal.pending.isNotEmpty()
+        is JournalReadResult.Empty -> {
+            _corruptJournalDetected.value = false
+            false
+        }
+        is JournalReadResult.Loaded -> {
+            _corruptJournalDetected.value = false
+            res.journal.pending.isNotEmpty()
+        }
         is JournalReadResult.Corrupt -> {
+            _corruptJournalDetected.value = true
             Log.e(TAG, "Corrupt recovery journal detected (len=${res.rawLength}, cause=${res.cause}); treating recovery as pending")
             true
         }
@@ -162,6 +204,7 @@ class DuplicatePlaylistRecovery internal constructor(
     suspend fun runOnce(): DuplicateRecoveryReport = providers.withProviderMutationLock {
         val initialJournal = readJournalResult()
         if (initialJournal is JournalReadResult.Corrupt) {
+            _corruptJournalDetected.value = true
             Log.e(
                 TAG,
                 "Recovery halted: corrupt durable recovery journal detected (len=${initialJournal.rawLength}, cause=${initialJournal.cause}). " +
@@ -173,6 +216,7 @@ class DuplicatePlaylistRecovery internal constructor(
                 corruptJournal = true,
             )
         }
+        _corruptJournalDetected.value = false
         val initialPending = (initialJournal as? JournalReadResult.Loaded)?.journal?.pending.orEmpty()
         val alreadyDone = prefs.data.first()[completedKey] == true
         if (alreadyDone && initialPending.isEmpty()) {

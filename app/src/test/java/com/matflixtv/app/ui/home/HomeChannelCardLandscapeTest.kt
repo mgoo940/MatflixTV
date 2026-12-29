@@ -104,6 +104,13 @@ class HomeChannelCardLandscapeTest {
         Coil.setImageLoader(ImageLoader.Builder(app).components { add(interceptor) }.build())
     }
 
+    private fun waitUntilWithLooper(timeoutMillis: Long = 5_000, condition: () -> Boolean) {
+        rule.waitUntil(timeoutMillis) {
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            condition()
+        }
+    }
+
     private fun sampleChannel() = ChannelEntity(
         id = 1L,
         providerId = 1L,
@@ -227,7 +234,7 @@ class HomeChannelCardLandscapeTest {
             }
         }
 
-        rule.waitUntil(5_000) {
+        waitUntilWithLooper {
             requestedUrls.contains(landscapeStillUrl) &&
                 runCatching {
                     rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
@@ -304,7 +311,7 @@ class HomeChannelCardLandscapeTest {
             }
         }
 
-        rule.waitUntil(5_000) {
+        waitUntilWithLooper {
             repo.isKnownLandscape(landscapeBackdropUrl) == true &&
                 runCatching {
                     rule.onNodeWithTag("homeChannelCardBlurredBackdrop", useUnmergedTree = true).assertDoesNotExist()
@@ -380,7 +387,7 @@ class HomeChannelCardLandscapeTest {
             }
         }
 
-        rule.waitUntil(5_000) {
+        waitUntilWithLooper {
             repo.isLandscapeRejected(bpSquareUrl) && repo.isLandscapeRejected(cinemetaPortraitUrl)
         }
         rule.waitForIdle()

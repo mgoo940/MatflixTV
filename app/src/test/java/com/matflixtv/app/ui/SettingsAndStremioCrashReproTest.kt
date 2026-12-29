@@ -17,6 +17,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import com.matflixtv.app.IptvApp
 import com.matflixtv.app.MainActivity
@@ -211,41 +212,48 @@ class SettingsAndStremioCrashReproTest {
         }
 
         val vm = com.matflixtv.app.ui.settings.SettingsViewModel(app)
-        fun waitMain(condition: () -> Boolean) {
-            val deadline = System.currentTimeMillis() + 5_000
-            while (!condition()) {
-                Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-                if (System.currentTimeMillis() > deadline) throw AssertionError("Timed out waiting for SettingsViewModel state")
-                Thread.sleep(20)
+        val collectJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+            vm.categoryRows.collect {}
+        }
+        try {
+            fun waitMain(condition: () -> Boolean) {
+                val deadline = System.currentTimeMillis() + 5_000
+                while (!condition()) {
+                    Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    if (System.currentTimeMillis() > deadline) throw AssertionError("Timed out waiting for SettingsViewModel state")
+                    Thread.sleep(20)
+                }
             }
-        }
-        // LIVE only includes active provider.
-        vm.categoryKind.value = Kind.LIVE
-        waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.LIVE } } }
-        assert(vm.categoryRows.value.all { it.category.providerId == xtreamId })
+            // LIVE only includes active provider.
+            vm.categoryKind.value = Kind.LIVE
+            waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.LIVE } } }
+            assert(vm.categoryRows.value.all { it.category.providerId == xtreamId })
 
-        // MOVIE includes both Matflix TV and Stremio categories.
-        vm.categoryKind.value = Kind.MOVIE
-        waitMain {
-            val list = vm.categoryRows.value
-            list.any { it.category.providerId == xtreamId && it.category.kind == Kind.MOVIE } &&
-                list.any { it.category.providerId == stremioId && it.category.kind == Kind.MOVIE }
-        }
-        assert(vm.categoryRows.value.size >= 3)
+            // MOVIE includes both Matflix TV and Stremio categories.
+            vm.categoryKind.value = Kind.MOVIE
+            waitMain {
+                val list = vm.categoryRows.value
+                list.any { it.category.providerId == xtreamId && it.category.kind == Kind.MOVIE } &&
+                    list.any { it.category.providerId == stremioId && it.category.kind == Kind.MOVIE }
+            }
+            assert(vm.categoryRows.value.size >= 3)
 
-        // Hide all / Show all updates both providers' movie categories.
-        vm.setAllHidden(true)
-        waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.MOVIE && r.category.hidden } } }
-        vm.setAllHidden(false)
-        waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.MOVIE && !r.category.hidden } } }
+            // Hide all / Show all updates both providers' movie categories.
+            vm.setAllHidden(true)
+            waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.MOVIE && r.category.hidden } } }
+            vm.setAllHidden(false)
+            waitMain { vm.categoryRows.value.let { it.isNotEmpty() && it.all { r -> r.category.kind == Kind.MOVIE && !r.category.hidden } } }
 
-        // Reordering a Stremio category moves within Stremio's own providerId.
-        val stremioSecond = vm.categoryRows.value.first { it.category.providerId == stremioId && it.category.remoteId == "st2" }.category
-        vm.move(stremioSecond, -1)
-        waitMain {
-            val st = vm.categoryRows.value.filter { it.category.providerId == stremioId && it.category.kind == Kind.MOVIE }
-            st.size == 2 && st.first().category.remoteId == "st2"
+            // Reordering a Stremio category moves within Stremio's own providerId.
+            val stremioSecond = vm.categoryRows.value.first { it.category.providerId == stremioId && it.category.remoteId == "st2" }.category
+            vm.move(stremioSecond, -1)
+            waitMain {
+                val st = vm.categoryRows.value.filter { it.category.providerId == stremioId && it.category.kind == Kind.MOVIE }
+                st.size == 2 && st.first().category.remoteId == "st2"
+            }
+            assert(vm.categoryRows.value.filter { it.category.providerId == stremioId }.map { it.category.remoteId } == listOf("st2", "st1"))
+        } finally {
+            collectJob.cancel()
         }
-        assert(vm.categoryRows.value.filter { it.category.providerId == stremioId }.map { it.category.remoteId } == listOf("st2", "st1"))
     }
 }

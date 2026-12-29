@@ -79,6 +79,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     private val categoryRepo = CategoryRepository(c.db)
 
     val settings: StateFlow<AppSettings> = c.settings.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val corruptRecoveryJournal: StateFlow<Boolean> get() = c.duplicatePlaylistRecovery.corruptJournalDetected
     val betterPostersState: StateFlow<com.matflixtv.app.data.addons.BetterPostersState> get() = c.betterPosters.state
     fun refreshBetterPosters(force: Boolean = false) { viewModelScope.launch { c.betterPosters.refresh(force = force) } }
 
@@ -261,11 +262,20 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 val fallbackOn = settings.value.allowStremioAddonFallback
+                val session = c.stremioSession.captureSession(providerId, authKey)
                 try {
                     val identity = c.stremioAuth.userIdentity(authKey)
                     val addons = c.stremioAuth.addons(authKey)
-                    c.stremioSession.recordAuthSuccess(providerId, authKey, addons = addons, email = identity)
-                    stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                    val accepted = c.stremioSession.recordAuthSuccess(
+                        providerId = providerId,
+                        authKey = authKey,
+                        addons = addons,
+                        email = identity,
+                        expectedGeneration = session.generation,
+                    )
+                    if (accepted) {
+                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -277,15 +287,19 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                         userInitiated = false,
                         operation = "test_connection",
                         fallbackAllowed = fallbackOn,
+                        expectedGeneration = session.generation,
                         confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
                     )
+                    if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN) {
+                        return@launch
+                    }
                     val msg = when (outcome) {
                         com.matflixtv.app.data.source.StremioAuthConfirmOutcome.RECOVERED_VALID ->
                             str(R.string.stremio_test_connected)
                         com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED -> {
                             val hasCached = c.stremioSession.getCachedAddonUrls(providerId).isNotEmpty()
                             if (fallbackOn && hasCached) {
-                                c.stremioSession.setFallbackActive(providerId, true)
+                                c.stremioSession.setFallbackActive(providerId, true, expectedGeneration = session.generation)
                                 str(R.string.stremio_test_expired_fallback)
                             } else {
                                 str(R.string.stremio_test_expired)
@@ -308,14 +322,15 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             stremioAddonTesting.value = stremioAddonTesting.value + key
             try {
                 c.stremioSession.ensureLoaded()
-                val provider = c.db.providerDao().get(providerId)
-                val url = c.stremioSession.resolveAddonUrlByDigest(providerId, urlDigest, provider?.password)
+                val provider = c.db.providerDao().get(providerId) ?: return@launch
+                val session = c.stremioSession.captureSession(providerId, provider.password.orEmpty())
+                val url = c.stremioSession.resolveAddonUrlByDigest(providerId, urlDigest, provider.password)
                 val health = if (url.isNullOrBlank()) {
                     com.matflixtv.app.data.source.StremioAddonHealth.UNAVAILABLE
                 } else {
                     c.stremioAuth.testAddon(url)
                 }
-                c.stremioSession.recordAddonTestResult(providerId, urlDigest, health)
+                c.stremioSession.recordAddonTestResult(providerId, urlDigest, health, expectedGeneration = session.generation)
             } finally {
                 stremioAddonTesting.value = stremioAddonTesting.value - key
             }

@@ -691,8 +691,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             c.providerRepository.remove(id)
             c.settings.update { s -> if (id in s.lastGuideCategories) s.copy(lastGuideCategories = s.lastGuideCategories - id) else s }
             c.subscriptions.removeProvider(id)
-            c.stremioSession.onProviderRemoved(id)
-            c.stremioSearch.clearCache()
+            c.stremioSession.clearAccountData(id)
+            c.clearStremioCaches()
             if (subscriptionPrompt.value?.providerId == id) {
                 subscriptionPrompt.value = null
                 subscriptionDialogStatus.value = null

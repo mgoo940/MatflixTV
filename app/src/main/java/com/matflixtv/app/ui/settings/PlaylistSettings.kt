@@ -51,6 +51,12 @@ private fun ProviderEntity.typeLabel() = when (type) { ProviderType.XTREAM -> "X
 fun PlaylistGroupRows(vm: SettingsViewModel, first: Modifier, openers: MutableMap<Long, FocusRequester>, onAdd: () -> Unit, onOpen: (Long) -> Unit) {
     val providers by vm.providers.collectAsState()
     val activeId by vm.providerId.collectAsState()
+    val corruptRecovery by vm.corruptRecoveryJournal.collectAsState()
+    if (corruptRecovery) {
+        com.matflixtv.app.ui.RecoveryMaintenanceSettingsBanner(
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+    }
     SettingsHeading(R.string.set_h_add_update, top = false)
     SettingRow(stringResource(R.string.set_a_add_playlist), stringResource(R.string.set_a_add_playlist_expl), null, first, onClick = onAdd)
     PlaylistUpdateRow(vm)

@@ -80,13 +80,13 @@ fun stremioSearchFlow(
     search: suspend (String) -> StremioSearchResults,
 ): Flow<StremioSearchState> =
     combine(query.map { it.trim() }.distinctUntilChanged(), providerKey.distinctUntilChanged()) { q, key -> q to key }
-        .debounce { (q, key) -> if (key == null || q.length < minChars) 0L else debounceMs }
         .distinctUntilChanged()
         .flatMapLatest { (q, key) ->
             if (key == null || q.length < minChars) {
                 flowOf(StremioSearchState.INACTIVE)
             } else {
                 flow {
+                    if (debounceMs > 0L) kotlinx.coroutines.delay(debounceMs)
                     emit(StremioSearchState(active = true, loading = true, query = q))
                     val found = try {
                         search(q)

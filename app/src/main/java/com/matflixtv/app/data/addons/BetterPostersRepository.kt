@@ -212,6 +212,19 @@ class BetterPostersRepository(
     }
 
     /**
+     * Invalidates cached BetterPosters poster URLs and cancels in-flight lookups whenever a Stremio
+     * account is replaced, removed, reconnected, or its installed add-ons change.
+     */
+    fun invalidateStremioAddons() {
+        cancelInFlightLookups()
+        posterCache.clear()
+        transientMisses.clear()
+        failedImageUrls.clear()
+        lastDiscoveryAt = 0L
+        lastDiscoveryFailed = false
+    }
+
+    /**
      * Synchronous fast-path for composables: returns a cached valid BetterPosters URL immediately when available,
      * or null if BetterPosters is disabled/unavailable or not yet cached.
      */
@@ -573,6 +586,10 @@ class BetterPostersRepository(
             for (provider in stremioProviders) {
                 val authKey = provider.password.orEmpty()
                 if (authKey.isBlank()) continue
+                val session = sessionManager?.captureSession(provider.id, authKey)
+                if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+                    continue
+                }
                 if (sessionManager?.isInvalidated(provider.id, authKey) == true) {
                     if (fallbackOn) {
                         val cachedUrls = sessionManager.getCachedAddonUrls(provider.id)
@@ -583,7 +600,7 @@ class BetterPostersRepository(
                             }.getOrNull()
                             if (directAddons != null) {
                                 anySucceeded = true
-                                sessionManager.setFallbackActive(provider.id, true)
+                                sessionManager.setFallbackActive(provider.id, true, expectedGeneration = session?.generation)
                                 val hit = directAddons.firstOrNull { isBetterPostersAddon(it) && !it.configurationRequired }
                                 if (hit != null) {
                                     found = hit
@@ -598,7 +615,12 @@ class BetterPostersRepository(
                 val addons = try {
                     stremioAuth.addons(authKey).also { loaded ->
                         if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
-                            sessionManager?.recordAuthSuccess(provider.id, authKey, addons = loaded)
+                            sessionManager?.recordAuthSuccess(
+                                providerId = provider.id,
+                                authKey = authKey,
+                                addons = loaded,
+                                expectedGeneration = session?.generation,
+                            )
                         }
                     }
                 } catch (e: CancellationException) {
@@ -612,6 +634,7 @@ class BetterPostersRepository(
                         error = e,
                         userInitiated = false,
                         fallbackAllowed = fallbackOn,
+                        expectedGeneration = session?.generation,
                         confirmAuth = { key -> stremioAuth.userIdentity(key) },
                     )
                     if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
@@ -629,7 +652,7 @@ class BetterPostersRepository(
                         null
                     }
                 }
-                if (addons != null) {
+                if (addons != null && sessionManager?.isStaleSession(provider.id, authKey, session?.generation) != true) {
                     anySucceeded = true
                     val hit = addons.firstOrNull { isBetterPostersAddon(it) && !it.configurationRequired }
                     if (hit != null) {

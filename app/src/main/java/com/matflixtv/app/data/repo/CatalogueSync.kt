@@ -292,8 +292,13 @@ class CatalogueSync(
     ): KindResult {
         val unique = movies.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.MOVIE, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats) }
         val dao = db.movieDao()
+        val originallyNullCategoryIds = if (!preserveExisting) {
+            dao.byProvider(providerId).mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
+        } else {
+            emptySet()
+        }
+        val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats) }
         val existing = dao.byProvider(providerId).associateBy { it.remoteId }
         val t = now()
         val fresh = ArrayList<MovieEntity>(); val changed = ArrayList<MovieFromProvider>()
@@ -313,8 +318,9 @@ class CatalogueSync(
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet()) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            // Protect on-demand persisted remote search titles (categoryId == null) while they have favourites or watch progress.
-            val protectedUncategorisedIds = if (cats.isNotEmpty() || movies.isNotEmpty()) {
+            // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
+            // while they have favourites or watch progress.
+            val protectedUncategorisedIds = if (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || movies.isNotEmpty())) {
                 val favIds = db.favouriteDao().list(providerId, Kind.MOVIE).map { it.itemId }
                 val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.MOVIE }.map { it.itemId }
                 (favIds + progIds).toHashSet()
@@ -322,7 +328,7 @@ class CatalogueSync(
                 emptySet()
             }
             existing.values
-                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.categoryId == null && it.id in protectedUncategorisedIds) }
+                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.id in originallyNullCategoryIds && it.id in protectedUncategorisedIds) }
                 .map { it.id }
                 .chunked(SQL_DELETE_CHUNK)
                 .forEach { ids ->
@@ -350,8 +356,13 @@ class CatalogueSync(
     ): KindResult {
         val unique = series.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.SERIES, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats) }
         val dao = db.seriesDao()
+        val originallyNullCategoryIds = if (!preserveExisting) {
+            dao.byProvider(providerId).mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
+        } else {
+            emptySet()
+        }
+        val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats) }
         val existing = dao.byProvider(providerId).associateBy { it.remoteId }
         val t = now()
         val fresh = ArrayList<SeriesEntity>(); val changed = ArrayList<SeriesFromProvider>()
@@ -370,8 +381,9 @@ class CatalogueSync(
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet()) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            // Protect on-demand persisted remote search titles (categoryId == null) while they have favourites or watch progress.
-            val protectedUncategorisedIds = if (cats.isNotEmpty() || series.isNotEmpty()) {
+            // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
+            // while they have favourites or watch progress.
+            val protectedUncategorisedIds = if (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || series.isNotEmpty())) {
                 val favIds = db.favouriteDao().list(providerId, Kind.SERIES).map { it.itemId }
                 val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.SERIES }.map { it.itemId }
                 (favIds + progIds).toHashSet()
@@ -379,7 +391,7 @@ class CatalogueSync(
                 emptySet()
             }
             existing.values
-                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.categoryId == null && it.id in protectedUncategorisedIds) }
+                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.id in originallyNullCategoryIds && it.id in protectedUncategorisedIds) }
                 .map { it.id }
                 .chunked(SQL_DELETE_CHUNK)
                 .forEach { ids ->

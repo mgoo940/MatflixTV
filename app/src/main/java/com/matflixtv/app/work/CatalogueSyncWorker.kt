@@ -92,6 +92,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
         }
         val isLaunch = inputData.getBoolean(KEY_ON_LAUNCH, false)
         val s = c.settings.settings.first()
+        c.stremioSession.ensureLoaded()
         val nowMs = System.currentTimeMillis()
         val due = providersDueForSync(
             providers = c.db.providerDao().all(),
@@ -124,11 +125,15 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 Log.i(TAG, "Skipping background sync for provider ${p.id}: sync already in progress")
                 continue
             }
-            if (p.type == com.matflixtv.app.data.db.ProviderType.STREMIO &&
-                c.stremioSession.isInvalidated(p.id, p.password.orEmpty())
-            ) {
+            val isStremio = p.type == com.matflixtv.app.data.db.ProviderType.STREMIO
+            if (isStremio && c.stremioSession.isInvalidated(p.id, p.password.orEmpty())) {
                 Log.i(TAG, "Skipping background sync for Stremio provider ${p.id}: session expired")
                 continue
+            }
+            val sessionHandle = if (isStremio) {
+                c.stremioSession.captureSession(p.id, p.password.orEmpty())
+            } else {
+                null
             }
             try {
                 val res = if (candidate.forceOnLaunch) {
@@ -143,10 +148,25 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                val expiredSession = p.type == com.matflixtv.app.data.db.ProviderType.STREMIO &&
-                    c.stremioSession.reportError(p.id, p.name, p.password.orEmpty(), e, userInitiated = false)
-                if (expiredSession) {
-                    Log.w(TAG, "Catalogue sync halted for Stremio provider ${p.id}: session expired")
+                if (isStremio) {
+                    val outcome = handleBackgroundStremioSyncError(
+                        provider = p,
+                        error = e,
+                        sessionManager = c.stremioSession,
+                        fallbackAllowed = s.allowStremioAddonFallback,
+                        expectedGeneration = sessionHandle?.generation,
+                        confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
+                    )
+                    when (outcome) {
+                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED ->
+                            Log.w(TAG, "Catalogue sync halted for Stremio provider ${p.id}: session confirmed expired")
+                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ->
+                            Log.i(TAG, "Catalogue sync error ignored for Stremio provider ${p.id}: superseded session")
+                        else -> {
+                            failed = true
+                            Log.w(TAG, "Catalogue sync failed for Stremio provider ${p.id} outcome=$outcome error=${e::class.simpleName}")
+                        }
+                    }
                 } else {
                     failed = true
                     Log.w(TAG, "Catalogue sync failed for provider ${p.id} error=${e::class.simpleName}")
@@ -211,6 +231,41 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 val isStale = p.lastSync == null || (nowMs - p.lastSync) >= maxAge.inWholeMilliseconds
                 if (forceOnLaunch || isStale) SyncCandidate(p, forceOnLaunch, maxAge) else null
             }
+        }
+
+        /**
+         * Routes a background Stremio catalogue-sync failure through [StremioSessionManager.confirmAndReportError]
+         * so sessions are only invalidated after explicit confirmation, without repeating confirmation for
+         * sessions already marked expired or invalidating on transient network/5xx/add-on errors.
+         */
+        internal suspend fun handleBackgroundStremioSyncError(
+            provider: ProviderEntity,
+            error: Throwable,
+            sessionManager: com.matflixtv.app.data.source.StremioSessionManager,
+            fallbackAllowed: Boolean,
+            expectedGeneration: Long? = null,
+            confirmAuth: suspend (String) -> Unit,
+        ): com.matflixtv.app.data.source.StremioAuthConfirmOutcome {
+            val authKey = provider.password.orEmpty()
+            if (error is com.matflixtv.app.data.source.StremioSessionExpiredException) {
+                // Already confirmed expired by StremioSource — avoid repeating confirmation.
+                return if (sessionManager.isStaleSession(provider.id, authKey, expectedGeneration)) {
+                    com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                } else {
+                    com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
+                }
+            }
+            return sessionManager.confirmAndReportError(
+                providerId = provider.id,
+                providerName = provider.name,
+                authKey = authKey,
+                operation = "background_catalogue_sync",
+                error = error,
+                userInitiated = false,
+                fallbackAllowed = fallbackAllowed,
+                expectedGeneration = expectedGeneration,
+                confirmAuth = confirmAuth,
+            )
         }
 
         /** UPDATE keeps the period's timing but applies a changed interval. */

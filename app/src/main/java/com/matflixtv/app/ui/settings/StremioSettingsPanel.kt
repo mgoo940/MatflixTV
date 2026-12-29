@@ -227,13 +227,13 @@ private fun StremioConnectionCard(
     val lastSyncText = lastSyncMs?.let { formatLastCheckedTimestamp(it) } ?: never
     val addonCountText = (meta?.addons?.size ?: 0).toString()
     val fallbackText = when {
-        status == StremioConnectionStatus.FALLBACK_ACTIVE || meta?.fallbackActive == true ->
+        status == StremioConnectionStatus.FALLBACK_ACTIVE ->
             stringResource(R.string.stremio_info_active)
         fallbackSettingOn -> stringResource(R.string.stremio_info_standby)
         else -> stringResource(R.string.stremio_info_disabled)
     }
     val fallbackColor = when {
-        status == StremioConnectionStatus.FALLBACK_ACTIVE || meta?.fallbackActive == true -> SubAmber
+        status == StremioConnectionStatus.FALLBACK_ACTIVE -> SubAmber
         fallbackSettingOn -> Color.White
         else -> LocalTheme.current.colors.muted
     }

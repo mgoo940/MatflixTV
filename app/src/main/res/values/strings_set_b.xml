@@ -715,7 +715,8 @@
     <string name="upd_do_not_switch_off">Please do not switch off your device during the update.</string>
     <string name="upd_bytes_progress">%1$s of %2$s (%3$d%%)</string>
     <string name="upd_handover_title">Ready to install</string>
-    <string name="upd_handover_body">Matflix TV has downloaded and verified the update.\n\nSelect \"Install Update\" to complete the installation. The app will close briefly while Android / Fire OS installs the new version, then reopen automatically.</string>
+    <string name="upd_handover_body">Matflix TV has downloaded and verified the update.\n\nSelect Install Update to continue. Matflix TV will close while your device installs the new version. Installation usually takes around 60 seconds, but may take longer on some devices.\n\nIf Matflix TV does not reopen automatically, please launch it from your device\'s home screen.\n\nYour playlists, favourites, watch history and settings will be retained.</string>
+    <string name="upd_handover_do_not_switch_off">Please do not switch off your device during installation.</string>
     <string name="upd_install_update">Install Update</string>
     <string name="upd_error_title">Update could not be completed</string>
     <string name="upd_error_download">Couldn\'t download the update (%1$s). Check your internet connection and try again.</string>
@@ -727,4 +728,10 @@
     <string name="upd_error_wrong_channel">The downloaded package is not a verified production release for this Matflix TV channel.</string>
     <string name="upd_error_cancelled">The installation was cancelled. Your current version of Matflix TV and all saved data remain unchanged.</string>
     <string name="upd_error_install_failed">Installation did not complete (%1$s). Your existing installation and saved data were preserved.</string>
+
+    <!-- Corrupt duplicate-playlist recovery maintenance warning -->
+    <string name="recovery_warning_title">Playlist maintenance requires attention</string>
+    <string name="recovery_warning_body">Matflix TV detected an incomplete playlist maintenance record from a previous update. Your existing playlists and saved settings have been preserved safely.\n\nAutomatic cleanup has been paused to protect your data. Please review Settings → Playlists or contact Matflix TV Support if you see duplicate playlists or missing items.\n\nYou can continue using Matflix TV normally.</string>
+    <string name="recovery_warning_continue">Continue</string>
+    <string name="recovery_warning_settings_summary">An incomplete playlist maintenance record could not be read. Automatic cleanup is paused to protect your playlists and settings. Contact Matflix TV Support or use Send Logs if you notice duplicate playlists.</string>
 </resources>

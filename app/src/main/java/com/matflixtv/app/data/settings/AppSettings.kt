@@ -547,7 +547,12 @@ data class AppSettings(
         startEarlyMin = startEarlyMin.takeIf { it in START_EARLY } ?: 2,
         endLateMin = endLateMin.takeIf { it in END_LATE } ?: 5,
         guideRows = guideRows.coerceIn(GUIDE_ROWS.first(), 15),
-        nextEpisodeThresholdSec = nextEpisodeThresholdSec.takeIf { it in NEXT_EPISODE_THRESHOLDS } ?: 60,
+        nextEpisodeThresholdSec = when {
+            nextEpisodeThresholdSec <= NEXT_EPISODE_THRESHOLDS.first() -> NEXT_EPISODE_THRESHOLDS.first()
+            nextEpisodeThresholdSec >= NEXT_EPISODE_THRESHOLDS.last() -> NEXT_EPISODE_THRESHOLDS.last()
+            nextEpisodeThresholdSec in NEXT_EPISODE_THRESHOLDS -> nextEpisodeThresholdSec
+            else -> NEXT_EPISODE_THRESHOLDS.minBy { kotlin.math.abs(it - nextEpisodeThresholdSec) }
+        },
     )
 }
 

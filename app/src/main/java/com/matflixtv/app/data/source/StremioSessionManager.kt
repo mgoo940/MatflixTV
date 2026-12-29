@@ -14,12 +14,26 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Snapshot of a Stremio provider's active session at the moment an authenticated network call begins.
+ * Passed back on completion so delayed responses from before a reconnect, account replacement, or
+ * provider removal cannot overwrite newer session state.
+ */
+data class StremioSessionHandle(
+    val providerId: Long,
+    val tokenDigest: String?,
+    val generation: Long,
+)
 
 /** UI prompt emitted when a connected Stremio account session has explicitly expired. */
 data class StremioSessionPrompt(
@@ -128,7 +142,9 @@ private data class StremioAccountMetaStore(
  * - Cached add-on manifest URLs are encrypted at rest via [Secrets.encrypt].
  * - Requires confirmation via one bounded authenticated check before invalidating a session.
  * - Deduplicates concurrent confirmation checks per `(providerId, tokenDigest)`.
- * - Ignores stale auth errors belonging to a previously replaced `authKey`.
+ * - Protects active sessions from delayed responses belonging to superseded tokens, older generations,
+ *   or removed providers.
+ * - Serialises DataStore writes so older async updates can never overwrite newer session metadata.
  * - Never invalidates on network timeouts, HTTP 5xx responses, add-on errors, or empty streams.
  * - Never runs periodic background polling or keep-alive loops.
  */
@@ -140,18 +156,25 @@ class StremioSessionManager(
     private val decrypt: (String) -> String? = Secrets::decrypt,
 ) {
     private val lock = Any()
+    private val persistMutex = Mutex()
     /** providerId -> SHA-256 hex digest of the invalidated authKey. */
     private val invalidatedTokens = HashMap<Long, String>()
     /** providerId -> SHA-256 hex digest for which the user already dismissed the prompt ("Later"). */
     private val dismissedTokens = HashMap<Long, String>()
     /** providerId -> active token digest recorded on link/reconnect/auth success. */
     private val activeTokens = HashMap<Long, String>()
+    /** providerId -> monotonic session generation bumped on link, reconnect, replacement, or removal. */
+    private val sessionGenerations = HashMap<Long, Long>()
+    /** providerIds removed or cleared; suppresses late async writes until explicitly re-linked. */
+    private val removedProviders = HashSet<Long>()
     /** providerId -> decrypted cached manifest URLs (in-memory mirror of encrypted DataStore entry). */
     private val cachedAddonUrls = HashMap<Long, List<String>>()
     /** providerId -> credential-free persistent metadata. */
     private val accounts = HashMap<Long, StremioAccountMeta>()
-    /** Deduplicates concurrent invalid-session confirmation calls per "providerId:tokenDigest". */
+    /** Deduplicates concurrent invalid-session confirmation calls per "providerId:tokenDigest:generation". */
     private val inFlightConfirmations = ConcurrentHashMap<String, CompletableDeferred<StremioAuthConfirmOutcome>>()
+    /** Listeners notified whenever a Stremio session or authoritative add-on list changes. */
+    private val sessionChangeListeners = CopyOnWriteArrayList<(Long) -> Unit>()
 
     @Volatile private var loadedFromPrefs = false
 
@@ -161,7 +184,32 @@ class StremioSessionManager(
     private val _metaByProvider = MutableStateFlow<Map<Long, StremioAccountMeta>>(emptyMap())
     val metaByProvider: StateFlow<Map<Long, StremioAccountMeta>> = _metaByProvider.asStateFlow()
 
-    /** Loads persisted credential-free metadata from DataStore once. Safe to call repeatedly. */
+    private val _sessionRevision = MutableStateFlow(0L)
+    /** Monotonically incremented whenever a Stremio session or authoritative add-on list changes. */
+    val sessionRevision: StateFlow<Long> = _sessionRevision.asStateFlow()
+
+    /** Registers a callback invoked when a provider's session is linked/reconnected/removed or its add-ons change. */
+    fun addSessionChangeListener(listener: (Long) -> Unit) {
+        sessionChangeListeners.addIfAbsent(listener)
+    }
+
+    private fun notifySessionChanged(providerId: Long) {
+        synchronized(lock) {
+            _sessionRevision.value = _sessionRevision.value + 1L
+        }
+        sessionChangeListeners.forEach { listener ->
+            runCatching { listener(providerId) }
+        }
+    }
+
+    /** Captures the current session generation and token digest before starting an async Stremio call. */
+    fun captureSession(providerId: Long, authKey: String): StremioSessionHandle {
+        val digest = authKey.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
+        val gen = synchronized(lock) { sessionGenerations[providerId] ?: 0L }
+        return StremioSessionHandle(providerId = providerId, tokenDigest = digest, generation = gen)
+    }
+
+    /** Loads persisted credential-free metadata and cached fallback URL availability from DataStore once. */
     suspend fun ensureLoaded() {
         val store = prefs ?: return
         if (loadedFromPrefs) return
@@ -170,14 +218,31 @@ class StremioSessionManager(
         val parsed = raw?.let {
             runCatching { json.decodeFromString<StremioAccountMetaStore>(it) }.getOrNull()
         }
+        val decryptedUrlsByProvider = HashMap<Long, List<String>>()
+        parsed?.accounts?.values?.forEach { meta ->
+            val enc = snap[addonUrlsKey(meta.providerId)]
+            val urls = if (enc.isNullOrEmpty()) {
+                emptyList()
+            } else {
+                decrypt(enc).orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            }
+            decryptedUrlsByProvider[meta.providerId] = urls
+        }
         synchronized(lock) {
             if (loadedFromPrefs) return
             loadedFromPrefs = true
             parsed?.accounts?.values?.forEach { meta ->
-                if (!accounts.containsKey(meta.providerId)) {
-                    accounts[meta.providerId] = meta
-                    meta.activeTokenDigest?.let { activeTokens.putIfAbsent(meta.providerId, it) }
-                    meta.invalidatedTokenDigest?.let { invalidatedTokens.putIfAbsent(meta.providerId, it) }
+                if (!accounts.containsKey(meta.providerId) && meta.providerId !in removedProviders) {
+                    val urls = decryptedUrlsByProvider[meta.providerId].orEmpty()
+                    val sanitizedMeta = if (urls.isEmpty() && meta.fallbackActive) {
+                        meta.copy(fallbackActive = false)
+                    } else {
+                        meta
+                    }
+                    accounts[meta.providerId] = sanitizedMeta
+                    cachedAddonUrls.putIfAbsent(meta.providerId, urls)
+                    sanitizedMeta.activeTokenDigest?.let { activeTokens.putIfAbsent(meta.providerId, it) }
+                    sanitizedMeta.invalidatedTokenDigest?.let { invalidatedTokens.putIfAbsent(meta.providerId, it) }
                 }
             }
             _metaByProvider.value = accounts.toMap()
@@ -193,11 +258,12 @@ class StremioSessionManager(
         val authKey = provider.password.orEmpty()
         if (authKey.isBlank()) return StremioConnectionStatus.NOT_CONNECTED
         if (addonUrls(authKey) != null) return StremioConnectionStatus.CONNECTED
-        val meta = synchronized(lock) { accounts[provider.id] }
+        val (meta, hasUsableFallback) = synchronized(lock) {
+            accounts[provider.id] to hasUsableFallbackAddonsLocked(provider.id)
+        }
         val invalidated = isInvalidated(provider.id, authKey)
         if (invalidated) {
-            val hasCache = hasCachedAddonsInMemory(provider.id) || (meta?.addons?.isNotEmpty() == true)
-            return if (fallbackAllowed && (meta?.fallbackActive == true || hasCache)) {
+            return if (fallbackAllowed && hasUsableFallback) {
                 StremioConnectionStatus.FALLBACK_ACTIVE
             } else {
                 StremioConnectionStatus.SESSION_EXPIRED
@@ -214,24 +280,42 @@ class StremioSessionManager(
         return synchronized(lock) { invalidatedTokens[providerId] == digest }
     }
 
-    /** True if direct add-on fallback is currently active for [providerId]. */
+    /** True if direct add-on fallback is currently active and backed by usable cached add-ons for [providerId]. */
     fun isFallbackActive(providerId: Long): Boolean =
-        synchronized(lock) { accounts[providerId]?.fallbackActive == true }
+        synchronized(lock) { accounts[providerId]?.fallbackActive == true && hasUsableFallbackAddonsLocked(providerId) }
 
-    /** True if [authKey] is known to be stale because a newer token was linked/reconnected for [providerId]. */
+    /** True if [authKey] is known to be stale because a newer token was linked/reconnected or provider was removed. */
     fun isStaleToken(providerId: Long, authKey: String): Boolean {
         if (authKey.isBlank() || addonUrls(authKey) != null) return false
-        val digest = tokenDigest(authKey)
-        return synchronized(lock) {
+        return isStaleSession(providerId, authKey, expectedGeneration = null)
+    }
+
+    /** True if a request captured with [authKey] and [expectedGeneration] has been superseded or the provider removed. */
+    fun isStaleSession(providerId: Long, authKey: String? = null, expectedGeneration: Long? = null): Boolean {
+        val digest = authKey?.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
+        return synchronized(lock) { isRequestStaleLocked(providerId, digest, expectedGeneration) }
+    }
+
+    private fun isRequestStaleLocked(providerId: Long, digest: String?, expectedGeneration: Long?): Boolean {
+        if (providerId in removedProviders) return true
+        if (expectedGeneration != null && (sessionGenerations[providerId] ?: 0L) != expectedGeneration) return true
+        if (digest != null) {
             val active = activeTokens[providerId]
-            active != null && active != digest
+            if (active != null && active != digest) return true
         }
+        return false
+    }
+
+    private fun hasUsableFallbackAddonsLocked(providerId: Long): Boolean {
+        val cached = cachedAddonUrls[providerId]
+        if (cached != null) return cached.isNotEmpty()
+        return false
     }
 
     /**
      * Bounded, deduplicated session-expiry confirmation:
      * - Ignores non-session errors (recording transient unavailability without invalidating).
-     * - Ignores stale errors belonging to an already-replaced `authKey`.
+     * - Ignores stale errors belonging to an already-replaced `authKey`, older generation, or removed provider.
      * - Confirms an explicit invalid-session error with at most ONE additional authenticated request
      *   ([confirmAuth]), deduplicated across concurrent callers for the same `(providerId, tokenDigest)`.
      * - Invalidates the session ONLY when [confirmAuth] also returns an explicit invalid-session error.
@@ -244,35 +328,43 @@ class StremioSessionManager(
         error: Throwable,
         userInitiated: Boolean,
         fallbackAllowed: Boolean = false,
+        expectedGeneration: Long? = null,
         confirmAuth: suspend (String) -> Unit,
     ): StremioAuthConfirmOutcome {
         ensureLoaded()
         if (authKey.isBlank() || addonUrls(authKey) != null) return StremioAuthConfirmOutcome.NOT_AUTH_ERROR
         val digest = tokenDigest(authKey)
-        if (isStaleToken(providerId, authKey)) {
-            return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+        val effectiveGen = synchronized(lock) {
+            if (isRequestStaleLocked(providerId, digest, expectedGeneration)) {
+                return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+            }
+            expectedGeneration ?: (sessionGenerations[providerId] ?: 0L)
         }
         if (!isStremioSessionExpiredError(error)) {
-            recordTransientError(providerId, operation, isAddon = false)
+            recordTransientError(providerId, operation, isAddon = false, expectedGeneration = effectiveGen)
             return StremioAuthConfirmOutcome.NOT_AUTH_ERROR
         }
         if (isInvalidated(providerId, authKey)) {
             val canFallback = fallbackAllowed && getCachedAddonUrls(providerId).isNotEmpty()
-            updateMeta(providerId) { cur ->
+            val applied = updateMetaIfCurrent(providerId, digest, effectiveGen) { cur ->
                 cur.copy(fallbackActive = canFallback, temporarilyUnavailable = false)
             }
-            markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback)
+            if (!applied) return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+            markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback, expectedGeneration = effectiveGen)
             return StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
         }
 
-        val dedupKey = "$providerId:$digest"
+        val dedupKey = "$providerId:$digest:$effectiveGen"
         val candidate = CompletableDeferred<StremioAuthConfirmOutcome>()
         val existing = inFlightConfirmations.putIfAbsent(dedupKey, candidate)
         if (existing != null) {
             val outcome = existing.await()
+            if (isStaleSession(providerId, authKey, effectiveGen)) {
+                return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+            }
             if (outcome == StremioAuthConfirmOutcome.CONFIRMED_EXPIRED && userInitiated) {
                 val canFallback = fallbackAllowed && getCachedAddonUrls(providerId).isNotEmpty()
-                markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated = true, fallbackActive = canFallback)
+                markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated = true, fallbackActive = canFallback, expectedGeneration = effectiveGen)
             }
             return outcome
         }
@@ -281,33 +373,33 @@ class StremioSessionManager(
             val outcome = try {
                 confirmAuth(authKey)
                 // Confirmation succeeded — the original error was transient/unconfirmed.
-                if (isStaleToken(providerId, authKey)) {
+                val ts = now()
+                val applied = updateMetaIfCurrent(providerId, digest, effectiveGen) { cur ->
+                    cur.copy(
+                        lastAuthSuccessMs = ts,
+                        temporarilyUnavailable = false,
+                        fallbackActive = false,
+                        lastErrorClass = StremioAuthErrorClass.UNCONFIRMED_SESSION_ERROR,
+                        lastErrorOperation = operation,
+                        lastErrorConfirmed = false,
+                        lastErrorAtMs = ts,
+                    )
+                }
+                if (!applied) {
                     StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
                 } else {
-                    val ts = now()
-                    updateMeta(providerId) { cur ->
-                        cur.copy(
-                            lastAuthSuccessMs = ts,
-                            temporarilyUnavailable = false,
-                            fallbackActive = false,
-                            lastErrorClass = StremioAuthErrorClass.UNCONFIRMED_SESSION_ERROR,
-                            lastErrorOperation = operation,
-                            lastErrorConfirmed = false,
-                            lastErrorAtMs = ts,
-                        )
-                    }
                     logInfo("Stremio auth check succeeded for provider=$providerId after $operation; session remains valid")
                     StremioAuthConfirmOutcome.RECOVERED_VALID
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (confirmError: Throwable) {
-                if (isStaleToken(providerId, authKey)) {
+                if (isStaleSession(providerId, authKey, effectiveGen)) {
                     StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
                 } else if (isStremioSessionExpiredError(confirmError)) {
                     val canFallback = fallbackAllowed && getCachedAddonUrls(providerId).isNotEmpty()
                     val ts = now()
-                    updateMeta(providerId) { cur ->
+                    val applied = updateMetaIfCurrent(providerId, digest, effectiveGen) { cur ->
                         cur.copy(
                             fallbackActive = canFallback,
                             temporarilyUnavailable = false,
@@ -318,11 +410,15 @@ class StremioSessionManager(
                             invalidatedTokenDigest = digest,
                         )
                     }
-                    markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback)
-                    StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
+                    if (!applied) {
+                        StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    } else {
+                        markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback, expectedGeneration = effectiveGen)
+                        StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
+                    }
                 } else {
                     // Transient network/5xx during confirmation: do NOT invalidate the session.
-                    recordTransientError(providerId, operation, isAddon = false)
+                    recordTransientError(providerId, operation, isAddon = false, expectedGeneration = effectiveGen)
                     logWarn("Stremio auth confirmation failed transiently for provider=$providerId (${confirmError.javaClass.simpleName}); keeping session valid")
                     StremioAuthConfirmOutcome.TRANSIENT_UNAVAILABLE
                 }
@@ -338,8 +434,8 @@ class StremioSessionManager(
     }
 
     /**
-     * Immediate (synchronous) error handler preserved for existing callers and unit tests.
-     * Prefer [confirmAndReportError] for live API calls so transient failures are verified first.
+     * Immediate (synchronous) error handler preserved for legacy unit tests.
+     * Production callers must use [confirmAndReportError] so transient failures are verified first.
      */
     fun reportError(
         providerId: Long,
@@ -354,8 +450,11 @@ class StremioSessionManager(
         if (!isStremioSessionExpiredError(error)) return false
         val digest = tokenDigest(authKey)
         val ts = now()
-        val canFallback = hasCachedAddonsInMemory(providerId) && isFallbackActive(providerId)
+        val canFallback = synchronized(lock) {
+            hasUsableFallbackAddonsLocked(providerId) && accounts[providerId]?.fallbackActive == true
+        }
         synchronized(lock) {
+            if (isRequestStaleLocked(providerId, digest, null)) return false
             val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
             accounts[providerId] = cur.copy(
                 lastErrorClass = StremioAuthErrorClass.CONFIRMED_SESSION_EXPIRED,
@@ -381,9 +480,17 @@ class StremioSessionManager(
         authKey: String,
         userInitiated: Boolean,
         fallbackActive: Boolean = isFallbackActive(providerId),
+        expectedGeneration: Long? = null,
     ) {
         if (authKey.isBlank() || addonUrls(authKey) != null) return
-        markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = fallbackActive)
+        markInvalidatedAndPrompt(
+            providerId = providerId,
+            providerName = providerName,
+            authKey = authKey,
+            userInitiated = userInitiated,
+            fallbackActive = fallbackActive,
+            expectedGeneration = expectedGeneration,
+        )
     }
 
     private fun markInvalidatedAndPrompt(
@@ -392,11 +499,15 @@ class StremioSessionManager(
         authKey: String,
         userInitiated: Boolean,
         fallbackActive: Boolean,
+        expectedGeneration: Long? = null,
     ) {
         val digest = tokenDigest(authKey)
         var shouldEmitPrompt = false
         var wasAlreadyInvalid = false
+        var effectiveFallback = false
         synchronized(lock) {
+            if (isRequestStaleLocked(providerId, digest, expectedGeneration)) return
+            effectiveFallback = fallbackActive && hasUsableFallbackAddonsLocked(providerId)
             wasAlreadyInvalid = invalidatedTokens[providerId] == digest
             invalidatedTokens[providerId] = digest
             val alreadyDismissed = dismissedTokens[providerId] == digest
@@ -407,7 +518,7 @@ class StremioSessionManager(
             }
         }
         if (!wasAlreadyInvalid) {
-            logWarn("Stremio session confirmed expired for provider=$providerId (userInitiated=$userInitiated, fallbackActive=$fallbackActive)")
+            logWarn("Stremio session confirmed expired for provider=$providerId (userInitiated=$userInitiated, fallbackActive=$effectiveFallback)")
         }
         if (shouldEmitPrompt) {
             val cur = _prompt.value
@@ -416,31 +527,42 @@ class StremioSessionManager(
                 providerId = providerId,
                 providerName = providerName.ifBlank { "Stremio" },
                 urgent = urgent,
-                fallbackActive = fallbackActive,
+                fallbackActive = effectiveFallback,
             )
         }
     }
 
-    /** Records a newly linked or reconnected Stremio account (clears invalidation and fallback state). */
+    /**
+     * Records a newly linked or reconnected Stremio account (clears invalidation and fallback state,
+     * advances the session generation so any earlier in-flight requests are rejected).
+     *
+     * Pass an authoritative [addons] list (including `emptyList()` when Stremio returns zero installed
+     * add-ons) to replace cached fallback add-on URLs, or `null` when add-ons were not fetched.
+     */
     suspend fun recordAccountLinked(
         providerId: Long,
         email: String?,
         authMethod: StremioAuthMethod,
         authKey: String,
-        addons: List<StremioAddon> = emptyList(),
+        addons: List<StremioAddon>? = null,
     ) {
         ensureLoaded()
         val digest = authKey.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
+        val cleanedUrls = addons?.map { it.manifestUrl.trim() }?.filter { it.isNotEmpty() }?.distinct()
         val ts = now()
         synchronized(lock) {
+            removedProviders.remove(providerId)
+            sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
             if (digest != null) activeTokens[providerId] = digest else activeTokens.remove(providerId)
             if (_prompt.value?.providerId == providerId) _prompt.value = null
-        }
-        updateMeta(providerId) { cur ->
-            val summaries = if (addons.isNotEmpty()) buildAddonSummaries(addons, cur.addons) else cur.addons
-            cur.copy(
+            val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
+            val summaries = if (addons != null) buildAddonSummaries(addons, cur.addons) else cur.addons
+            if (cleanedUrls != null) {
+                cachedAddonUrls[providerId] = cleanedUrls
+            }
+            accounts[providerId] = cur.copy(
                 email = email?.trim()?.takeIf { it.isNotEmpty() } ?: cur.email,
                 authMethod = authMethod,
                 linkedAtMs = ts,
@@ -455,79 +577,126 @@ class StremioSessionManager(
                 activeTokenDigest = digest,
                 invalidatedTokenDigest = null,
             )
+            _metaByProvider.value = accounts.toMap()
         }
-        if (addons.isNotEmpty()) {
-            persistCachedAddonUrls(providerId, addons.map { it.manifestUrl })
-        }
-        logInfo("Stremio account linked for provider=$providerId (method=$authMethod, addons=${addons.size})")
+        persistProviderState(providerId, syncAddonUrls = cleanedUrls != null)
+        notifySessionChanged(providerId)
+        logInfo("Stremio account linked for provider=$providerId (method=$authMethod, addons=${addons?.size ?: -1})")
     }
 
-    /** Records successful authenticated API activity and refreshes the encrypted direct add-on manifest cache. */
+    /**
+     * Records successful authenticated API activity and refreshes the encrypted direct add-on manifest cache.
+     *
+     * Rejects stale responses belonging to a superseded token, older session generation, or removed provider.
+     * When [addons] is non-null (including an authoritative `emptyList()`), replaces cached summaries and
+     * encrypted fallback manifest URLs so uninstalled add-ons are never retained.
+     */
     suspend fun recordAuthSuccess(
         providerId: Long,
         authKey: String,
         addons: List<StremioAddon>? = null,
         email: String? = null,
-    ) {
+        expectedGeneration: Long? = null,
+    ): Boolean {
         ensureLoaded()
-        if (authKey.isBlank() || addonUrls(authKey) != null) return
+        if (authKey.isBlank() || addonUrls(authKey) != null) return false
         val digest = tokenDigest(authKey)
+        val cleanedUrls = addons?.map { it.manifestUrl.trim() }?.filter { it.isNotEmpty() }?.distinct()
         val ts = now()
-        synchronized(lock) {
-            activeTokens[providerId] = digest
-            invalidatedTokens.remove(providerId)
-            dismissedTokens.remove(providerId)
-            if (_prompt.value?.providerId == providerId) _prompt.value = null
+        var addonsChanged = false
+        val accepted = synchronized(lock) {
+            if (isRequestStaleLocked(providerId, digest, expectedGeneration)) {
+                false
+            } else {
+                activeTokens[providerId] = digest
+                invalidatedTokens.remove(providerId)
+                dismissedTokens.remove(providerId)
+                if (_prompt.value?.providerId == providerId) _prompt.value = null
+                val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
+                val nextSummaries = if (addons != null) buildAddonSummaries(addons, cur.addons) else cur.addons
+                if (cleanedUrls != null) {
+                    val prevUrls = cachedAddonUrls[providerId]
+                    val prevDigests = cur.addons.map { it.urlDigest }
+                    val nextDigests = nextSummaries.map { it.urlDigest }
+                    addonsChanged = (prevUrls != null && prevUrls != cleanedUrls) || prevDigests != nextDigests
+                    cachedAddonUrls[providerId] = cleanedUrls
+                }
+                accounts[providerId] = cur.copy(
+                    email = email?.trim()?.takeIf { it.isNotEmpty() } ?: cur.email,
+                    lastAuthSuccessMs = ts,
+                    addons = nextSummaries,
+                    fallbackActive = false,
+                    temporarilyUnavailable = false,
+                    activeTokenDigest = digest,
+                    invalidatedTokenDigest = null,
+                )
+                _metaByProvider.value = accounts.toMap()
+                true
+            }
         }
-        updateMeta(providerId) { cur ->
-            val nextSummaries = if (addons != null) buildAddonSummaries(addons, cur.addons) else cur.addons
-            cur.copy(
-                email = email?.trim()?.takeIf { it.isNotEmpty() } ?: cur.email,
-                lastAuthSuccessMs = ts,
-                addons = nextSummaries,
-                fallbackActive = false,
-                temporarilyUnavailable = false,
-                activeTokenDigest = digest,
-                invalidatedTokenDigest = null,
-            )
+        if (!accepted) {
+            logInfo("Ignoring stale Stremio auth success for provider=$providerId")
+            return false
         }
-        if (!addons.isNullOrEmpty()) {
-            persistCachedAddonUrls(providerId, addons.map { it.manifestUrl })
+        persistProviderState(providerId, syncAddonUrls = cleanedUrls != null)
+        if (addonsChanged) {
+            notifySessionChanged(providerId)
         }
+        return true
     }
 
     /** Records a successful catalogue refresh timestamp for [providerId]. */
-    suspend fun recordCatalogRefresh(providerId: Long) {
+    suspend fun recordCatalogRefresh(providerId: Long, expectedGeneration: Long? = null) {
         ensureLoaded()
         val ts = now()
-        updateMeta(providerId) { cur -> cur.copy(lastCatalogRefreshMs = ts) }
+        updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
+            cur.copy(lastCatalogRefreshMs = ts)
+        }
     }
 
     /** Updates the cached add-on summaries for standalone add-on-URL providers (no account key). */
     suspend fun recordDirectAddons(providerId: Long, addons: List<StremioAddon>) {
         ensureLoaded()
         val ts = now()
-        updateMeta(providerId) { cur ->
-            cur.copy(
+        var addonsChanged = false
+        synchronized(lock) {
+            removedProviders.remove(providerId)
+            val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
+            val nextSummaries = buildAddonSummaries(addons, cur.addons)
+            addonsChanged = cur.addons.map { it.urlDigest } != nextSummaries.map { it.urlDigest }
+            accounts[providerId] = cur.copy(
                 authMethod = StremioAuthMethod.DIRECT_ADDONS,
                 linkedAtMs = cur.linkedAtMs ?: ts,
-                addons = buildAddonSummaries(addons, cur.addons),
+                addons = nextSummaries,
                 temporarilyUnavailable = false,
             )
+            _metaByProvider.value = accounts.toMap()
+        }
+        persistProviderState(providerId, syncAddonUrls = false)
+        if (addonsChanged) {
+            notifySessionChanged(providerId)
         }
     }
 
     /** Updates whether direct add-on fallback is actively serving [providerId]. */
-    suspend fun setFallbackActive(providerId: Long, active: Boolean) {
+    suspend fun setFallbackActive(providerId: Long, active: Boolean, expectedGeneration: Long? = null) {
         ensureLoaded()
-        updateMeta(providerId) { cur -> cur.copy(fallbackActive = active) }
+        updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
+            val effective = active && hasUsableFallbackAddonsLocked(providerId)
+            cur.copy(fallbackActive = effective)
+        }
     }
 
     /** Records a manual per-add-on test result. */
-    suspend fun recordAddonTestResult(providerId: Long, urlDigest: String, health: StremioAddonHealth) {
+    suspend fun recordAddonTestResult(
+        providerId: Long,
+        urlDigest: String,
+        health: StremioAddonHealth,
+        expectedGeneration: Long? = null,
+    ) {
         ensureLoaded()
         val ts = now()
-        updateMeta(providerId) { cur ->
+        updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
             cur.copy(
                 addons = cur.addons.map { a ->
                     if (a.urlDigest == urlDigest) a.copy(health = health, lastTestedAtMs = ts) else a
@@ -537,10 +706,15 @@ class StremioSessionManager(
     }
 
     /** Records a transient non-invalidating connectivity or add-on error. */
-    suspend fun recordTransientError(providerId: Long, operation: String, isAddon: Boolean) {
+    suspend fun recordTransientError(
+        providerId: Long,
+        operation: String,
+        isAddon: Boolean,
+        expectedGeneration: Long? = null,
+    ) {
         ensureLoaded()
         val ts = now()
-        updateMeta(providerId) { cur ->
+        updateMetaIfCurrent(providerId, digest = null, expectedGeneration = expectedGeneration) { cur ->
             cur.copy(
                 temporarilyUnavailable = !isAddon,
                 lastErrorClass = if (isAddon) StremioAuthErrorClass.ADDON_ERROR else StremioAuthErrorClass.TRANSIENT_SERVER_OR_NETWORK,
@@ -554,16 +728,21 @@ class StremioSessionManager(
     /** Returns decrypted cached add-on manifest URLs for [providerId], preserving order. */
     suspend fun getCachedAddonUrls(providerId: Long): List<String> {
         synchronized(lock) {
+            if (providerId in removedProviders) return emptyList()
             cachedAddonUrls[providerId]?.let { return it }
         }
         val store = prefs ?: return emptyList()
-        val enc = runCatching { store.data.first()[addonUrlsKey(providerId)] }.getOrNull() ?: return emptyList()
-        val decrypted = decrypt(enc).orEmpty()
-        val urls = decrypted.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        synchronized(lock) {
-            cachedAddonUrls[providerId] = urls
+        val enc = runCatching { store.data.first()[addonUrlsKey(providerId)] }.getOrNull()
+        val urls = if (enc.isNullOrEmpty()) {
+            emptyList()
+        } else {
+            decrypt(enc).orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         }
-        return urls
+        synchronized(lock) {
+            if (providerId in removedProviders) return emptyList()
+            cachedAddonUrls.putIfAbsent(providerId, urls)
+            return cachedAddonUrls[providerId] ?: urls
+        }
     }
 
     /** Resolves the decrypted manifest URL for an add-on summary by its [urlDigest] (for manual testing). */
@@ -578,46 +757,62 @@ class StremioSessionManager(
         cachedAddonUrls.values.flatten().distinct()
     }
 
-    private fun hasCachedAddonsInMemory(providerId: Long): Boolean =
-        synchronized(lock) { !cachedAddonUrls[providerId].isNullOrEmpty() }
-
-    private suspend fun persistCachedAddonUrls(providerId: Long, urls: List<String>) {
-        val cleaned = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        synchronized(lock) {
-            cachedAddonUrls[providerId] = cleaned
-        }
-        val store = prefs ?: return
-        val encrypted = encrypt(cleaned.joinToString("\n"))
-        runCatching {
-            store.edit { p ->
-                if (encrypted.isNullOrEmpty() || cleaned.isEmpty()) {
-                    p.remove(addonUrlsKey(providerId))
-                } else {
-                    p[addonUrlsKey(providerId)] = encrypted
-                }
+    private suspend fun updateMetaIfCurrent(
+        providerId: Long,
+        digest: String?,
+        expectedGeneration: Long?,
+        transform: (StremioAccountMeta) -> StremioAccountMeta,
+    ): Boolean {
+        val applied = synchronized(lock) {
+            if (isRequestStaleLocked(providerId, digest, expectedGeneration)) {
+                false
+            } else {
+                val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
+                val next = transform(cur)
+                accounts[providerId] = next
+                _metaByProvider.value = accounts.toMap()
+                true
             }
         }
+        if (!applied) return false
+        persistProviderState(providerId, syncAddonUrls = false)
+        return true
     }
 
-    private suspend fun updateMeta(providerId: Long, transform: (StremioAccountMeta) -> StremioAccountMeta) {
-        val snapshot = synchronized(lock) {
-            val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
-            val next = transform(cur)
-            accounts[providerId] = next
-            val mapCopy = accounts.toMap()
-            _metaByProvider.value = mapCopy
-            mapCopy
-        }
-        persistMetaStore(snapshot)
-    }
-
-    private suspend fun persistMetaStore(snapshot: Map<Long, StremioAccountMeta>) {
+    /**
+     * Serialises all DataStore metadata and encrypted add-on URL writes through [persistMutex],
+     * always reading the latest authoritative in-memory snapshot under [lock] so delayed async
+     * completions can never overwrite newer persisted state or resurrect removed accounts.
+     */
+    private suspend fun persistProviderState(providerId: Long, syncAddonUrls: Boolean) {
         val store = prefs ?: return
-        val encoded = runCatching {
-            json.encodeToString(StremioAccountMetaStore(snapshot.mapKeys { it.key.toString() }))
-        }.getOrNull() ?: return
-        runCatching {
-            store.edit { p -> p[META_KEY] = encoded }
+        persistMutex.withLock {
+            val (metaSnapshot, isRemoved, urlsSnapshot) = synchronized(lock) {
+                Triple(accounts.toMap(), providerId in removedProviders, cachedAddonUrls[providerId])
+            }
+            val encodedMeta = runCatching {
+                json.encodeToString(StremioAccountMetaStore(metaSnapshot.mapKeys { it.key.toString() }))
+            }.getOrNull()
+            val shouldSyncUrls = syncAddonUrls || isRemoved
+            val encryptedUrls = if (shouldSyncUrls && !isRemoved && !urlsSnapshot.isNullOrEmpty()) {
+                encrypt(urlsSnapshot.joinToString("\n"))
+            } else {
+                null
+            }
+            runCatching {
+                store.edit { p ->
+                    if (encodedMeta != null) {
+                        p[META_KEY] = encodedMeta
+                    }
+                    if (shouldSyncUrls) {
+                        if (isRemoved || urlsSnapshot.isNullOrEmpty() || encryptedUrls.isNullOrEmpty()) {
+                            p.remove(addonUrlsKey(providerId))
+                        } else {
+                            p[addonUrlsKey(providerId)] = encryptedUrls
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -636,10 +831,12 @@ class StremioSessionManager(
         }
     }
 
-    /** Clears invalidation and prompt state after a Stremio account has been successfully reconnected. */
+    /** Clears invalidation and prompt state and advances the session generation after a reconnect. */
     fun onReconnected(providerId: Long, newAuthKey: String? = null) {
         val newDigest = newAuthKey?.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
         synchronized(lock) {
+            removedProviders.remove(providerId)
+            sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
             if (newDigest != null) activeTokens[providerId] = newDigest
@@ -658,12 +855,15 @@ class StremioSessionManager(
             }
             if (_prompt.value?.providerId == providerId) _prompt.value = null
         }
+        notifySessionChanged(providerId)
         logInfo("Stremio session restored for provider=$providerId")
     }
 
-    /** Clears in-memory tracking state when a Stremio provider is removed or disabled. */
+    /** Clears in-memory tracking state and advances the session generation when a Stremio provider is removed. */
     fun onProviderRemoved(providerId: Long) {
         synchronized(lock) {
+            sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
+            removedProviders.add(providerId)
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
             activeTokens.remove(providerId)
@@ -672,19 +872,13 @@ class StremioSessionManager(
             _metaByProvider.value = accounts.toMap()
             if (_prompt.value?.providerId == providerId) _prompt.value = null
         }
+        notifySessionChanged(providerId)
     }
 
     /** Clears both in-memory and persisted metadata + encrypted add-on URLs when a Stremio account is deleted or replaced. */
     suspend fun clearAccountData(providerId: Long) {
         onProviderRemoved(providerId)
-        val store = prefs ?: return
-        val snapshot = synchronized(lock) { accounts.toMap() }
-        runCatching {
-            store.edit { p ->
-                p.remove(addonUrlsKey(providerId))
-                p[META_KEY] = json.encodeToString(StremioAccountMetaStore(snapshot.mapKeys { it.key.toString() }))
-            }
-        }
+        persistProviderState(providerId, syncAddonUrls = true)
     }
 
     /** Snapshot count of currently invalidated Stremio accounts for redacted diagnostics. */

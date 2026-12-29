@@ -48,6 +48,7 @@ data class PerformanceSnapshot(
     val player: PlayerDiagnostics?,
     val catchUp: CatchUpDiagnostics? = null,
     val stremioDiagnostics: List<String> = emptyList(),
+    val playlistRecoveryStatus: String = "OK",
 )
 
 /** Formats [snapshot] into a compact, redacted diagnostics section for Send Logs. */
@@ -113,6 +114,7 @@ fun formatPerformanceDiagnostics(snapshot: PerformanceSnapshot): String = buildS
             append("  ").append(line).append('\n')
         }
     }
+    append("  Playlist recovery: ").append(snapshot.playlistRecoveryStatus).append('\n')
 }
 
 /** Collects a single on-demand [PerformanceSnapshot] off the main thread when Send Logs is opened. */
@@ -145,6 +147,10 @@ suspend fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): P
         container.stremioSession.diagnosticsLines(providers, fallbackOn)
     }.getOrDefault(emptyList())
 
+    val recoveryStatus = runCatching {
+        container.duplicatePlaylistRecovery.diagnosticsStatus()
+    }.getOrDefault("UNKNOWN")
+
     return PerformanceSnapshot(
         heapUsedMb = heapUsedMb,
         heapMaxMb = heapMaxMb,
@@ -175,6 +181,7 @@ suspend fun collectPerformanceSnapshot(app: IptvApp, container: AppContainer): P
         player = playerDiag,
         catchUp = catchUpDiag,
         stremioDiagnostics = stremioDiag,
+        playlistRecoveryStatus = recoveryStatus,
     )
 }
 
