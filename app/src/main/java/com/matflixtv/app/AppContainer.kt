@@ -262,6 +262,7 @@ class AppContainer(context: Context) {
                             userInitiated = false,
                             fallbackAllowed = fallbackOn,
                             expectedGeneration = session.generation,
+                            allowBackgroundPrompt = false,
                             confirmAuth = { key -> stremioAuth.userIdentity(key) },
                         )
                         if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED &&

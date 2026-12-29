@@ -329,6 +329,7 @@ class StremioSessionManager(
         userInitiated: Boolean,
         fallbackAllowed: Boolean = false,
         expectedGeneration: Long? = null,
+        allowBackgroundPrompt: Boolean = true,
         confirmAuth: suspend (String) -> Unit,
     ): StremioAuthConfirmOutcome {
         ensureLoaded()
@@ -350,7 +351,15 @@ class StremioSessionManager(
                 cur.copy(fallbackActive = canFallback, temporarilyUnavailable = false)
             }
             if (!applied) return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
-            markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback, expectedGeneration = effectiveGen)
+            markInvalidatedAndPrompt(
+                providerId = providerId,
+                providerName = providerName,
+                authKey = authKey,
+                userInitiated = userInitiated,
+                fallbackActive = canFallback,
+                expectedGeneration = effectiveGen,
+                allowBackgroundPrompt = allowBackgroundPrompt,
+            )
             return StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
         }
 
@@ -413,7 +422,15 @@ class StremioSessionManager(
                     if (!applied) {
                         StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
                     } else {
-                        markInvalidatedAndPrompt(providerId, providerName, authKey, userInitiated, fallbackActive = canFallback, expectedGeneration = effectiveGen)
+                        markInvalidatedAndPrompt(
+                            providerId = providerId,
+                            providerName = providerName,
+                            authKey = authKey,
+                            userInitiated = userInitiated,
+                            fallbackActive = canFallback,
+                            expectedGeneration = effectiveGen,
+                            allowBackgroundPrompt = allowBackgroundPrompt,
+                        )
                         StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
                     }
                 } else {
@@ -500,6 +517,7 @@ class StremioSessionManager(
         userInitiated: Boolean,
         fallbackActive: Boolean,
         expectedGeneration: Long? = null,
+        allowBackgroundPrompt: Boolean = true,
     ) {
         val digest = tokenDigest(authKey)
         var shouldEmitPrompt = false
@@ -513,7 +531,7 @@ class StremioSessionManager(
             val alreadyDismissed = dismissedTokens[providerId] == digest
             if (userInitiated) {
                 shouldEmitPrompt = true
-            } else if (!alreadyDismissed && _prompt.value?.providerId != providerId) {
+            } else if (allowBackgroundPrompt && !alreadyDismissed && _prompt.value?.providerId != providerId) {
                 shouldEmitPrompt = true
             }
         }
@@ -857,6 +875,16 @@ class StremioSessionManager(
     fun acknowledgeForReconnect(providerId: Long) {
         synchronized(lock) {
             if (_prompt.value?.providerId == providerId) _prompt.value = null
+        }
+    }
+
+    /**
+     * Clears any pending urgent Stremio prompt when the user switches to an unrelated playback source
+     * (e.g. Matflix TV IPTV or Plex), without permanently dismissing future legitimate Stremio prompts.
+     */
+    fun clearUrgentPrompt() {
+        synchronized(lock) {
+            if (_prompt.value?.urgent == true) _prompt.value = null
         }
     }
 

@@ -449,6 +449,20 @@ class MainActivity : ComponentActivity() {
                 val activeSubPrompt by app.subscriptionPrompt.collectAsState()
                 val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
                 val activeStremioPlaybackErr by vod.stremioPlaybackError.collectAsState()
+                val activePlaybackIsStremio by vod.activePlaybackIsStremio.collectAsState()
+                val allProviders by settingsVm.providers.collectAsState()
+                val stremioPromptContext = com.matflixtv.app.ui.settings.resolveStremioPromptContext(
+                    top = top,
+                    activePlaybackIsStremio = activePlaybackIsStremio,
+                    detailProviderType = (top as? Screen.Detail)?.item?.providerId?.let { pid ->
+                        allProviders.firstOrNull { it.id == pid }?.type
+                    },
+                )
+                val stremioPromptVisible = com.matflixtv.app.ui.settings.shouldShowStremioSessionPrompt(
+                    prompt = activeStremioPrompt,
+                    top = top,
+                    isStremioContext = stremioPromptContext,
+                )
                 val activeWhatsNew by container.updater.whatsNewRelease.collectAsState()
                 val corruptRecoveryJournal by container.duplicatePlaylistRecovery.corruptJournalDetected.collectAsState()
                 val recoveryWarningDismissed by container.duplicatePlaylistRecovery.warningDismissedThisSession.collectAsState()
@@ -459,7 +473,7 @@ class MainActivity : ComponentActivity() {
                         manual = activeUpdateManual,
                         flowState = activeUpdateFlow,
                         hasSubscriptionPrompt = subPromptActive,
-                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasStremioPrompt = stremioPromptVisible,
                         hasParentalPrompt = activeParentalPrompt != null,
                         hasPairingPrompt = activePairingPrompt != null,
                         hasRecordingPrompt = activeRecordingPrompt != null,
@@ -469,7 +483,7 @@ class MainActivity : ComponentActivity() {
                     corruptJournalDetected = corruptRecoveryJournal,
                     dismissedThisSession = recoveryWarningDismissed,
                     hasOtherModal = subPromptActive ||
-                        activeStremioPrompt != null ||
+                        stremioPromptVisible ||
                         updateModalShowing ||
                         activeParentalPrompt != null ||
                         activePairingPrompt != null ||
@@ -481,7 +495,7 @@ class MainActivity : ComponentActivity() {
                     activeRecordingPrompt != null ||
                     subPromptActive ||
                     updateModalShowing ||
-                    activeStremioPrompt != null ||
+                    stremioPromptVisible ||
                     activeStremioPlaybackErr != null ||
                     activeWhatsNew != null ||
                     showRecoveryWarning
@@ -730,8 +744,8 @@ class MainActivity : ComponentActivity() {
                         while (app.stack.value.last() is Screen.Player && app.back()) Unit
                         selectTab(Tab.LIVE); searchChannel(ch)
                     }, onMatch = app::openMatch)
-                    LaunchedEffect(activeStremioPlaybackErr, top) {
-                        if (activeStremioPlaybackErr != null && (top as? Screen.Player)?.live == false) {
+                    LaunchedEffect(activeStremioPlaybackErr, top, activePlaybackIsStremio) {
+                        if (activeStremioPlaybackErr != null && (top as? Screen.Player)?.live == false && activePlaybackIsStremio) {
                             app.back()
                         }
                     }
@@ -742,7 +756,7 @@ class MainActivity : ComponentActivity() {
                         background = container.background,
                         top = top,
                         hasSubscriptionPrompt = subPromptActive,
-                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasStremioPrompt = stremioPromptVisible,
                         hasParentalPrompt = activeParentalPrompt != null,
                         hasPairingPrompt = activePairingPrompt != null,
                         hasRecordingPrompt = activeRecordingPrompt != null,
@@ -761,12 +775,13 @@ class MainActivity : ComponentActivity() {
                             settingsVm.stremioReconnectProviderId = providerId
                             app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
                         },
+                        isStremioContext = stremioPromptContext,
                     )
                     com.matflixtv.app.data.update.WhatsNewPrompt(
                         updater = container.updater,
                         top = top,
                         hasSubscriptionPrompt = subPromptActive,
-                        hasStremioPrompt = activeStremioPrompt != null,
+                        hasStremioPrompt = stremioPromptVisible,
                         hasUpdatePrompt = updateModalShowing,
                         hasParentalPrompt = activeParentalPrompt != null,
                         hasPairingPrompt = activePairingPrompt != null,

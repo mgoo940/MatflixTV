@@ -955,7 +955,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         var stremioPair: Pair<VodItem, List<Episode>>? = null
         for (stremioOpt in group.stremioSources) {
             val stProvider = providerOf(stremioOpt.item) ?: continue
-            val sd = runCatching { source(stProvider).seriesDetail(stremioOpt.item.remoteId) }
+            val sd = runCatching {
+                val src = source(stProvider)
+                if (src is com.matflixtv.app.data.source.StremioSource) {
+                    src.seriesDetailForEnrichment(stremioOpt.item.remoteId)
+                } else {
+                    src.seriesDetail(stremioOpt.item.remoteId)
+                }
+            }
                 .onFailure { Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", it) }
                 .getOrNull()
             if (sd != null && stremioMeta == null) stremioMeta = sd
@@ -1125,7 +1132,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     /** True while an episode transition or async play resolution is in flight, preventing double triggers. */
     val transitioningNext = MutableStateFlow(false)
     private var playJob: kotlinx.coroutines.Job? = null
-    private var playGen = 0L
+    @Volatile private var playGen = 0L
 
     /**
      * Starts the next episode after [url] (including across seasons) and returns `(series, nextEpisode)`.
@@ -1184,12 +1191,21 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.matflixtv.app.data.settings.AppSettings().nextEpisodeThresholdSec)
 
     val stremioPlaybackError = MutableStateFlow<StremioPlaybackError?>(null)
+    /** True only while the active VOD playback request targets a Stremio source; false for Matflix TV IPTV, Plex, and other providers. */
+    val activePlaybackIsStremio = MutableStateFlow(false)
+
+    fun currentPlayGen(): Long = playGen
 
     fun dismissStremioPlaybackError() {
         stremioPlaybackError.value = null
     }
 
-    fun reportStremioPlaybackError(error: StremioPlaybackError) {
+    fun reportStremioPlaybackError(error: StremioPlaybackError, expectedPlayGen: Long? = null) {
+        if (expectedPlayGen != null && expectedPlayGen != playGen) return
+        val currentUrl = player.playingUrl.value
+        if (!activePlaybackIsStremio.value && !currentUrl.isNullOrBlank() && !currentUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) {
+            return
+        }
         stremioPlaybackError.value = error
     }
 
@@ -1226,17 +1242,23 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     ) {
         playJob?.cancel()
         val myGen = ++playGen
+        val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
+        // Synchronously clear stale Stremio errors and isolate playback source state BEFORE Screen.Player is pushed,
+        // so switching to Matflix TV IPTV or Plex can never be popped or blocked by Stremio errors/prompts.
+        stremioPlaybackError.value = null
+        activePlaybackIsStremio.value = isStremioUrl
+        if (!isStremioUrl) {
+            c.stremioSession.clearUrgentPrompt()
+        }
         playJob = viewModelScope.launch {
             var started = false
             try {
-            stremioPlaybackError.value = null
-            val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
             val effectiveSourceItem = sourceItem ?: resolveSourceItemForPlayback(url, item, episode, sourceProviderId)
             val effectiveProviderId = sourceProviderId ?: effectiveSourceItem?.providerId
             val p = effectiveProviderId?.let { c.db.providerDao().get(it) }
                 ?: (if (isStremioUrl) resolveStremioProviderFor(item) else null)
-                ?: item?.let { providerOf(it) }
-                ?: provider.value
+                ?: item?.let { providerOf(it) }?.takeIf { isStremioUrl || it.type != ProviderType.STREMIO }
+                ?: provider.value?.takeIf { isStremioUrl || it.type != ProviderType.STREMIO }
             // Parental controls: validate BOTH the actual selected source item and the primary item's category
             // restrictions (plus lockUnrated for uncategorised/Stremio items) so alternative variants or
             // manually selected sources can never bypass parental locks.
@@ -1275,8 +1297,28 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
                         val first = streamResult.streams.firstOrNull()?.second
                         if (first.isNullOrBlank()) {
+                            if (myGen == playGen) {
+                                stremioPlaybackError.value = StremioPlaybackError(
+                                    reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                                    providerId = p.id,
+                                    url = url,
+                                    item = item,
+                                    episode = episode,
+                                    startMs = startMs,
+                                    external = external,
+                                    sourceProviderId = sourceProviderId,
+                                    sourceItem = sourceItem,
+                                    hasOtherSources = item != null && hasAnyAlternativeSource(item, episode),
+                                )
+                            }
+                            return@launch
+                        }
+                        first
+                    }
+                    is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
+                        if (myGen == playGen) {
                             stremioPlaybackError.value = StremioPlaybackError(
-                                reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                                reason = streamResult.reason,
                                 providerId = p.id,
                                 url = url,
                                 item = item,
@@ -1287,23 +1329,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                                 sourceItem = sourceItem,
                                 hasOtherSources = item != null && hasAnyAlternativeSource(item, episode),
                             )
-                            return@launch
                         }
-                        first
-                    }
-                    is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
-                        stremioPlaybackError.value = StremioPlaybackError(
-                            reason = streamResult.reason,
-                            providerId = p.id,
-                            url = url,
-                            item = item,
-                            episode = episode,
-                            startMs = startMs,
-                            external = external,
-                            sourceProviderId = sourceProviderId,
-                            sourceItem = sourceItem,
-                            hasOtherSources = item != null && hasAnyAlternativeSource(item, episode),
-                        )
                         return@launch
                     }
                 }
@@ -1370,10 +1396,17 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         sourceProviderId: Long?,
     ): VodItem? {
         item ?: return null
+        val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
         val group = unifiedGroupFor(item)
         if (item.kind == Kind.MOVIE) {
+            if (!isStremioUrl) {
+                group?.iptvSources?.firstOrNull { opt ->
+                    opt.item.streamUrl == url ||
+                        (sourceProviderId != null && opt.item.providerId == sourceProviderId)
+                }?.let { return it.item }
+            }
             group?.allSources?.firstOrNull { opt ->
-                (opt.item.streamUrl == url) ||
+                opt.item.streamUrl == url ||
                     (sourceProviderId != null && opt.item.providerId == sourceProviderId)
             }?.let { return it.item }
             return item
@@ -1383,12 +1416,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             for (epSrc in epMap.values) {
                 epSrc.iptvChoices.firstOrNull {
                     it.episode.streamUrl == url ||
-                        (episode.isNotEmpty() && it.episode.remoteId == episode && (sourceProviderId == null || it.sourceItem.providerId == sourceProviderId))
+                        (!isStremioUrl && episode.isNotEmpty() && it.episode.remoteId == episode && (sourceProviderId == null || it.sourceItem.providerId == sourceProviderId))
                 }?.let { return it.sourceItem }
-                epSrc.stremioChoice?.takeIf {
-                    it.episode.streamUrl == url ||
-                        (sourceProviderId != null && it.sourceItem.providerId == sourceProviderId && (episode.isEmpty() || it.episode.remoteId == episode))
-                }?.let { return it.sourceItem }
+                if (isStremioUrl || sourceProviderId != null) {
+                    epSrc.stremioChoice?.takeIf {
+                        it.episode.streamUrl == url ||
+                            (sourceProviderId != null && it.sourceItem.providerId == sourceProviderId && (episode.isEmpty() || it.episode.remoteId == episode))
+                    }?.let { return it.sourceItem }
+                }
             }
         }
         return item
@@ -1477,6 +1512,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         selectedSourceItem: VodItem? = null,
         wasStremio: Boolean = false,
     ) {
+        activePlaybackIsStremio.value = wasStremio
         player.play(url, p?.userAgent, p?.login(), vod = true, startMs = startMs, subtitles = subs,
             parallel = p?.type == com.matflixtv.app.data.db.ProviderType.PLEX || p?.type == com.matflixtv.app.data.db.ProviderType.JELLYFIN || p?.type == com.matflixtv.app.data.db.ProviderType.EMBY)
         learn?.cancel()

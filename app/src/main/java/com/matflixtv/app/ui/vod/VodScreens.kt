@@ -739,7 +739,15 @@ fun VodDetailScreen(
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
     val trailerBtnFocus = remember { FocusRequester() }
-    LaunchedEffect(item.detailKey) { vm.loadDetail(item); vm.loadTmdb(item); withFrameNanos { }; runCatching { play.requestFocus() } }
+    var stremioStreamJob by remember(item.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    LaunchedEffect(item.detailKey) {
+        stremioStreamJob?.cancel()
+        vm.dismissStremioPlaybackError()
+        vm.loadDetail(item)
+        vm.loadTmdb(item)
+        withFrameNanos { }
+        runCatching { play.requestFocus() }
+    }
     // Reload clean detail if unified merged series details were evicted on settings/provider invalidation.
     LaunchedEffect(item.detailKey, unifiedVersion) { vm.loadDetail(item) }
     var trailer by remember(item.detailKey) { mutableStateOf<com.matflixtv.app.data.addons.TrailerTarget?>(null) }
@@ -760,6 +768,20 @@ fun VodDetailScreen(
     var sources by remember { mutableStateOf<SourcePick?>(null) }
     LaunchedEffect(unifiedVersion) { sources = null }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    fun startPlay(
+        url: String,
+        title: String,
+        episode: String,
+        startMs: Long,
+        sourceProviderId: Long?,
+        sourceItem: VodItem?,
+    ) {
+        if (!url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)) {
+            stremioStreamJob?.cancel()
+            stremioStreamJob = null
+        }
+        onPlay(url, title, episode, startMs, sourceProviderId, sourceItem)
+    }
     fun openStremioStreams(
         url: String,
         title: String,
@@ -768,14 +790,53 @@ fun VodDetailScreen(
         sourceProviderId: Long?,
         sourceItem: VodItem?,
         menuTitle: String? = null,
-    ) = scope.launch {
-        when (val result = vm.sourceChoicesResult(url, item, sourceProviderId)) {
-            is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
-                val links = result.streams
-                if (links.isEmpty()) {
+    ) {
+        stremioStreamJob?.cancel()
+        val requestGen = vm.currentPlayGen()
+        stremioStreamJob = scope.launch {
+            when (val result = vm.sourceChoicesResult(url, item, sourceProviderId)) {
+                is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
+                    if (vm.currentPlayGen() != requestGen) return@launch
+                    val links = result.streams
+                    if (links.isEmpty()) {
+                        vm.reportStremioPlaybackError(
+                            StremioPlaybackError(
+                                reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                                providerId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
+                                url = url,
+                                item = item,
+                                episode = episode,
+                                startMs = startMs,
+                                external = null,
+                                sourceProviderId = sourceProviderId,
+                                sourceItem = sourceItem,
+                                hasOtherSources = vm.hasUnifiedSourcesForMovie(item) ||
+                                    (episode.isNotEmpty() && d?.episodes?.firstOrNull { it.remoteId == episode }?.let { vm.hasUnifiedSourcesForEpisode(item, it) } == true),
+                            ),
+                            expectedPlayGen = requestGen,
+                        )
+                    } else {
+                        sources = SourcePick(
+                            title = title,
+                            episode = episode,
+                            startMs = startMs,
+                            options = links.map { (label, link) ->
+                                VodViewModel.UnifiedPlayOption(
+                                    label = context.getString(R.string.vod_source_stremio_stream, label),
+                                    url = link,
+                                    sourceProviderId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
+                                    isStremioBrowser = false,
+                                    sourceItem = sourceItem ?: item,
+                                )
+                            },
+                            menuTitle = menuTitle,
+                        )
+                    }
+                }
+                is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
                     vm.reportStremioPlaybackError(
                         StremioPlaybackError(
-                            reason = com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                            reason = result.reason,
                             providerId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
                             url = url,
                             item = item,
@@ -787,41 +848,9 @@ fun VodDetailScreen(
                             hasOtherSources = vm.hasUnifiedSourcesForMovie(item) ||
                                 (episode.isNotEmpty() && d?.episodes?.firstOrNull { it.remoteId == episode }?.let { vm.hasUnifiedSourcesForEpisode(item, it) } == true),
                         ),
-                    )
-                } else {
-                    sources = SourcePick(
-                        title = title,
-                        episode = episode,
-                        startMs = startMs,
-                        options = links.map { (label, link) ->
-                            VodViewModel.UnifiedPlayOption(
-                                label = context.getString(R.string.vod_source_stremio_stream, label),
-                                url = link,
-                                sourceProviderId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
-                                isStremioBrowser = false,
-                                sourceItem = sourceItem ?: item,
-                            )
-                        },
-                        menuTitle = menuTitle,
+                        expectedPlayGen = requestGen,
                     )
                 }
-            }
-            is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
-                vm.reportStremioPlaybackError(
-                    StremioPlaybackError(
-                        reason = result.reason,
-                        providerId = sourceProviderId ?: sourceItem?.providerId ?: item.providerId,
-                        url = url,
-                        item = item,
-                        episode = episode,
-                        startMs = startMs,
-                        external = null,
-                        sourceProviderId = sourceProviderId,
-                        sourceItem = sourceItem,
-                        hasOtherSources = vm.hasUnifiedSourcesForMovie(item) ||
-                            (episode.isNotEmpty() && d?.episodes?.firstOrNull { it.remoteId == episode }?.let { vm.hasUnifiedSourcesForEpisode(item, it) } == true),
-                    ),
-                )
             }
         }
     }
@@ -871,7 +900,7 @@ fun VodDetailScreen(
                     val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
                     val at = resumeAt(row)
                     PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
-                        onFromStart = if (at > 0) ({ item.streamUrl?.let { onPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { onPlay(it, shownTitle, "", at, null, item) } }
+                        onFromStart = if (at > 0) ({ item.streamUrl?.let { startPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { startPlay(it, shownTitle, "", at, null, item) } }
                     if (hasUnifiedMovieSources || stremio) {
                         Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
                     }
@@ -932,11 +961,11 @@ fun VodDetailScreen(
                         else -> stringResource(R.string.vod_btn_play_episode, ne.season, ne.number)
                     }, play, onFromStart = if (ne != null && next.resume) ({
                         val src = defaultEpisodeSourceItem(ne)
-                        onPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, src?.providerId, src ?: item)
+                        startPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, src?.providerId, src ?: item)
                     }) else null) {
                         if (ne != null) {
                             val src = defaultEpisodeSourceItem(ne)
-                            onPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
+                            startPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
                         }
                     }
                     if (canChooseActiveSource && activeSourceEp != null) {
@@ -985,7 +1014,7 @@ fun VodDetailScreen(
                         FocusBox(onClick = {
                             focusedEpisode = ep
                             val src = defaultEpisodeSourceItem(ep)
-                            onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
+                            startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
                         },
                             onFocused = { focusedEpisode = ep },
                             modifier = Modifier.width(216.dp).testTag("vod_episode_card_${ep.season}_${ep.number}").onLongOk { focusedEpisode = ep; menuFor = ep }) { f ->
@@ -1018,7 +1047,7 @@ fun VodDetailScreen(
                     if (r != null && !r.completed && r.positionMs > 0) stringResource(R.string.vod_menu_play_from_start) to {
                         menuFor = null
                         val src = defaultEpisodeSourceItem(ep)
-                        onPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, 0, src?.providerId, src ?: item)
+                        startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, 0, src?.providerId, src ?: item)
                     } else null,
                     if (canChooseEpSource) stringResource(R.string.vod_btn_choose_source) to { menuFor = null; chooseEpisodeSource(ep, episodeTitle(ep), resumeAt(r)) } else null,
                     if (r?.completed == true) stringResource(R.string.vod_menu_mark_unwatched) to { menuFor = null; vm.setWatched(item, false, ep.remoteId) }
@@ -1036,7 +1065,7 @@ fun VodDetailScreen(
                         if (opt.isStremioBrowser) {
                             openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem, menuTitle = pick.menuTitle)
                         } else {
-                            onPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
+                            startPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
                         }
                     }
                 },

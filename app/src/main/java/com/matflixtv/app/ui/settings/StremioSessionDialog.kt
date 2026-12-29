@@ -42,13 +42,38 @@ import com.matflixtv.app.ui.theme.LocalTheme
 private val StremioDialogSurface = Color(0xF5101A3A)
 
 /**
+ * Determines whether the current screen is actively targeting a Stremio source (`true`),
+ * a non-Stremio source such as Matflix TV IPTV or Plex (`false`), or a general browsing screen (`null`).
+ */
+internal fun resolveStremioPromptContext(
+    top: Screen,
+    activePlaybackIsStremio: Boolean,
+    detailProviderType: com.matflixtv.app.data.db.ProviderType?,
+): Boolean? = when (top) {
+    is Screen.Player -> !top.live && activePlaybackIsStremio
+    is Screen.Detail -> top.item.streamUrl?.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY) == true ||
+        detailProviderType == com.matflixtv.app.data.db.ProviderType.STREMIO
+    else -> null
+}
+
+/**
  * Determines whether a [StremioSessionPrompt] may display on [top].
- * - User-initiated (`urgent == true`, e.g. trying to play a Stremio title) displays immediately.
+ * - Live TV and non-Stremio VOD playback/detail screens (`isStremioContext == false`) are NEVER
+ *   interrupted by Stremio session prompts, even if a stale urgent prompt is pending.
+ * - User-initiated (`urgent == true`, e.g. trying to play a Stremio title) displays immediately
+ *   when the active context is Stremio or neutral.
  * - Background-detected (`urgent == false`) waits until the user is on a browsing screen rather than
  *   interrupting active fullscreen video, multi-watch, or settings flows.
  */
-internal fun shouldShowStremioSessionPrompt(prompt: StremioSessionPrompt?, top: Screen): Boolean {
+internal fun shouldShowStremioSessionPrompt(
+    prompt: StremioSessionPrompt?,
+    top: Screen,
+    isStremioContext: Boolean? = null,
+): Boolean {
     if (prompt == null) return false
+    if (top is Screen.Player && top.live) return false
+    if (top is Screen.Player && isStremioContext == false) return false
+    if (top is Screen.Detail && isStremioContext == false) return false
     if (prompt.urgent) return true
     return when (top) {
         Screen.Home,
@@ -75,9 +100,10 @@ fun StremioSessionPromptHost(
     manager: StremioSessionManager,
     top: Screen,
     onReconnect: (providerId: Long) -> Unit,
+    isStremioContext: Boolean? = null,
 ) {
     val prompt by manager.prompt.collectAsState()
-    if (!shouldShowStremioSessionPrompt(prompt, top)) return
+    if (!shouldShowStremioSessionPrompt(prompt, top, isStremioContext)) return
     val active = prompt ?: return
     StremioSessionExpiredDialog(
         fallbackActive = active.fallbackActive,

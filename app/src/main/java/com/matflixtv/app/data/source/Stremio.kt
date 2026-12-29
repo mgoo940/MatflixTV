@@ -498,7 +498,10 @@ class StremioSource(
         }
     }
 
-    private suspend fun addons(userInitiated: Boolean = false): List<StremioAddon> {
+    private suspend fun addons(
+        userInitiated: Boolean = false,
+        allowBackgroundPrompt: Boolean = true,
+    ): List<StremioAddon> {
         val directOnly = addonUrls(authKey) != null
         val sm = sessionManager
         if (sm == null || providerId <= 0L) {
@@ -585,6 +588,7 @@ class StremioSource(
                 userInitiated = userInitiated,
                 fallbackAllowed = fallbackOn,
                 expectedGeneration = session.generation,
+                allowBackgroundPrompt = allowBackgroundPrompt,
                 confirmAuth = { key -> auth.userIdentity(key) },
             )
             when (outcome) {
@@ -704,14 +708,14 @@ class StremioSource(
         return metas.filter { it.str("id") != null }.map { make(it, cat) }.let { LibraryPage(it, it.size, changesOnly = false) }
     }
 
-    private suspend fun meta(type: String, id: String): JsonElement? {
+    private suspend fun meta(type: String, id: String, allowBackgroundPrompt: Boolean = true): JsonElement? {
         sessionManager?.takeIf { providerId > 0L }?.let(::syncRevisionAndClearIfChanged)
         val key = "$type:$id"
         val candidate = CompletableDeferred<JsonElement?>()
         val existing = inFlightMeta.putIfAbsent(key, candidate)
         if (existing != null) return existing.await()
         return try {
-            val result = fetchMeta(type, id)
+            val result = fetchMeta(type, id, allowBackgroundPrompt = allowBackgroundPrompt)
             candidate.complete(result)
             result
         } catch (t: Throwable) {
@@ -722,9 +726,9 @@ class StremioSource(
         }
     }
 
-    private suspend fun fetchMeta(type: String, id: String): JsonElement? {
+    private suspend fun fetchMeta(type: String, id: String, allowBackgroundPrompt: Boolean = true): JsonElement? {
         val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
-        val list = addons()
+        val list = addons(userInitiated = false, allowBackgroundPrompt = allowBackgroundPrompt)
         val found = list.filter { it.serves("meta", type, id) }.firstNotNullOfOrNull { a ->
             requestPermits.withPermit {
                 try {
@@ -773,8 +777,14 @@ class StremioSource(
         )
     }
 
-    override suspend fun seriesDetail(id: String): SeriesDetail {
-        val m = meta("series", id) ?: throw StremioException(404, "no details for $id")
+    override suspend fun seriesDetail(id: String): SeriesDetail =
+        parseSeriesDetail(meta("series", id, allowBackgroundPrompt = true) ?: throw StremioException(404, "no details for $id"))
+
+    /** Fetches series metadata/episodes for background unified enrichment without popping a Stremio reconnect modal. */
+    suspend fun seriesDetailForEnrichment(id: String): SeriesDetail =
+        parseSeriesDetail(meta("series", id, allowBackgroundPrompt = false) ?: throw StremioException(404, "no details for $id"))
+
+    private fun parseSeriesDetail(m: JsonElement): SeriesDetail {
         val eps = m.arr("videos").mapNotNull { v ->
             val vid = v.str("id") ?: return@mapNotNull null
             val season = (v as JsonObject)["season"]?.jsonPrimitive?.intOrNull ?: 0

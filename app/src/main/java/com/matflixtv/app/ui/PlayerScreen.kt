@@ -184,22 +184,17 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
                 it.useController = !live
                 it.setKeepContentOnPlayerReset(false)
                 if (!live) {
-                    it.setControllerAnimationEnabled(false)
-                    it.controllerShowTimeoutMs = 0
-                    it.controllerHideOnTouch = false
-                    it.controllerAutoShow = false
                     insetControls(it)
                     styleControls(it, ring)
                     it.setShowSubtitleButton(true)
-                    it.configureVodControls(onControlsShown = { v -> controlsShown = v })
+                    keepFocusWhenControlsHide(it) { v ->
+                        controlsShown = v
+                        if (v) it.syncNextButton()
+                    }
+                    it.bindNextEpisodeButton()
                 } // shown beside the cog only when the file has subtitles
                 player.attach(it)
-                if (live) {
-                    it.isFocusable = false
-                } else {
-                    it.requestFocus()
-                    it.post { it.showControlsSmooth() }
-                }
+                if (live) it.isFocusable = false else it.requestFocus()
             } },
             update = {
                 it.resizeMode = when (aspect) {
@@ -214,40 +209,12 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
                 }
             },
             onRelease = {
-                it.releaseVodControls()
+                it.unbindNextEpisodeButton()
                 player.detach(it)
             },
             modifier = if (box == null) Modifier.fillMaxSize() else Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(box, matchHeightConstraintsFirst = true),
         )
-        androidx.compose.animation.AnimatedVisibility(
-            visible = glassInfo != null && controlsShown,
-            enter = androidx.compose.animation.fadeIn(
-                animationSpec = androidx.compose.animation.core.tween(
-                    durationMillis = VOD_CONTROLS_SHOW_MS,
-                    easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                ),
-            ) + androidx.compose.animation.slideInVertically(
-                animationSpec = androidx.compose.animation.core.tween(
-                    durationMillis = VOD_CONTROLS_SHOW_MS,
-                    easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                ),
-                initialOffsetY = { -it / 6 },
-            ),
-            exit = androidx.compose.animation.fadeOut(
-                animationSpec = androidx.compose.animation.core.tween(
-                    durationMillis = VOD_CONTROLS_HIDE_MS,
-                    easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                ),
-            ) + androidx.compose.animation.slideOutVertically(
-                animationSpec = androidx.compose.animation.core.tween(
-                    durationMillis = VOD_CONTROLS_HIDE_MS,
-                    easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                ),
-                targetOffsetY = { -it / 6 },
-            ),
-        ) {
-            if (glassInfo != null) GlassVodInfo(player, title, glassInfo, showClock)
-        }
+        if (glassInfo != null && controlsShown) GlassVodInfo(player, title, glassInfo, showClock)
         if (inIntro && intro != null) Text(androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.vod_skip_intro), fontSize = 15.sp, color = Color.Black,
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 110.dp).background(Color.White, RoundedCornerShape(8.dp))
                 .onTouchTap { skip.value?.invoke() }.padding(horizontal = 18.dp, vertical = 9.dp))
@@ -552,7 +519,7 @@ private fun GlassVodInfo(player: PlayerManager, title: String, meta: String, sho
 }
 
 /** Moves the controller's bottom bar (cog, time) and time bar into the TV-safe area; the dark backdrop stays full-screen. */
-private fun insetControls(view: PlayerView) {
+internal fun insetControls(view: PlayerView) {
     val d = view.resources.displayMetrics.density
     val side = (48 * d).toInt(); val bottom = (27 * d).toInt()
     listOf(androidx.media3.ui.R.id.exo_bottom_bar, androidx.media3.ui.R.id.exo_progress).forEach { id ->
@@ -567,7 +534,7 @@ private fun insetControls(view: PlayerView) {
  * theme's focus colour) and the bottom bar rounded like the top menu, for every theme. Only the library's views are restyled,
  * so what they do and how focus moves between them stay the library's.
  */
-private fun styleControls(view: PlayerView, ring: Int) {
+internal fun styleControls(view: PlayerView, ring: Int) {
     val d = view.resources.displayMetrics.density
     fun px(dp: Number) = (dp.toFloat() * d).toInt()
     val white = android.graphics.Color.WHITE
@@ -625,34 +592,19 @@ fun keepFocusWhenControlsHide(view: PlayerView, onShown: (Boolean) -> Unit = {})
 
 
 
-internal const val VOD_CONTROLS_SHOW_MS = 200
-internal const val VOD_CONTROLS_HIDE_MS = 240
-internal const val VOD_CONTROLS_AUTO_HIDE_MS = 5_000L
-private const val VOD_CONTROLS_SLIDE_DP = 44f
-
 /**
- * Movie & series PlayerView with:
- * - Single-stage smooth slide + fade reveal/hide (eliminating Media3's staged progress-bar pause)
- * - Safe mid-animation reversal when input arrives while hiding
- * - Functional `exo_next` transport button and `KEYCODE_MEDIA_NEXT` wired to series next-episode playback
- * - Focus preservation back to the player view when controls hide, and OK handling for Skip Intro / Play Next prompts.
+ * Movie & series [PlayerView]: keeps Media3's native controls, layout, animations, and D-pad focus intact,
+ * while wiring Back-to-hide, OK for Skip Intro / Play Next prompts, and a non-invasive Next Episode hook
+ * on Media3's existing `exo_next` button and `KEYCODE_MEDIA_NEXT`.
  */
-private class VodPlayerView(
+internal class VodPlayerView(
     context: android.content.Context,
     private val skip: () -> (() -> Unit)?,
 ) : PlayerView(context) {
     private var swallowUp = false
-    private var wokeOnDown = false
     private var backHid = false
-    private var vodSmoothEnabled = false
-    private var controlsTargetVisible = false
-    private var isHidingControls = false
-    private var onControlsShownChanged: ((Boolean) -> Unit)? = null
+    private var nextButtonBound = false
     private var boundPlayer: androidx.media3.common.Player? = null
-    private var touchDownX = 0f
-    private var touchDownY = 0f
-    private var touchMoved = false
-    private val touchSlopPx = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     var nextEpisodeAction: (() -> Unit)? = null
     var nextEpisodeEnabled: Boolean = false
@@ -661,117 +613,51 @@ private class VodPlayerView(
             syncNextButton()
         }
 
-    private val autoHideRunnable = Runnable {
-        if (controlsTargetVisible && shouldAutoHideControls()) {
-            hideControlsSmooth()
-        }
-    }
-
-    private val playerListener = object : androidx.media3.common.Player.Listener {
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!vodSmoothEnabled) return
-            if (isPlaying && controlsTargetVisible) {
-                scheduleAutoHide()
-            } else if (!isPlaying) {
-                removeCallbacks(autoHideRunnable)
-            }
-        }
-
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (!vodSmoothEnabled) return
-            if (playbackState == androidx.media3.common.Player.STATE_ENDED) {
-                showControlsSmooth()
-            }
-        }
-
+    private val nextButtonPlayerListener = object : androidx.media3.common.Player.Listener {
         override fun onEvents(
             player: androidx.media3.common.Player,
             events: androidx.media3.common.Player.Events,
         ) {
-            if (!vodSmoothEnabled) return
+            if (!nextButtonBound) return
             // Media3's PlayerControlView.updateNavigation() resets exo_next whenever player events fire;
-            // re-apply our series next-episode state on the next frame pass.
+            // re-apply our series next-episode enabled state without altering Media3 layout or animation.
             post { syncNextButton() }
         }
     }
 
-    fun configureVodControls(onControlsShown: (Boolean) -> Unit) {
-        vodSmoothEnabled = true
-        isFocusable = true
-        onControlsShownChanged = onControlsShown
-        setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { v ->
-            if (!isHidingControls) {
-                val visible = v == android.view.View.VISIBLE
-                controlsTargetVisible = visible
-                onControlsShown(visible)
-                if (visible) {
-                    syncNextButton()
-                    scheduleAutoHide()
-                } else {
-                    removeCallbacks(autoHideRunnable)
-                    if (!isFocused) requestFocus()
-                }
-            }
-        })
+    fun bindNextEpisodeButton() {
+        nextButtonBound = true
         findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next)?.setOnClickListener {
             if (nextEpisodeEnabled) {
-                scheduleAutoHide()
                 nextEpisodeAction?.invoke()
             }
+        }
+        boundPlayer?.let { p ->
+            p.removeListener(nextButtonPlayerListener)
+            p.addListener(nextButtonPlayerListener)
         }
         syncNextButton()
     }
 
-    fun releaseVodControls() {
-        removeCallbacks(autoHideRunnable)
-        findViewById<android.view.View>(androidx.media3.ui.R.id.exo_controller)?.animate()?.cancel()
-        boundPlayer?.removeListener(playerListener)
+    fun unbindNextEpisodeButton() {
+        nextButtonBound = false
+        boundPlayer?.removeListener(nextButtonPlayerListener)
         boundPlayer = null
         nextEpisodeAction = null
-        onControlsShownChanged = null
     }
 
     override fun setPlayer(player: androidx.media3.common.Player?) {
-        boundPlayer?.removeListener(playerListener)
+        boundPlayer?.removeListener(nextButtonPlayerListener)
         super.setPlayer(player)
         boundPlayer = player
-        if (vodSmoothEnabled && player != null) {
-            player.addListener(playerListener)
+        if (nextButtonBound && player != null) {
+            player.addListener(nextButtonPlayerListener)
             post { syncNextButton() }
         }
     }
 
-    override fun onDetachedFromWindow() {
-        removeCallbacks(autoHideRunnable)
-        findViewById<android.view.View>(androidx.media3.ui.R.id.exo_controller)?.animate()?.cancel()
-        super.onDetachedFromWindow()
-    }
-
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (!vodSmoothEnabled) return
-        if (hasWindowFocus) {
-            if (controlsTargetVisible) scheduleAutoHide()
-        } else {
-            // Keep controls visible while Media3 audio/subtitle/settings PopupWindow holds window focus.
-            removeCallbacks(autoHideRunnable)
-        }
-    }
-
-    private fun shouldAutoHideControls(): Boolean {
-        val p = player ?: return false
-        return vodSmoothEnabled && hasWindowFocus() && p.isPlaying && p.playbackState != androidx.media3.common.Player.STATE_ENDED
-    }
-
-    private fun scheduleAutoHide() {
-        removeCallbacks(autoHideRunnable)
-        if (shouldAutoHideControls()) {
-            postDelayed(autoHideRunnable, VOD_CONTROLS_AUTO_HIDE_MS)
-        }
-    }
-
     fun syncNextButton() {
-        if (!useController) return
+        if (!useController || !nextButtonBound) return
         val nextBtn = findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next) ?: return
         val enabled = nextEpisodeEnabled && nextEpisodeAction != null
         nextBtn.isEnabled = enabled
@@ -783,133 +669,15 @@ private class VodPlayerView(
         }
     }
 
-    override fun showController() {
-        if (vodSmoothEnabled) showControlsSmooth() else super.showController()
-    }
-
-    override fun hideController() {
-        if (vodSmoothEnabled) hideControlsSmooth() else super.hideController()
-    }
-
-    fun showControlsSmooth() {
-        if (!vodSmoothEnabled) {
-            super.showController()
-            return
-        }
-        removeCallbacks(autoHideRunnable)
-        val ctrl = findViewById<android.view.View>(androidx.media3.ui.R.id.exo_controller)
-        if (ctrl == null) {
-            super.showController()
-            controlsTargetVisible = true
-            onControlsShownChanged?.invoke(true)
-            scheduleAutoHide()
-            return
-        }
-        val wasHiding = isHidingControls
-        val wasVisible = isControllerFullyVisible || ctrl.visibility == android.view.View.VISIBLE
-        isHidingControls = false
-        ctrl.animate().cancel()
-        if (!wasVisible) {
-            val slidePx = VOD_CONTROLS_SLIDE_DP * resources.displayMetrics.density
-            ctrl.alpha = 0f
-            ctrl.translationY = slidePx
-            super.showController()
-        } else if (!wasHiding && controlsTargetVisible && ctrl.alpha >= 0.99f && kotlin.math.abs(ctrl.translationY) < 0.5f) {
-            syncNextButton()
-            scheduleAutoHide()
-            return
-        }
-        controlsTargetVisible = true
-        onControlsShownChanged?.invoke(true)
-        syncNextButton()
-        val remainingFraction = (1f - ctrl.alpha).coerceIn(0.25f, 1f)
-        ctrl.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration((VOD_CONTROLS_SHOW_MS * remainingFraction).toLong())
-            .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f))
-            .withEndAction {
-                ctrl.alpha = 1f
-                ctrl.translationY = 0f
-                syncNextButton()
-            }
-            .start()
-        scheduleAutoHide()
-    }
-
-    fun hideControlsSmooth() {
-        if (!vodSmoothEnabled) {
-            super.hideController()
-            return
-        }
-        removeCallbacks(autoHideRunnable)
-        val ctrl = findViewById<android.view.View>(androidx.media3.ui.R.id.exo_controller)
-        if (ctrl == null || ctrl.visibility != android.view.View.VISIBLE) {
-            isHidingControls = false
-            controlsTargetVisible = false
-            onControlsShownChanged?.invoke(false)
-            super.hideController()
-            if (!isFocused) requestFocus()
-            return
-        }
-        if (isHidingControls && !controlsTargetVisible) return
-        isHidingControls = true
-        controlsTargetVisible = false
-        onControlsShownChanged?.invoke(false)
-        ctrl.animate().cancel()
-        val slidePx = VOD_CONTROLS_SLIDE_DP * resources.displayMetrics.density
-        val remainingFraction = ctrl.alpha.coerceIn(0.25f, 1f)
-        ctrl.animate()
-            .alpha(0f)
-            .translationY(slidePx)
-            .setDuration((VOD_CONTROLS_HIDE_MS * remainingFraction).toLong())
-            .setInterpolator(android.view.animation.PathInterpolator(0.4f, 0f, 0.2f, 1f))
-            .withEndAction {
-                if (isHidingControls) {
-                    isHidingControls = false
-                    super.hideController()
-                    ctrl.alpha = 1f
-                    ctrl.translationY = 0f
-                    if (!isFocused) requestFocus()
-                }
-            }
-            .start()
-    }
-
-    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
-        if (!vodSmoothEnabled) return super.onTouchEvent(event)
-        when (event.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN -> {
-                touchDownX = event.x
-                touchDownY = event.y
-                touchMoved = false
-                return true
-            }
-            android.view.MotionEvent.ACTION_MOVE -> {
-                if (kotlin.math.hypot((event.x - touchDownX).toDouble(), (event.y - touchDownY).toDouble()) > touchSlopPx) {
-                    touchMoved = true
-                }
-                return true
-            }
-            android.view.MotionEvent.ACTION_UP -> {
-                if (!touchMoved) {
-                    if (controlsTargetVisible && !isHidingControls) hideControlsSmooth() else showControlsSmooth()
-                }
-                return true
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        // Back with the controls up hides them smoothly; the next Back leaves the video.
+        // Back with the controls up hides them; the next Back leaves the video.
         if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                backHid = useController && if (vodSmoothEnabled) controlsTargetVisible else isControllerFullyVisible
+                backHid = useController && isControllerFullyVisible
             }
             if (backHid) {
                 if (event.action == android.view.KeyEvent.ACTION_UP) {
-                    if (vodSmoothEnabled) hideControlsSmooth() else hideController()
+                    hideController()
                     backHid = false
                 }
                 return true
@@ -918,7 +686,6 @@ private class VodPlayerView(
         // Hardware/remote Next media button skips directly to the next episode when available.
         if (useController && event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT && nextEpisodeEnabled) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                if (controlsTargetVisible) scheduleAutoHide()
                 nextEpisodeAction?.invoke()
             }
             return true
@@ -929,47 +696,13 @@ private class VodPlayerView(
         if (ok && event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             swallowUp = false
             // At the end the player shows its controls by itself (focus on replay): OK still takes the Play Next / Skip Intro button.
-            if (!controlsTargetVisible || player?.playbackState == androidx.media3.common.Player.STATE_ENDED) {
+            if (!isControllerFullyVisible || player?.playbackState == androidx.media3.common.Player.STATE_ENDED) {
                 skip()?.let { it(); swallowUp = true; return true }
             }
         }
         if (ok && swallowUp) {
             if (event.action == android.view.KeyEvent.ACTION_UP) swallowUp = false
             return true
-        }
-        if (vodSmoothEnabled) {
-            val isDpad = ok ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
-            val isMediaTransport = event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
-                event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_REWIND
-            if (!controlsTargetVisible || isHidingControls) {
-                if (isDpad) {
-                    if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        wokeOnDown = true
-                        showControlsSmooth()
-                    } else if (event.action == android.view.KeyEvent.ACTION_UP) {
-                        wokeOnDown = false
-                    }
-                    return true
-                }
-                if (isMediaTransport && event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    showControlsSmooth()
-                }
-            } else {
-                if (wokeOnDown && isDpad && event.action == android.view.KeyEvent.ACTION_UP) {
-                    wokeOnDown = false
-                    return true
-                }
-                if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-                    scheduleAutoHide()
-                }
-            }
         }
         return super.dispatchKeyEvent(event)
     }
