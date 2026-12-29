@@ -129,7 +129,7 @@
     <string name="live_genre_shopping">All Shopping</string>
     <string name="live_row_move_hint">Up/Down to move · OK to drop · Back to cancel</string>
     <string name="live_save">Save</string>
-    <string name="live_tab_live">Live</string>
+    <string name="live_tab_live">TV Guide</string>
     <string name="live_tab_movies">Movies</string>
     <string name="live_tab_recordings">Recordings</string>
     <string name="live_tab_search">Search</string>

@@ -183,6 +183,11 @@ class AppContainer(context: Context) {
         )
     }
 
+    private val _startupState = kotlinx.coroutines.flow.MutableStateFlow(com.matflixtv.app.ui.StartupMaintenanceState())
+    val startupState: kotlinx.coroutines.flow.StateFlow<com.matflixtv.app.ui.StartupMaintenanceState> = _startupState
+    internal fun updateStartupState(state: com.matflixtv.app.ui.StartupMaintenanceState) { _startupState.value = state }
+    @Volatile internal var retryStartupMaintenance: (() -> Unit)? = null
+
     private val startupMaintenance = kotlinx.coroutines.CompletableDeferred<Unit>()
     internal fun markStartupMaintenanceComplete() { startupMaintenance.complete(Unit) }
     /** Suspends until one-time startup playlist sealing, duplicate recovery, and active-provider repair finish. */

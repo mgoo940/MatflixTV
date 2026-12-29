@@ -21,60 +21,167 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
 
     override fun attachBaseContext(base: android.content.Context) = super.attachBaseContext(com.matflixtv.app.ui.AppLanguage.wrap(base))
 
+    private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val startupLock = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var postMaintenanceStarted = false
+
     override fun onCreate() {
         super.onCreate()
         com.matflixtv.app.data.support.CrashReport.install(this)
         container = AppContainer(this)
-        // Once per old playlist: encrypt logins, consolidate duplicate Xtream playlists, and repair active provider before background sync.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            com.matflixtv.app.data.support.LogCollector.start(this@IptvApp)
-            try {
-                runCatching {
-                    val pkgUpdated = runCatching {
-                        val info = packageManager.getPackageInfo(packageName, 0)
-                        info.lastUpdateTime > info.firstInstallTime
-                    }.getOrDefault(false)
-                    container.settings.initializeFreshInstallRemoteButtons(
-                        hasExistingProviders = { container.db.providerDao().all().isNotEmpty() },
-                        packageWasUpdated = { pkgUpdated },
-                        currentVersionName = BuildConfig.VERSION_NAME,
-                        currentVersionCode = BuildConfig.VERSION_CODE,
-                    )
-                }.onFailure { android.util.Log.w("MatflixApp", "Fresh install remote button init failed", it) }
-                runCatching { container.settings.migratePosterSourceDefaultV132() }
-                    .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
-                runCatching { container.providerRepository.sealOldRows() }
-                    .onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
-                runCatching { container.duplicatePlaylistRecovery.runOnce() }
-                    .onFailure { android.util.Log.e("MatflixApp", "Duplicate playlist recovery failed", it) }
-                if (runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)) {
-                    runCatching { container.duplicatePlaylistRecovery.runOnce() }
-                        .onFailure { android.util.Log.e("MatflixApp", "Duplicate playlist recovery retry failed", it) }
-                }
-                runCatching { container.providerRepository.repairActiveProviderIfNeeded() }
-                    .onFailure { android.util.Log.w("MatflixApp", "Active provider repair failed", it) }
-            } finally {
-                container.markStartupMaintenanceComplete()
+        container.retryStartupMaintenance = { launchStartupMaintenance() }
+        // Start log capture independently so spawning logcat never delays startup maintenance or fresh-install defaults.
+        startupScope.launch {
+            runCatching { com.matflixtv.app.data.support.LogCollector.start(this@IptvApp) }
+                .onFailure { android.util.Log.w("MatflixApp", "Log capture startup failed", it) }
+        }
+        launchStartupMaintenance()
+    }
+
+    internal fun launchStartupMaintenance() {
+        startupScope.launch {
+            runStartupMaintenance()
+        }
+    }
+
+    private suspend fun runStartupMaintenance() {
+        if (!startupLock.tryLock()) return
+        try {
+            if (container.startupState.value.phase == com.matflixtv.app.ui.StartupMaintenancePhase.READY ||
+                container.startupState.value.phase == com.matflixtv.app.ui.StartupMaintenancePhase.OPENING
+            ) {
+                return
             }
-            val recoveryPending = runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)
-            if (recoveryPending) {
-                android.util.Log.w("MatflixApp", "Deferring background sync and rule jobs while duplicate playlist recovery journal remains pending")
-            } else {
-                container.sync.start()
-            }
-            container.search // created here, not lazily on the main thread (it registers a Room observer)
+            val pkgUpdated = runCatching {
+                val info = packageManager.getPackageInfo(packageName, 0)
+                com.matflixtv.app.ui.isPackageUpdatedSinceInstall(info.firstInstallTime, info.lastUpdateTime)
+            }.getOrDefault(false)
+
+            val snap = runCatching { container.prefs.data.first() }.getOrNull()
+            val storedVersion = snap?.get(androidx.datastore.preferences.core.stringPreferencesKey("last_installed_version"))
+            val storedVersionCode = snap?.get(androidx.datastore.preferences.core.intPreferencesKey("last_installed_version_code"))
+            val recoveryDone = snap?.get(androidx.datastore.preferences.core.booleanPreferencesKey(com.matflixtv.app.data.repo.DuplicatePlaylistRecovery.RECOVERY_COMPLETED_KEY)) == true
+            val hasStoredData = (snap?.asMap()?.isNotEmpty() == true)
+            val pendingJournalBefore = runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)
+            val isPostUpdate = com.matflixtv.app.ui.detectPostUpdateMaintenance(
+                currentVersionName = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                storedVersionName = storedVersion,
+                storedVersionCode = storedVersionCode,
+                packageUpdated = pkgUpdated,
+                hasPendingRecoveryJournal = pendingJournalBefore,
+                hasExistingData = hasStoredData,
+                recoveryDone = recoveryDone,
+            )
+
+            container.updateStartupState(
+                com.matflixtv.app.ui.StartupMaintenanceState(
+                    phase = com.matflixtv.app.ui.StartupMaintenancePhase.UPDATING_SETTINGS,
+                    isPostUpdate = isPostUpdate,
+                ),
+            )
+
+            // 1. Fresh-install Menu shortcut initialisation MUST run before any other startup DataStore writes.
             runCatching {
-                if (container.settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
-                    container.betterPosters
+                container.settings.initializeFreshInstallRemoteButtons(
+                    hasExistingProviders = { container.db.providerDao().all().isNotEmpty() },
+                    packageWasUpdated = { pkgUpdated },
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                )
+            }.onFailure { android.util.Log.w("MatflixApp", "Fresh install remote button init failed", it) }
+
+            runCatching { container.settings.migratePosterSourceDefaultV132() }
+                .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
+
+            // 2. Seal any legacy plaintext playlist rows.
+            container.updateStartupState(
+                com.matflixtv.app.ui.StartupMaintenanceState(
+                    phase = com.matflixtv.app.ui.StartupMaintenancePhase.SECURING_PLAYLISTS,
+                    isPostUpdate = isPostUpdate,
+                ),
+            )
+            runCatching { container.providerRepository.sealOldRows() }
+                .onFailure { android.util.Log.e("MatflixApp", "Sealing logins failed", it) }
+
+            // 3. Run or resume transactional duplicate playlist consolidation without ever bypassing incomplete recovery.
+            container.updateStartupState(
+                com.matflixtv.app.ui.StartupMaintenanceState(
+                    phase = com.matflixtv.app.ui.StartupMaintenancePhase.CONSOLIDATING_PLAYLISTS,
+                    isPostUpdate = isPostUpdate,
+                ),
+            )
+            var recoveryFatalError: Throwable? = null
+            try {
+                container.duplicatePlaylistRecovery.runOnce()
+                if (container.duplicatePlaylistRecovery.hasPendingJournal() && !container.duplicatePlaylistRecovery.corruptJournalDetected.value) {
+                    container.duplicatePlaylistRecovery.runOnce()
                 }
-            }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
-            // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
-            runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }
-                .onFailure { android.util.Log.e("MatflixApp", "Setting recording alarms failed", it) }
-            if (!recoveryPending) {
-                runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("MatflixApp", "Recording rules failed", it) }
-                runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("MatflixApp", "Dispatcharr recordings failed", it) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.e("MatflixApp", "Duplicate playlist recovery failed", t)
+                recoveryFatalError = t
             }
+            if (recoveryFatalError != null) {
+                val stillNeedsRecovery = runCatching {
+                    container.duplicatePlaylistRecovery.hasPendingJournal() && !container.duplicatePlaylistRecovery.corruptJournalDetected.value
+                }.getOrDefault(true)
+                if (stillNeedsRecovery) {
+                    container.updateStartupState(
+                        com.matflixtv.app.ui.StartupMaintenanceState(
+                            phase = com.matflixtv.app.ui.StartupMaintenancePhase.FAILED,
+                            isPostUpdate = isPostUpdate,
+                            errorDetail = recoveryFatalError::class.simpleName,
+                            canRetry = true,
+                        ),
+                    )
+                    return
+                }
+            }
+
+            // 4. Repair active provider reference if needed.
+            container.updateStartupState(
+                com.matflixtv.app.ui.StartupMaintenanceState(
+                    phase = com.matflixtv.app.ui.StartupMaintenancePhase.VERIFYING_PLAYLISTS,
+                    isPostUpdate = isPostUpdate,
+                ),
+            )
+            runCatching { container.providerRepository.repairActiveProviderIfNeeded() }
+                .onFailure { android.util.Log.w("MatflixApp", "Active provider repair failed", it) }
+
+            container.updateStartupState(
+                com.matflixtv.app.ui.StartupMaintenanceState(
+                    phase = com.matflixtv.app.ui.StartupMaintenancePhase.OPENING,
+                    isPostUpdate = isPostUpdate,
+                ),
+            )
+            container.markStartupMaintenanceComplete()
+
+            if (!postMaintenanceStarted) {
+                postMaintenanceStarted = true
+                val recoveryPending = runCatching { container.duplicatePlaylistRecovery.hasPendingJournal() }.getOrDefault(false)
+                if (recoveryPending) {
+                    android.util.Log.w("MatflixApp", "Deferring background sync and rule jobs while duplicate playlist recovery journal remains pending")
+                } else {
+                    container.sync.start()
+                }
+                container.search // created here, not lazily on the main thread (it registers a Room observer)
+                runCatching {
+                    if (container.settings.settings.first().posterSource == com.matflixtv.app.data.settings.PosterSource.BETTER_POSTERS_FIRST) {
+                        container.betterPosters
+                    }
+                }.onFailure { android.util.Log.w("MatflixApp", "BetterPosters warm-up failed", it) }
+                // A fresh process runs no recording: alarms are set again (boot and updates clear them) and cut-off rows closed.
+                runCatching { container.recordingScheduler.rearm { container.recordings.running.value.keys } }
+                    .onFailure { android.util.Log.e("MatflixApp", "Setting recording alarms failed", it) }
+                if (!recoveryPending) {
+                    runCatching { container.recordRules.apply() }.onFailure { android.util.Log.e("MatflixApp", "Recording rules failed", it) }
+                    runCatching { container.recordings.server?.syncAll() }.onFailure { android.util.Log.e("MatflixApp", "Dispatcharr recordings failed", it) }
+                }
+            }
+        } finally {
+            startupLock.unlock()
         }
     }
 

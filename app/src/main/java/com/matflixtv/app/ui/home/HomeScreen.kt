@@ -133,6 +133,9 @@ internal fun resolveHomeHero(
     if (focusedHero == null && initialTargetKey == HOME_GUIDE_TILE_KEY && (playingChannel == null || restoredGuideFocus)) {
         return GuideTileHero to null
     }
+    if (focusedHero is VodItem) {
+        return focusedHero to null
+    }
     val ch = (focusedHero as? ChannelEntity) ?: playingChannel
     return focusedHero to ch
 }
@@ -305,13 +308,19 @@ fun HomeScreen(
     )
 
     // What the top shows: the card highlighted, else the channel currently playing in the preview.
-    // On startup with Home Page Preview, retain the resumed channel's hero until the user intentionally navigates.
+    // On genuine cold-start with Home Page Preview, retain the starting channel's hero until the
+    // stream attaches or the user navigates — NEVER infer active playback from lastLiveChannelId
+    // after returning from a movie or TV series when no live channel is actually playing.
     var hero by remember { mutableStateOf<Any?>(null) }
+    val pendingHomePreviewId by live.homeStartupPreviewChannelId.collectAsState()
+    LaunchedEffect(previewingId, touched) {
+        if (previewingId != null || touched) live.clearHomeStartupPreview()
+    }
     val resumingHomePreview = !touched &&
-        settings.lastChannelOnStart == com.matflixtv.app.data.settings.LastChannelOnStart.HOME_PREVIEW &&
-        settings.lastLiveChannelId != null
+        pendingHomePreviewId != null &&
+        settings.lastChannelOnStart == com.matflixtv.app.data.settings.LastChannelOnStart.HOME_PREVIEW
     val playingCh = previewingChannel
-        ?: liveFocused.takeIf { resumingHomePreview && it?.id == settings.lastLiveChannelId }
+        ?: liveFocused.takeIf { resumingHomePreview && it?.id == pendingHomePreviewId }
     val (effectiveHero, heroCh) = resolveHomeHero(
         focusedHero = hero,
         playingChannel = playingCh,
@@ -378,7 +387,7 @@ fun HomeScreen(
             )
         }
         Box(Modifier.padding(start = start, top = 22.dp).offset(x = if (friend) (-14).dp else 0.dp)) { nav() } // the clock's own inset, so it lines up with the text below
-        val heroIsLive = heroCh != null && (heroCh.id == previewingId || (resumingHomePreview && heroCh.id == settings.lastLiveChannelId))
+        val heroIsLive = heroCh != null && (heroCh.id == previewingId || (resumingHomePreview && heroCh.id == pendingHomePreviewId))
         HomeHero(
             hero = effectiveHero,
             ch = heroCh,

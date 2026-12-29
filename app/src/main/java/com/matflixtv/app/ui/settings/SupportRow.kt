@@ -90,9 +90,29 @@ fun AboutRows(first: Modifier) {
     val versionInfo = remember(ctx) { readAppVersionInfo(ctx) }
     AboutBrandHeader(versionInfo)
     VersionRow(versionInfo, first)
+    if (com.matflixtv.app.data.update.isUpdaterSimulationAllowed()) {
+        TestUpdateNotificationRow(versionInfo)
+    }
     SettingsHeading(R.string.set_h_support)
     SupportInfoRow(versionInfo)
     SendLogsRow()
+}
+
+@Composable
+private fun TestUpdateNotificationRow(versionInfo: AppVersionInfo) {
+    var open by remember { mutableStateOf(false) }
+    SettingRow(
+        title = stringResource(R.string.upd_sim_row_title),
+        explanation = stringResource(R.string.upd_sim_row_expl),
+        value = stringResource(R.string.upd_sim_row_badge),
+        modifier = Modifier.testTag("aboutTestUpdateNotificationRow"),
+    ) { open = true }
+    if (open) {
+        com.matflixtv.app.data.update.UpdaterSimulationHost(
+            currentVersion = versionInfo.versionName,
+            onClose = { open = false },
+        )
+    }
 }
 
 @Composable

@@ -159,11 +159,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val tab = MutableStateFlow(Tab.LIVE)
     val form = MutableStateFlow(FormState())
     val settings: StateFlow<AppSettings> = c.settings.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    private val startupResolveError = MutableStateFlow<String?>(null)
+    val startupState: StateFlow<StartupMaintenanceState> = kotlinx.coroutines.flow.combine(
+        c.startupState,
+        startupResolveError,
+    ) { maintenance, resolveErr ->
+        if (resolveErr != null && maintenance.phase != StartupMaintenancePhase.FAILED) {
+            maintenance.copy(
+                phase = StartupMaintenancePhase.FAILED,
+                errorDetail = resolveErr,
+                canRetry = true,
+            )
+        } else {
+            maintenance
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, c.startupState.value)
+
     /** Set once at launch when the app resumes the last channel (full screen or preview); the activity hands it to LiveViewModel. */
     val startChannel = MutableStateFlow<StartChannel?>(null)
     private var hasProvider = false
     private var pendingFavouritesJob: Job? = null
     private var finishingSetup = false
+    private var startupResolveJob: Job? = null
 
     init {
         // EPG schedule follows the interval setting (re-enqueued with UPDATE when it changes).
@@ -181,30 +198,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Off: still collapse a backlog of queued runs left by 0.5.1 and older.
             EpgRefreshWorker.runNow(getApplication(), automatic = true, backlogOnly = !c.settings.settings.first().epgUpdateOnStart)
         }
-        viewModelScope.launch {
-            c.awaitStartupMaintenance()
-            c.watchNext
-            val link = homeCard.also { homeCard = null }
-            val active = c.providerRepository.activeProviderId.first()
-            hasProvider = active != null
-            // A home screen card (#67): its channel plays, whatever Last channel on start says.
-            val s = c.settings.settings.first().let { if (link == com.matflixtv.app.home.WatchNext.LIVE) it.copy(lastChannelOnStart = LastChannelOnStart.FULL_SCREEN) else it }
-            // Must belong to the active playlist: the id may be left over from one since switched or deleted.
-            val last = s.lastLiveChannelId?.let { c.db.channelDao().get(it) }?.takeIf { it.providerId == active }
-            val start = startStack(hasProvider, s, last != null)
-            if (start.last() is Screen.Player && last != null) {
-                startChannel.value = StartChannel(last, fullScreen = true, guideStartup = false)
-                stack.value = listOf(Screen.Live, Screen.Player(last.displayName(com.matflixtv.app.data.catalogue.channelStrip(c.db.providerDao().get(last.providerId)?.nameStrip, s.removeNameSymbols, s.capitaliseNames)), live = true))
-            } else {
-                if (start == listOf(Screen.Home)) tab.value = Tab.HOME else if (start == listOf(Screen.Live)) tab.value = Tab.LIVE
-                if (hasProvider && last != null && (s.lastChannelOnStart == LastChannelOnStart.PREVIEW || s.lastChannelOnStart == LastChannelOnStart.HOME_PREVIEW)) {
-                    startChannel.value = StartChannel(last, fullScreen = false, guideStartup = start.last() == Screen.Live)
+        launchInitialScreenResolution()
+    }
+
+    /** Retries startup maintenance or initial screen resolution after a transient storage failure. */
+    fun retryStartup() {
+        if (stack.value != listOf(Screen.Loading)) return
+        startupResolveError.value = null
+        c.retryStartupMaintenance?.invoke()
+        if (startupResolveJob?.isActive != true) {
+            launchInitialScreenResolution()
+        }
+    }
+
+    private fun launchInitialScreenResolution() {
+        startupResolveJob?.cancel()
+        startupResolveJob = viewModelScope.launch {
+            try {
+                c.awaitStartupMaintenance()
+                c.background.launch { runCatching { c.watchNext } }
+                val link = homeCard.also { homeCard = null }
+                val active = withContext(Dispatchers.IO) { c.providerRepository.activeProviderId.first() }
+                hasProvider = active != null
+                // A home screen card (#67): its channel plays, whatever Last channel on start says.
+                val s = withContext(Dispatchers.IO) { c.settings.settings.first() }
+                    .let { if (link == com.matflixtv.app.home.WatchNext.LIVE) it.copy(lastChannelOnStart = LastChannelOnStart.FULL_SCREEN) else it }
+                // Must belong to the active playlist: the id may be left over from one since switched or deleted.
+                val last = withContext(Dispatchers.IO) {
+                    s.lastLiveChannelId?.let { c.db.channelDao().get(it) }?.takeIf { it.providerId == active }
                 }
-                stack.value = start
+                val start = startStack(hasProvider, s, last != null)
+                if (start.last() is Screen.Player && last != null) {
+                    val nameStrip = withContext(Dispatchers.IO) { c.db.providerDao().get(last.providerId)?.nameStrip }
+                    startChannel.value = StartChannel(last, fullScreen = true, guideStartup = false)
+                    stack.value = listOf(Screen.Live, Screen.Player(last.displayName(com.matflixtv.app.data.catalogue.channelStrip(nameStrip, s.removeNameSymbols, s.capitaliseNames)), live = true))
+                } else {
+                    if (start == listOf(Screen.Home)) tab.value = Tab.HOME else if (start == listOf(Screen.Live)) tab.value = Tab.LIVE
+                    if (hasProvider && last != null && (s.lastChannelOnStart == LastChannelOnStart.PREVIEW || s.lastChannelOnStart == LastChannelOnStart.HOME_PREVIEW)) {
+                        startChannel.value = StartChannel(last, fullScreen = false, guideStartup = start.last() == Screen.Live)
+                    }
+                    stack.value = start
+                }
+                c.updateStartupState(c.startupState.value.copy(phase = StartupMaintenancePhase.READY))
+                val (kind, id) = com.matflixtv.app.home.WatchNext.vodTarget(link) ?: return@launch
+                val item = withContext(Dispatchers.IO) {
+                    if (kind == Kind.MOVIE) c.db.movieDao().byIds(listOf(id)).firstOrNull()?.item()
+                    else c.db.seriesDao().byIds(listOf(id)).firstOrNull()?.item()
+                }
+                if (item != null && hasProvider) { tab.value = if (kind == Kind.MOVIE) Tab.MOVIES else Tab.SERIES; stack.value = listOf(Screen.Vod, Screen.Detail(item)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                runCatching { android.util.Log.e("AppViewModel", "Initial startup screen resolution failed", t) }
+                startupResolveError.value = t::class.simpleName ?: "StartupError"
             }
-            val (kind, id) = com.matflixtv.app.home.WatchNext.vodTarget(link) ?: return@launch
-            val item = (if (kind == Kind.MOVIE) c.db.movieDao().byIds(listOf(id)).firstOrNull()?.item() else c.db.seriesDao().byIds(listOf(id)).firstOrNull()?.item())
-            if (item != null && hasProvider) { tab.value = if (kind == Kind.MOVIE) Tab.MOVIES else Tab.SERIES; stack.value = listOf(Screen.Vod, Screen.Detail(item)) }
         }
     }
 

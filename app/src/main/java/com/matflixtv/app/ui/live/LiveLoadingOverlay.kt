@@ -446,3 +446,132 @@ private fun VpnShieldIcon(
         )
     }
 }
+
+/**
+ * Shared non-focusable user-friendly error overlay for live TV preview windows (Home & TV Guide)
+ * and fullscreen live playback. Renders over an opaque dark surface so frozen frames from a
+ * previously playing channel never remain visible underneath.
+ */
+@Composable
+internal fun LiveErrorOverlay(
+    error: com.matflixtv.app.player.LivePlaybackError,
+    channelLabel: String?,
+    compactForPreview: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val titleText = when (error.category) {
+        com.matflixtv.app.player.LiveErrorCategory.CHANNEL_OFFLINE -> stringResource(R.string.live_error_offline_title)
+        com.matflixtv.app.player.LiveErrorCategory.AUTH_OR_SUBSCRIPTION -> stringResource(R.string.live_error_auth_title)
+        com.matflixtv.app.player.LiveErrorCategory.NETWORK_CONNECTION -> stringResource(R.string.live_error_network_title)
+        com.matflixtv.app.player.LiveErrorCategory.FORMAT_OR_DECODER -> stringResource(R.string.live_error_format_title)
+        com.matflixtv.app.player.LiveErrorCategory.DRM -> stringResource(R.string.live_error_drm_title)
+        com.matflixtv.app.player.LiveErrorCategory.GENERIC -> stringResource(R.string.live_error_generic_title)
+    }
+    val bodyText = error.customMessage ?: when (error.category) {
+        com.matflixtv.app.player.LiveErrorCategory.CHANNEL_OFFLINE -> stringResource(R.string.live_error_offline_body)
+        com.matflixtv.app.player.LiveErrorCategory.AUTH_OR_SUBSCRIPTION -> stringResource(R.string.live_error_auth_body)
+        com.matflixtv.app.player.LiveErrorCategory.NETWORK_CONNECTION -> stringResource(R.string.live_error_network_body)
+        com.matflixtv.app.player.LiveErrorCategory.FORMAT_OR_DECODER -> stringResource(R.string.live_error_format_body)
+        com.matflixtv.app.player.LiveErrorCategory.DRM -> stringResource(R.string.live_error_drm_body)
+        com.matflixtv.app.player.LiveErrorCategory.GENERIC -> stringResource(R.string.live_error_generic_body)
+    }
+    val showSupportHint = error.category != com.matflixtv.app.player.LiveErrorCategory.NETWORK_CONNECTION
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0E17)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(if (compactForPreview) 6.dp else 10.dp),
+            modifier = Modifier
+                .padding(horizontal = if (compactForPreview) 16.dp else 32.dp, vertical = if (compactForPreview) 10.dp else 16.dp)
+                .widthIn(max = if (compactForPreview) 400.dp else 480.dp)
+                .background(Color(0xE60D111A), RoundedCornerShape(if (compactForPreview) 12.dp else 16.dp))
+                .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(if (compactForPreview) 12.dp else 16.dp))
+                .padding(
+                    horizontal = if (compactForPreview) 18.dp else 28.dp,
+                    vertical = if (compactForPreview) 14.dp else 22.dp,
+                ),
+        ) {
+            SignalAlertIcon(size = if (compactForPreview) 22.dp else 30.dp)
+            if (!channelLabel.isNullOrBlank()) {
+                Text(
+                    text = channelLabel,
+                    fontSize = if (compactForPreview) 11.sp else 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xB3FFFFFF),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = titleText,
+                fontSize = if (compactForPreview) 14.sp else 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = bodyText,
+                fontSize = if (compactForPreview) 11.5.sp else 14.sp,
+                lineHeight = if (compactForPreview) 16.sp else 20.sp,
+                color = Color(0xE0FFFFFF),
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (showSupportHint) {
+                Text(
+                    text = stringResource(R.string.live_error_support_hint),
+                    fontSize = if (compactForPreview) 10.5.sp else 12.5.sp,
+                    lineHeight = if (compactForPreview) 14.sp else 18.sp,
+                    color = Color(0x99FFFFFF),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Clean vector alert triangle drawn on Canvas matching [VpnShieldIcon] with zero extra dependencies. */
+@Composable
+private fun SignalAlertIcon(
+    size: Dp,
+    tint: Color = Color(0xFFFBBF24),
+) {
+    Canvas(modifier = Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val strokeWidth = (w * 0.095f).coerceAtLeast(1.8f)
+        val triangle = Path().apply {
+            moveTo(w * 0.50f, h * 0.10f)
+            lineTo(w * 0.90f, h * 0.86f)
+            lineTo(w * 0.10f, h * 0.86f)
+            close()
+        }
+        drawPath(
+            path = triangle,
+            color = tint,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        drawLine(
+            color = tint,
+            start = androidx.compose.ui.geometry.Offset(w * 0.50f, h * 0.38f),
+            end = androidx.compose.ui.geometry.Offset(w * 0.50f, h * 0.60f),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(
+            color = tint,
+            radius = (strokeWidth * 0.65f).coerceAtLeast(1.5f),
+            center = androidx.compose.ui.geometry.Offset(w * 0.50f, h * 0.73f),
+        )
+    }
+}

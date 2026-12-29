@@ -242,10 +242,15 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         val providersExist = runCatching { hasExistingProviders() }.getOrDefault(false)
         val upgraded = runCatching { packageWasUpdated() }.getOrDefault(false)
         var applied = false
+        var skipReason: String? = null
         prefs.edit { p ->
-            if (p[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] == true) return@edit
+            if (p[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] == true) {
+                skipReason = "already_initialized"
+                return@edit
+            }
             val hasStoredRemoteButtons = p.contains(remoteButtons)
-            val hasNonStartupPrefs = p.asMap().keys.any { it.name !in FRESH_INSTALL_IGNORABLE_KEYS }
+            val nonStartupKeys = p.asMap().keys.map { it.name }.filter { it !in FRESH_INSTALL_IGNORABLE_KEYS }
+            val hasNonStartupPrefs = nonStartupKeys.isNotEmpty()
             val storedVersion = p[KEY_UPDATER_LAST_INSTALLED_VERSION]
             val storedVersionCode = p[KEY_UPDATER_LAST_INSTALLED_VERSION_CODE]
             val hasEarlierVersionStamp = (storedVersion != null && currentVersionName != null && storedVersion != currentVersionName) ||
@@ -258,8 +263,23 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             if (isFreshInstall) {
                 p[remoteButtons] = DEFAULT_FRESH_REMOTE_BUTTONS
                 applied = true
+            } else {
+                skipReason = listOfNotNull(
+                    "storedRemoteButtons".takeIf { hasStoredRemoteButtons },
+                    "existingPrefs(${nonStartupKeys.size})".takeIf { hasNonStartupPrefs },
+                    "existingProviders".takeIf { providersExist },
+                    "packageUpdated".takeIf { upgraded },
+                    "earlierVersion".takeIf { hasEarlierVersionStamp },
+                ).joinToString(",")
             }
             p[KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT] = true
+        }
+        runCatching {
+            if (applied) {
+                android.util.Log.i("SettingsRepository", "Initialised fresh-install remote button default: $DEFAULT_FRESH_REMOTE_BUTTONS")
+            } else if (skipReason != "already_initialized") {
+                android.util.Log.i("SettingsRepository", "Preserved existing remote buttons (skipped fresh default: $skipReason)")
+            }
         }
         return applied
     }

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Startup & post-update maintenance screen -->
+    <string name="startup_loading_title">Matflix TV</string>
+    <string name="startup_loading_subtitle">Loading your library…</string>
+    <string name="startup_updating_title">Updating Matflix TV</string>
+    <string name="startup_updating_message">Please wait while we prepare your playlists and settings.</string>
+    <string name="startup_stage_settings">Preparing settings…</string>
+    <string name="startup_stage_securing">Securing playlists…</string>
+    <string name="startup_stage_consolidating">Consolidating playlists and settings…</string>
+    <string name="startup_stage_verifying">Verifying active playlist…</string>
+    <string name="startup_stage_opening">Opening Matflix TV…</string>
+    <string name="startup_error_title">Unable to finish starting Matflix TV</string>
+    <string name="startup_error_message">A temporary storage error interrupted startup maintenance. Your playlists and settings have not been discarded. Select Retry to continue.</string>
+    <string name="startup_retry_button">Retry</string>
+
+    <!-- Stremio connection info & add-ons management -->
+    <string name="stremio_manage_addons">Manage Installed Add-ons</string>
+    <string name="stremio_manage_addons_expl">View installed add-ons, capabilities and health status, or test individual add-ons.</string>
+    <string name="stremio_addons_page_title">Installed Add-ons</string>
+    <string name="stremio_addons_page_subtitle">%1$s · %2$d add-on(s)</string>
+    <string name="stremio_addons_back">Back</string>
+    <string name="stremio_account_actions_heading">Account &amp; Sources</string>
+    <string name="stremio_test_idle_hint">Select Test Connection to verify your Stremio session.</string>
+
+    <!-- User-friendly live TV error overlays -->
+    <string name="live_error_offline_title">Channel temporarily unavailable</string>
+    <string name="live_error_offline_body">This channel may currently be offline. Please try again later.</string>
+    <string name="live_error_support_hint">If the issue persists, please contact Matflix TV Support.</string>
+    <string name="live_error_auth_title">Unable to authorise channel</string>
+    <string name="live_error_auth_body">Your playlist or subscription could not be verified for this channel.</string>
+    <string name="live_error_network_title">Connection unavailable</string>
+    <string name="live_error_network_body">Check your internet connection or VPN settings. Matflix TV will keep trying automatically.</string>
+    <string name="live_error_format_title">Channel stream could not be decoded</string>
+    <string name="live_error_format_body">This broadcast format is not supported on this device right now.</string>
+    <string name="live_error_drm_title">Protected channel unavailable</string>
+    <string name="live_error_drm_body">Unable to obtain playback rights for this channel.</string>
+    <string name="live_error_generic_title">Unable to play channel</string>
+    <string name="live_error_generic_body">This channel could not be started right now. Please try again later.</string>
+
+    <!-- Test-only application updater simulation (debug & TVTest builds only) -->
+    <string name="upd_sim_row_title">Test Update Notification</string>
+    <string name="upd_sim_row_expl">Test-only simulation of the in-app updater dialog and progress flow (no download or install).</string>
+    <string name="upd_sim_row_badge">Test</string>
+    <string name="upd_sim_menu_title">Test Update Notification (Simulation)</string>
+    <string name="upd_sim_menu_subtitle">TEST SIMULATION — NOT A REAL UPDATE. Choose an updater scenario to inspect without network requests, APK installation or state changes.</string>
+    <string name="upd_sim_scenario_full">Full Update Flow (1.4.0)</string>
+    <string name="upd_sim_scenario_permission">Install Permission Required Flow</string>
+    <string name="upd_sim_scenario_download_error">Download Error &amp; Retry Flow</string>
+    <string name="upd_sim_scenario_install_error">Installation Error Flow</string>
+    <string name="upd_sim_complete_title">Simulated Install Handover Complete</string>
+    <string name="upd_sim_complete_body">[TEST SIMULATION — NOT A REAL UPDATE] The simulated installer handover completed safely. No APK was downloaded or installed and no app state was changed.</string>
+</resources>

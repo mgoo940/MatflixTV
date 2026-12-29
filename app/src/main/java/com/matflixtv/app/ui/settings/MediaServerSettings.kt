@@ -680,40 +680,109 @@ fun MediaServerRows(vm: SettingsViewModel, first: Modifier, openers: Map<Provide
 @Composable
 fun MediaServerPage(vm: SettingsViewModel, type: ProviderType, modifier: Modifier, first: FocusRequester, focusFirst: Boolean,
                     openers: MutableMap<Long, FocusRequester>, onOpen: (Long) -> Unit, onClose: () -> Unit) {
-    androidx.activity.compose.BackHandler(onBack = onClose)
     val providers by vm.providers.collectAsState()
+    val matching = remember(providers, type) { providers.filter { it.type == type } }
+    var manageAddonsProviderId by remember(type) { mutableStateOf<Long?>(null) }
+    var restoreManageAddonsFocus by remember(type) { mutableStateOf(false) }
+    val manageAddonsFocus = remember { FocusRequester() }
+    val flowFocus = remember { FocusRequester() }
+
+    val managedProvider = manageAddonsProviderId?.let { id -> matching.firstOrNull { it.id == id } }
+    if (type == ProviderType.STREMIO && managedProvider != null) {
+        StremioAddonsManagementPage(
+            vm = vm,
+            provider = managedProvider,
+            modifier = modifier,
+            onClose = {
+                manageAddonsProviderId = null
+                restoreManageAddonsFocus = true
+            },
+        )
+        return
+    }
+
+    androidx.activity.compose.BackHandler(onBack = onClose)
     val flow = when (type) { ProviderType.PLEX -> vm.plex; ProviderType.JELLYFIN -> vm.jellyfin; ProviderType.EMBY -> vm.emby; ProviderType.SMB -> vm.smb; else -> vm.stremio }
     val step by flow.step.collectAsState()
-    androidx.compose.runtime.LaunchedEffect(type) { if (focusFirst) { withFrameNanos { }; runCatching { first.requestFocus() } } }
+    androidx.compose.runtime.LaunchedEffect(restoreManageAddonsFocus) {
+        if (restoreManageAddonsFocus) {
+            restoreManageAddonsFocus = false
+            repeat(4) {
+                withFrameNanos { }
+                if (runCatching { manageAddonsFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+            }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(type) { if (focusFirst && !restoreManageAddonsFocus) { withFrameNanos { }; runCatching { first.requestFocus() } } }
     val isLibraries = step is ServerStep.Libraries
+    val activeStremioStep = type == ProviderType.STREMIO && step != null && step !is ServerStep.Done && step !is ServerStep.Failed
+    val prioritiseStremioInfo = type == ProviderType.STREMIO && matching.isNotEmpty() && !activeStremioStep
     val containerMod = if (isLibraries) modifier.fillMaxHeight() else modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
     Column(containerMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        androidx.tv.material3.Text(type.serverName(), fontSize = 20.sp, color = Color.White, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp))
-        ServerFlowRows(
-            flow = flow,
-            top = first,
-            addTitle = stringResource(type.addRes()),
-            addExpl = stringResource(type.addExplRes()),
-            modifier = if (isLibraries) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
-        )
-        if (type == ProviderType.STREMIO && step == null && providers.none { it.url == STREMIO_ADDONS_URL })
-            SettingRow(stringResource(R.string.set_b_stremio_addon_add), stringResource(R.string.set_b_stremio_addon_add_expl), null) { runCatching { first.requestFocus() }; vm.stremio.startAddons() }
-        if (type == ProviderType.STREMIO && step == null) androidx.tv.material3.Text(stringResource(R.string.set_b_stremio_limit), fontSize = 12.sp,
-            color = com.matflixtv.app.ui.theme.LocalTheme.current.colors.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp))
-        if (step == null || step is ServerStep.Done || step is ServerStep.Failed) {
-            val matching = providers.filter { it.type == type }
-            if (type == ProviderType.STREMIO) {
-                StremioSettingsPanel(
-                    vm = vm,
-                    stremioProviders = matching,
-                    onReconnect = { providerId ->
-                        runCatching { first.requestFocus() }
-                        vm.stremio.startReconnect(providerId)
-                    },
-                )
+        androidx.tv.material3.Text(type.serverName(), fontSize = 20.sp, color = Color.White, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
+        if (prioritiseStremioInfo) {
+            StremioSettingsPanel(
+                vm = vm,
+                stremioProviders = matching,
+                onReconnect = { providerId ->
+                    runCatching { flowFocus.requestFocus() }
+                    vm.stremio.startReconnect(providerId)
+                },
+                onManageAddons = { providerId -> manageAddonsProviderId = providerId },
+                primaryActionFocus = first,
+                manageAddonsFocus = manageAddonsFocus,
+            )
+            SettingsHeading(R.string.stremio_account_actions_heading)
+            ServerFlowRows(
+                flow = flow,
+                top = flowFocus,
+                addTitle = stringResource(type.addRes()),
+                addExpl = stringResource(type.addExplRes()),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (step == null && providers.none { it.url == STREMIO_ADDONS_URL }) {
+                SettingRow(stringResource(R.string.set_b_stremio_addon_add), stringResource(R.string.set_b_stremio_addon_add_expl), null) {
+                    runCatching { flowFocus.requestFocus() }
+                    vm.stremio.startAddons()
+                }
             }
             matching.forEach { p ->
                 SettingRow(p.name, updatedLabel(p.lastSync), "›", Modifier.focusRequester(openers.getOrPut(p.id) { FocusRequester() })) { onOpen(p.id) }
+            }
+            if (step == null) androidx.tv.material3.Text(
+                stringResource(R.string.set_b_stremio_limit),
+                fontSize = 12.sp,
+                color = com.matflixtv.app.ui.theme.LocalTheme.current.colors.muted,
+                modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 12.dp),
+            )
+        } else {
+            ServerFlowRows(
+                flow = flow,
+                top = first,
+                addTitle = stringResource(type.addRes()),
+                addExpl = stringResource(type.addExplRes()),
+                modifier = if (isLibraries) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth(),
+            )
+            if (type == ProviderType.STREMIO && step == null && providers.none { it.url == STREMIO_ADDONS_URL })
+                SettingRow(stringResource(R.string.set_b_stremio_addon_add), stringResource(R.string.set_b_stremio_addon_add_expl), null) { runCatching { first.requestFocus() }; vm.stremio.startAddons() }
+            if (type == ProviderType.STREMIO && step == null) androidx.tv.material3.Text(stringResource(R.string.set_b_stremio_limit), fontSize = 12.sp,
+                color = com.matflixtv.app.ui.theme.LocalTheme.current.colors.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp))
+            if (step == null || step is ServerStep.Done || step is ServerStep.Failed) {
+                if (type == ProviderType.STREMIO) {
+                    StremioSettingsPanel(
+                        vm = vm,
+                        stremioProviders = matching,
+                        onReconnect = { providerId ->
+                            runCatching { first.requestFocus() }
+                            vm.stremio.startReconnect(providerId)
+                        },
+                        onManageAddons = { providerId -> manageAddonsProviderId = providerId },
+                        manageAddonsFocus = manageAddonsFocus,
+                    )
+                }
+                matching.forEach { p ->
+                    SettingRow(p.name, updatedLabel(p.lastSync), "›", Modifier.focusRequester(openers.getOrPut(p.id) { FocusRequester() })) { onOpen(p.id) }
+                }
             }
         }
     }

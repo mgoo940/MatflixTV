@@ -138,6 +138,10 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
     val colors = LocalTheme.current.colors
     Box(modifier.size(530.dp, 300.dp).onGloballyPositioned { origin = it.positionInRoot() }) {
         val holdForFullScreen = LocalHoldPreview.current
+        val loadState by vm.player.previewLoadState.collectAsState()
+        val previewChannel by vm.previewingChannel.collectAsState()
+        val previewPlayingUrl by vm.player.playingUrl.collectAsState()
+        val liveError = loadState.liveError.takeIf { visible && !holdForFullScreen && loadState.failed }
         // SurfaceView (PlayerView default): video goes to a hardware overlay, so playing it doesn't redraw the UI.
         if (visible && !holdForFullScreen) {
             val radio = vm.player.formats.collectAsState().value.radio
@@ -148,8 +152,8 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT // the video surface isn't clipped to the box: zoom would spill a 4:3 picture outside it
                     vm.player.attach(this)
                 } },
-                // See-through, so the last picture stays up during a channel change; black on radio, or a TV channel's last picture stays under its sound.
-                update = { it.setShutterBackgroundColor(if (radio) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT) },
+                // See-through, so the last picture stays up during a channel change; black on radio or terminal error so a previous channel's frame never stays frozen.
+                update = { it.setShutterBackgroundColor(if (radio || loadState.failed) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT) },
                 onRelease = { vm.player.detach(it) },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -157,24 +161,30 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
         // Two-stage live preview loading indicator: preserves seamless switching for 0–3 s, shows the
         // loading overlay at 3–10 s, and expands with slow-connection / VPN guidance at 10 s+ until
         // playback starts or resumes (sharing elapsed time with fullscreen live playback).
-        val loadState by vm.player.previewLoadState.collectAsState()
-        val previewChannel by vm.previewingChannel.collectAsState()
-        val previewPlayingUrl by vm.player.playingUrl.collectAsState()
         val previewLoadingStage = rememberLiveLoadingStage(
             state = loadState,
             isFullscreen = false,
             visible = visible,
             heldForFullScreen = holdForFullScreen,
             previewingUrl = previewPlayingUrl,
+            hasTerminalError = liveError != null,
         )
-        if (previewLoadingStage != LiveLoadingStage.NONE) {
+        if (liveError != null || previewLoadingStage != LiveLoadingStage.NONE) {
             val strip by vm.strip.collectAsState()
             val channelLabel = previewChannel?.let { com.matflixtv.app.data.catalogue.displayName(it.name, it.customName, strip) }
-            LiveLoadingOverlay(
-                stage = previewLoadingStage,
-                channelLabel = channelLabel,
-                compactForPreview = true,
-            )
+            if (liveError != null) {
+                LiveErrorOverlay(
+                    error = liveError,
+                    channelLabel = channelLabel,
+                    compactForPreview = true,
+                )
+            } else {
+                LiveLoadingOverlay(
+                    stage = previewLoadingStage,
+                    channelLabel = channelLabel,
+                    compactForPreview = true,
+                )
+            }
         }
         // Fade the picture into the background (mockup: left and bottom edges) by drawing the matching patch of
         // background over it with a transparency gradient. Static, so it's rasterised once.
@@ -211,8 +221,8 @@ fun Preview(vm: LiveViewModel, visible: Boolean, screen: Size, modifier: Modifie
             }
             onDrawBehind { drawImage(left); drawImage(bottom) }
         })
-        // Not over catch-up (#140: it keeps playing here after Back).
-        if (previewChannel != null && vm.settings.collectAsState().value.showLiveBadge) Row(
+        // Not over catch-up (#140: it keeps playing here after Back) and not while the channel is offline.
+        if (previewChannel != null && liveError == null && vm.settings.collectAsState().value.showLiveBadge) Row(
             Modifier.align(Alignment.TopEnd).padding(top = liveTop, end = liveEnd).clip(RoundedCornerShape(10.dp)) // below the line under the clock: playlist name, ping (it sat over it)
                 .background(Color(0x59000000)).padding(horizontal = 7.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,

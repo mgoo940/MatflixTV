@@ -310,6 +310,15 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         previewingChannel.value?.id == ch.id && player.canTransferLiveSessionWithoutReload(previewedUrl.value)
     /** Pending startup channel while guide preview initialises, so transient row-0 focus cannot override it. */
     val startupChannelId = MutableStateFlow<Long?>(null)
+    /**
+     * One-time pending channel ID while a genuine cold-start / return-from-away Home Page Preview
+     * is starting up. Cleared as soon as playback starts, user navigates, or VOD/trailer playback stops live TV.
+     */
+    val homeStartupPreviewChannelId = MutableStateFlow<Long?>(null)
+
+    fun clearHomeStartupPreview() {
+        homeStartupPreviewChannelId.value = null
+    }
 
     var guidePos: GuidePos? = null
     /** Celestial Retro: the guide is open (else its category menu shows). Kept here so full screen and back returns to it. */
@@ -1203,6 +1212,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** Launch on the last channel (full screen, TV guide preview, or Home preview): select its category and focus it. */
     fun startOn(ch: ChannelEntity, fullScreen: Boolean = true, guideStartup: Boolean = false) {
         if (guideStartup) startupChannelId.value = ch.id else startupChannelId.value = null
+        homeStartupPreviewChannelId.value = if (!fullScreen && !guideStartup) ch.id else null
         focused.value = ch
         viewModelScope.launch {
             // Read before preview/watched save this channel's list over it.

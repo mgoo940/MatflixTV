@@ -2,7 +2,7 @@
 <resources>
     <!-- Navigation labels (XMB, Xcube) -->
     <string name="vod_nav_search">Search</string>
-    <string name="vod_nav_live">Live TV</string>
+    <string name="vod_nav_live">TV Guide</string>
     <string name="vod_nav_movies">Movies</string>
     <string name="vod_nav_series">Series</string>
     <string name="vod_nav_recordings">Recordings</string>
@@ -23,7 +23,7 @@
 
     <!-- Xcube -->
     <string name="vod_xcube_blade_search">search</string>
-    <string name="vod_xcube_blade_live">live tv</string>
+    <string name="vod_xcube_blade_live">tv guide</string>
     <string name="vod_xcube_blade_movies">movies</string>
     <string name="vod_xcube_blade_series">series</string>
     <string name="vod_xcube_blade_recordings">recordings</string>

@@ -66,6 +66,7 @@ data class PreviewLoadState(
     val startedAtMs: Long = 0L,
     val buffering: Boolean = false,
     val paused: Boolean = false,
+    val liveError: LivePlaybackError? = null,
 )
 
 /** Redacted runtime diagnostics snapshot for the shared player (never contains URLs or credentials). */
@@ -345,13 +346,16 @@ class PlayerManager(private val context: Context) {
                     if (cur.active && cur.generation == loadGen) {
                         when (state) {
                             Player.STATE_BUFFERING -> if (player.playWhenReady && !cur.isRadio) {
-                                val startMs = if (cur.startedAtMs > 0L) cur.startedAtMs else monotonicClockMs()
-                                _previewLoadState.value = cur.copy(
-                                    buffering = true,
-                                    paused = false,
-                                    failed = false,
-                                    startedAtMs = startMs,
-                                )
+                                if (!waiting) {
+                                    val startMs = if (cur.startedAtMs > 0L) cur.startedAtMs else monotonicClockMs()
+                                    _previewLoadState.value = cur.copy(
+                                        buffering = true,
+                                        paused = false,
+                                        failed = false,
+                                        liveError = null,
+                                        startedAtMs = startMs,
+                                    )
+                                }
                             } else if (!player.playWhenReady && (cur.buffering || cur.startedAtMs != 0L || !cur.paused)) {
                                 _previewLoadState.value = cur.copy(buffering = false, paused = true, startedAtMs = 0L)
                             }
@@ -360,6 +364,7 @@ class PlayerManager(private val context: Context) {
                                 _previewLoadState.value = cur.copy(
                                     buffering = false,
                                     failed = false,
+                                    liveError = null,
                                     paused = !player.playWhenReady,
                                     startedAtMs = if (clearStart) 0L else cur.startedAtMs,
                                 )
@@ -424,6 +429,7 @@ class PlayerManager(private val context: Context) {
                     _previewLoadState.value = cur.copy(
                         firstFrameRendered = true,
                         failed = false,
+                        liveError = null,
                         buffering = stillBuffering,
                         paused = !player.playWhenReady,
                         startedAtMs = if (stillBuffering) cur.startedAtMs else 0L,
@@ -556,9 +562,25 @@ class PlayerManager(private val context: Context) {
         // #234: a dead source won't come back on a retry; a merged channel moves on at once.
         if (causes.any { it is RepeatingStreamException } && giveUp?.invoke() == true) { retries = 0; return }
         if (!scheduleRetry() && giveUp?.invoke() != true && !waitForConnection(error)) {
-            val cur = _previewLoadState.value
-            if (cur.active && cur.generation == loadGen) {
-                _previewLoadState.value = cur.copy(failed = true, buffering = false, startedAtMs = 0L)
+            if (!vod) {
+                val classified = classifyLivePlaybackError(error)
+                Log.w(TAG, "live playback failed category=${classified.category} code=${classified.technicalCode} http=${classified.httpStatusCode ?: "-"} ${tail(url)}")
+                val cur = _previewLoadState.value
+                if (cur.generation == loadGen) {
+                    _previewLoadState.value = cur.copy(
+                        failed = true,
+                        buffering = false,
+                        startedAtMs = 0L,
+                        liveError = classified,
+                    )
+                }
+                player.stop()
+                player.clearMediaItems()
+            } else {
+                val cur = _previewLoadState.value
+                if (cur.active && cur.generation == loadGen) {
+                    _previewLoadState.value = cur.copy(failed = true, buffering = false, startedAtMs = 0L)
+                }
             }
             _errors.tryEmit(error)
         }
@@ -585,7 +607,21 @@ class PlayerManager(private val context: Context) {
     private fun waitForConnection(error: PlaybackException): Boolean {
         if (vod || generateSequence<Throwable>(error) { it.cause }.none { it is java.net.UnknownHostException || it is java.net.ConnectException ||
                 it is java.net.NoRouteToHostException || it is java.net.SocketTimeoutException }) return false
-        if (!waiting) { waiting = true; Log.i(TAG, "no connection, trying again every ${WAIT_MS / 1000} s ${tail(url)}"); _errors.tryEmit(error) }
+        if (!waiting) {
+            waiting = true
+            val classified = classifyLivePlaybackError(error)
+            Log.i(TAG, "no connection (category=${classified.category}, code=${classified.technicalCode}), trying again every ${WAIT_MS / 1000} s ${tail(url)}")
+            val cur = _previewLoadState.value
+            if (cur.generation == loadGen) {
+                _previewLoadState.value = cur.copy(
+                    failed = true,
+                    buffering = false,
+                    startedAtMs = 0L,
+                    liveError = classified,
+                )
+            }
+            _errors.tryEmit(error)
+        }
         handler.postDelayed(retry, WAIT_MS)
         return true
     }
@@ -1761,12 +1797,20 @@ class PlayerManager(private val context: Context) {
 
     /** Ends the start of the current stream with [message] shown to the user (see [StreamProblem]). */
     private fun fail(message: String, cause: Throwable?, code: Int) {
+        val err = PlaybackException(message, StreamProblem(message, cause), code)
+        val classified = if (!vod) classifyLivePlaybackError(err) else null
         url = null
-        _previewLoadState.value = PreviewLoadState(generation = loadGen, url = null, active = false, failed = true)
+        _previewLoadState.value = PreviewLoadState(
+            generation = loadGen,
+            url = null,
+            active = false,
+            failed = true,
+            liveError = classified,
+        )
         resetCatchUpSession(clearConfig = true)
         closeShift()
         player.stop(); player.clearMediaItems()
-        _errors.tryEmit(PlaybackException(message, StreamProblem(message, cause), code))
+        _errors.tryEmit(err)
     }
 
     private fun mediaItem(uri: String, spec: DrmSpec?, asHls: Boolean = false): MediaItem = MediaItem.Builder().setUri(uri).apply {
@@ -1966,6 +2010,27 @@ class PlayerManager(private val context: Context) {
         applyDecoder()
     }
 
+    /**
+     * Stops playback and explicitly detaches video surfaces and [MovableSurface] so Fire TV and
+     * low-RAM Android TV hardware video decoders are completely freed before launching the embedded
+     * WebView trailer player. Subsequent live/VOD attach calls recreate the surface automatically.
+     */
+    fun releaseVideoResourcesForExternalPlayer() {
+        stop()
+        runCatching { player.clearVideoSurface() }
+        moving?.let { m ->
+            runCatching { m.release() }
+            moving = null
+        }
+        view?.let { attached ->
+            runCatching { attached.player = null }
+            attached.keepScreenOn = false
+            view = null
+        }
+        detachSurfaceLayoutListener()
+        Log.i(TAG, "released video surface and decoder resources for embedded trailer playback")
+    }
+
     private companion object {
         /** Conservative orphan age (10 min with zero writes to dir or child segments) before deleting unowned timeshift dirs. */
         const val STALE_TIMESHIFT_DIR_AGE_MS = 10 * 60_000L
@@ -2051,10 +2116,17 @@ class StallClock(private val startMs: Long, private val playingMs: Long) {
 /** A start failure with a message meant for the user (bad DRM data, a portal link that couldn't be fetched). */
 class StreamProblem(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/** The text the player shows for [e]. */
-fun playErrorText(context: Context, e: PlaybackException): String = (e.cause as? StreamProblem)?.message ?: when (e.errorCode) {
-    in 6000..6999 -> context.getString(R.string.live_err_drm, e.errorCodeName)
-    else -> if (generateSequence<Throwable>(e) { it.cause }.any { it is NotTsException }) context.getString(R.string.live_err_no_video) else e.errorCodeName
+/** The user-friendly text the player shows for [e] without exposing raw technical ExoPlayer codes. */
+fun playErrorText(context: Context, e: PlaybackException): String {
+    val classified = classifyLivePlaybackError(e)
+    return classified.customMessage ?: when (classified.category) {
+        LiveErrorCategory.CHANNEL_OFFLINE -> context.getString(R.string.live_error_offline_title)
+        LiveErrorCategory.AUTH_OR_SUBSCRIPTION -> context.getString(R.string.live_error_auth_title)
+        LiveErrorCategory.NETWORK_CONNECTION -> context.getString(R.string.live_error_network_title)
+        LiveErrorCategory.FORMAT_OR_DECODER -> context.getString(R.string.live_error_format_title)
+        LiveErrorCategory.DRM -> context.getString(R.string.live_error_drm_title)
+        LiveErrorCategory.GENERIC -> context.getString(R.string.live_error_generic_title)
+    }
 }
 
 /** An Xtream live link's HLS form: "…/123.ts" → "…/123.m3u8", keeping a query or "|headers". */

@@ -1120,24 +1120,36 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val preferredIsStremio: Boolean,
     )
     private var playing: PlayingEpisode? = null
-    /** Prevents duplicate transitions if the user presses Play Next Episode right as STATE_ENDED fires. */
+    /** Prevents duplicate transitions if the user presses Next / Play Next Episode right as STATE_ENDED fires. */
     private var transitionedFromUrl: String? = null
+    /** True while an episode transition or async play resolution is in flight, preventing double triggers. */
+    val transitioningNext = MutableStateFlow(false)
+    private var playJob: kotlinx.coroutines.Job? = null
+    private var playGen = 0L
 
     /**
      * Starts the next episode after [url] (including across seasons) and returns `(series, nextEpisode)`.
      * Preserves the user's selected playback source where the next episode is available, falling back cleanly
      * when that source does not have the next episode. Always uses the next episode's own stream URL and
      * runs full parental-control checks via [play].
+     *
+     * [markCurrentCompleted]: true when advancing at end-of-episode (end-credits prompt), false when manually
+     * skipping mid-episode via the player Next button so partial watch progress is saved accurately.
      */
-    fun playNext(url: String, pressed: Boolean = false): Pair<VodItem, com.matflixtv.app.data.model.Episode>? {
-        if (transitionedFromUrl == url) return null
+    fun playNext(
+        url: String,
+        pressed: Boolean = false,
+        markCurrentCompleted: Boolean = pressed,
+    ): Pair<VodItem, com.matflixtv.app.data.model.Episode>? {
+        if (transitioningNext.value || transitionedFromUrl == url) return null
         if (!pressed && (!autoplayNext.value || url == stayedOn)) return null
         val current = playing?.takeIf { it.url == url } ?: return null
         val next = nextAfter(url) ?: return null
         transitionedFromUrl = url
+        transitioningNext.value = true
         stayedOn = null
-        // Mark the finished episode watched immediately so Continue Watching advances cleanly to the next episode.
-        c.watchProgress.save(forceCompleted = pressed)
+        // Save current episode progress immediately: end-credits Play Next marks completed; manual mid-episode Next saves exact position.
+        c.watchProgress.save(forceCompleted = markCurrentCompleted)
         val selection = selectNextEpisodePlayback(
             nextEpisode = next,
             availableSources = activeEpisodeSourcesFor(current.item, next),
@@ -1154,6 +1166,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         )
         return current.item to next
     }
+
+    /** Manually skips from the player Next control to the next episode without falsely marking a partially watched episode completed. */
+    fun skipToNextEpisode(url: String): Pair<VodItem, com.matflixtv.app.data.model.Episode>? =
+        playNext(url = url, pressed = true, markCurrentCompleted = false)
 
     /** The episode after the one playing from [url]; null = the last one, or not an episode. */
     fun nextAfter(url: String?): com.matflixtv.app.data.model.Episode? = playing?.takeIf { it.url == url }
@@ -1208,7 +1224,11 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         sourceProviderId: Long? = null,
         sourceItem: VodItem? = null,
     ) {
-        viewModelScope.launch {
+        playJob?.cancel()
+        val myGen = ++playGen
+        playJob = viewModelScope.launch {
+            var started = false
+            try {
             stremioPlaybackError.value = null
             val isStremioUrl = url.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY)
             val effectiveSourceItem = sourceItem ?: resolveSourceItemForPlayback(url, item, episode, sourceProviderId)
@@ -1301,6 +1321,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             val subs = if (p?.type == com.matflixtv.app.data.db.ProviderType.PLEX && subTarget != null)
                 runCatching { source(p).subtitles(sourceEpisodeId.ifEmpty { subTarget.remoteId }) }.getOrDefault(emptyList()) else emptyList()
             val persistedItem = item?.let { ensurePersisted(it) }
+            started = true
             startPlay(
                 p = p,
                 url = real,
@@ -1312,6 +1333,12 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 selectedSourceItem = effectiveSourceItem,
                 wasStremio = isStremioUrl || p?.type == ProviderType.STREMIO,
             )
+            } finally {
+                if (myGen == playGen) {
+                    transitioningNext.value = false
+                    if (!started) transitionedFromUrl = null
+                }
+            }
         }
     }
 
@@ -1468,6 +1495,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         stayedOn = null
         transitionedFromUrl = null
+        transitioningNext.value = false
         playing = item?.takeIf { it.kind == Kind.SERIES && episode.isNotEmpty() }?.let {
             PlayingEpisode(
                 url = url,

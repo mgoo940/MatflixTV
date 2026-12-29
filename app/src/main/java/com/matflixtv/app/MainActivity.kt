@@ -106,7 +106,11 @@ class MainActivity : ComponentActivity() {
             hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         } }
         CatalogueSyncWorker.runOnLaunch(this)
-        lifecycleScope.launch { (application as IptvApp).container.updater.checkWhatsNew() }
+        lifecycleScope.launch {
+            val c = (application as IptvApp).container
+            c.awaitStartupMaintenance()
+            c.updater.checkWhatsNew()
+        }
         // Audio decoder (spec §4.4): the player rebuilds when idle, else from the next stream.
         lifecycleScope.launch {
             (application as IptvApp).container.settings.settings.map { it.audioDecoder }.distinctUntilChanged()
@@ -567,7 +571,13 @@ class MainActivity : ComponentActivity() {
                     }
                     val screens = @androidx.compose.runtime.Composable { card: XcubeCard? ->
                     CompositionLocalProvider(com.matflixtv.app.ui.live.LocalHoldPreview provides (leaving != null)) { when (top) {
-                        Screen.Loading -> Unit
+                        Screen.Loading -> {
+                            val startupState by app.startupState.collectAsState()
+                            com.matflixtv.app.ui.StartupLoadingScreen(
+                                state = startupState,
+                                onRetry = app::retryStartup,
+                            )
+                        }
                         is Screen.Setup -> Box(Modifier.sportsBackground()) { ProviderFormScreen(app, settingsVm, top.editId) }
                         is Screen.Settings -> SettingsScreen(settingsVm, onAddPlaylist = app::addPlaylist, onEditPlaylist = app::editPlaylist,
                             onDeletePlaylist = app::deletePlaylist, onUsePlaylist = { id -> live.resetForPlaylistSwitch(id); app.usePlaylist(id) }, initialGroup = top.group)
@@ -604,10 +614,13 @@ class MainActivity : ComponentActivity() {
                         is Screen.SportsMatch -> com.matflixtv.app.ui.sports.MatchScreen(sportsVm, live, top.game, full, onFind = { searchVm.query.value = ""; app.openSearch() })
                         is Screen.Detail -> VodDetailScreen(vod, top.item, onPlay = { url, title, episode, startMs, sourceProviderId, sourceItem ->
                             // Network shares (smb://) need the app's own player.
-                            if (settings.externalPlayer && !url.startsWith("smb://")) vod.play(url, top.item, episode, startMs, external = title, sourceProviderId = sourceProviderId, sourceItem = sourceItem)
+                            if (settings.externalPlayer && !url.startsWith("smb://")) {
+                                live.clearHomeStartupPreview()
+                                vod.play(url, top.item, episode, startMs, external = title, sourceProviderId = sourceProviderId, sourceItem = sourceItem)
+                            }
                             // The live preview's last picture showed until the movie loaded (Celestial Q keeps the preview playing).
-                            else { live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId, sourceItem = sourceItem); app.playFullScreen(title, live = false) }
-                        }, onOpen = app::open, onBeforePlayTrailer = { live.player.stop() }, onReconnectStremio = { providerId ->
+                            else { live.clearHomeStartupPreview(); live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId, sourceItem = sourceItem); app.playFullScreen(title, live = false) }
+                        }, onOpen = app::open, onBeforePlayTrailer = { live.clearHomeStartupPreview(); live.player.releaseVideoResourcesForExternalPlayer() }, onReconnectStremio = { providerId ->
                             settingsVm.stremioReconnectProviderId = providerId
                             app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
                         })
@@ -658,6 +671,7 @@ class MainActivity : ComponentActivity() {
                         val intro = vod.intro.collectAsState().value
                         val creditsStart = vod.creditsStart.collectAsState().value
                         val autoNext = vod.autoplayNext.collectAsState().value
+                        val transitioningNext = vod.transitioningNext.collectAsState().value
                         val stackNow = app.stack.collectAsState().value
                         val detailsNow = vod.details.collectAsState().value
                         val after = remember(playingUrl, p.live, detailsNow) { if (p.live) null else playingUrl?.let(vod::nextAfter) }
@@ -679,6 +693,13 @@ class MainActivity : ComponentActivity() {
                                     episodeLabel = getString(com.matflixtv.app.R.string.vod_season_episode, after.season, after.number),
                                     creditsStartMs = creditsStart?.takeIf { it.first == url }?.second,
                                     fallbackThresholdMs = settings.nextEpisodeThresholdSec * 1_000L,
+                                    onSkipNext = {
+                                        vod.skipToNextEpisode(url)?.let { (item, ep) ->
+                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, app.settings.value.removeVodTitlePrefixes)
+                                            app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, cleanTitle, ep.season, ep.number))
+                                        }
+                                    },
+                                    transitioning = transitioningNext,
                                 )
                             },
                             // Plus, Retro and Gamestation show their categories with the guide already.
