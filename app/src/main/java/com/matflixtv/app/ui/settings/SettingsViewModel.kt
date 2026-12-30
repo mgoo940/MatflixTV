@@ -142,7 +142,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { c.providerRepository.removeEpgSource(id); c.epgMatcher.rematch(providerId) }
     }
 
-    fun clearGuideData() { viewModelScope.launch { clearGuide(c.db) } }
+    fun clearGuideData() { viewModelScope.launch { clearGuide(c.db); c.epgMatcher.invalidateAll() } }
 
     /** #126: Recently watched channels and Continue watching (resume points, watched ticks), every playlist. */
     fun clearWatchHistory() {
@@ -405,7 +405,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val r = c.providerRepository.syncNow(id) { show(it) }
-                c.epgMatcher.rematch(id)
+                c.epgMatcher.rematch(id, force = true)
                 if (settings.value.epgUpdateOnPlaylistChange) EpgRefreshWorker.runNow(getApplication())
                 show(r.summary())
             } catch (e: Exception) {

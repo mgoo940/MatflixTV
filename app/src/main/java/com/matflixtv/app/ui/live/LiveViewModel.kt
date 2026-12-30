@@ -969,9 +969,8 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         if (!c.parental.allow(lockedNow(ch, on), "c${ch.id}", on?.stop ?: (System.currentTimeMillis() + 3_600_000L), ask = true)) return false
         val p = c.db.providerDao().get(ch.providerId) ?: return false
         val src = if (ch.mergeHead) com.matflixtv.app.data.repo.ChannelMerge.pick(c.db, c.http, ch, settings.value.mergeBy, p.userAgent, p.login()) else ch
-        val is4kLive = c.live4kRegistry.is4kLiveChannel(ch, ch.displayName(strip.value)) ||
-            c.live4kRegistry.is4kLiveChannel(src, src.displayName(strip.value))
-        pm.play(src.streamUrl, p.userAgent, p.login(), drm = src.drm(), channelAudioDelayMs = channelAudioDelay(ch), disableLocalTimeshift = is4kLive)
+        // Multi-Watch tiles never run local timeshift buffers (avoids extra storage/RAM pressure on TV devices).
+        pm.play(src.streamUrl, p.userAgent, p.login(), drm = src.drm(), channelAudioDelayMs = channelAudioDelay(ch), disableLocalTimeshift = true)
         return true
     }
 
@@ -1511,7 +1510,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     fun useAutomaticGuide(ch: ChannelEntity) {
         viewModelScope.launch {
             c.db.epgDao().deleteLink(ch.id)
-            c.epgMatcher.rematch(ch.providerId)  // follows Guide source and Borrow settings
+            c.epgMatcher.rematch(ch.providerId, force = true)  // follows Guide source and Borrow settings
             guideBump.value++
         }
     }

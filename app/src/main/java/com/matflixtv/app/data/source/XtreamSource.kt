@@ -424,11 +424,11 @@ class XtreamSource(
         var badElements = 0
         var processed = 0
         val reader = android.util.JsonReader(java.io.BufferedReader(java.io.InputStreamReader(body.inputStream(), Charsets.UTF_8), 32 * 1024))
-        reader.isLenient = true
+        reader.isLenient = false
         try {
             reader.beginArray()
             while (reader.hasNext()) {
-                if ((++processed and 0x1FF) == 0) activeJob?.ensureActive()
+                if ((++processed and 0xFF) == 0) activeJob?.ensureActive()
                 if (reader.peek() == android.util.JsonToken.BEGIN_OBJECT) {
                     try {
                         out += readElement(reader)
@@ -446,6 +446,11 @@ class XtreamSource(
                 }
             }
             reader.endArray()
+            activeJob?.ensureActive()
+            if (reader.peek() != android.util.JsonToken.END_DOCUMENT) {
+                android.util.Log.w("Xtream", "Unexpected trailing content after JSON array for action=$action")
+                throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: XtreamConnectionException) {
@@ -469,10 +474,24 @@ class XtreamSource(
 
     private fun readLenientString(r: android.util.JsonReader): String? = when (r.peek()) {
         android.util.JsonToken.NULL -> { r.nextNull(); null }
-        android.util.JsonToken.STRING -> r.nextString().trim().takeIf { it.isNotEmpty() && it != "null" }
-        android.util.JsonToken.NUMBER -> r.nextString().trim().takeIf { it.isNotEmpty() && it != "null" }
+        android.util.JsonToken.STRING -> r.nextString().trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        android.util.JsonToken.NUMBER -> r.nextString().trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
         android.util.JsonToken.BOOLEAN -> r.nextBoolean().toString()
         else -> { r.skipValue(); null }
+    }
+
+    /** Rejects blank, placeholder, non-positive numeric, and path/query-unsafe record IDs. */
+    private fun sanitizeRecordId(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        if (lower == "null" || lower == "undefined" || lower == "nan") return null
+        val numeric = trimmed.toLongOrNull()
+        if (numeric != null && numeric <= 0L) return null
+        for (ch in trimmed) {
+            if (ch.isISOControl() || ch == '/' || ch == '\\' || ch == '?' || ch == '#') return null
+        }
+        return trimmed
     }
 
     private fun readLenientInt(r: android.util.JsonReader): Int? =
@@ -730,7 +749,7 @@ class XtreamSource(
         partialCategoryKinds.remove(kind)
         val res = listResult(action, XCategory.serializer(), streamElement = ::readXCategory)
         val (out, totalSkipped) = mapValidated(action, res) { c ->
-            val id = c.categoryId ?: return@mapValidated null
+            val id = sanitizeRecordId(c.categoryId) ?: return@mapValidated null
             Category(id, c.categoryName ?: id, kind)
         }
         if (totalSkipped > 0) partialCategoryKinds.add(kind)
@@ -745,7 +764,7 @@ class XtreamSource(
     private val liveExt get() = if (streamFormat == StreamFormat.HLS) "m3u8" else "ts"
 
     private fun XLiveStream.toChannel(): Channel? {
-        val id = streamId ?: return null
+        val id = sanitizeRecordId(streamId) ?: return null
         return Channel(
             remoteId = id,
             categoryRemoteId = resolveCategoryId(categoryId, categoryIds),
@@ -831,22 +850,25 @@ class XtreamSource(
         } catch (_: Exception) {
             return Triple(emptyList(), true, emptySet())
         }
-        val empty = cats.map { it.remoteId.trim() }
+        val allEmpty = cats.map { it.remoteId.trim() }
             .filter { it.isNotEmpty() && it !in have }
             .distinct()
-            .take(maxFallbackCategories.coerceAtLeast(0))
-        if (empty.isEmpty()) return Triple(emptyList(), false, emptySet())
+        if (allEmpty.isEmpty()) return Triple(emptyList(), false, emptySet())
+
+        val cap = maxFallbackCategories.coerceAtLeast(0)
+        val toQuery = allEmpty.take(cap)
+        val unqueried = allEmpty.drop(cap)
 
         val extra = ArrayList<Channel>()
-        val failed = LinkedHashSet<String>()
+        val failed = LinkedHashSet<String>(unqueried)
         var consecutiveFailures = 0
         var anySkipped = false
         val failureLimit = maxConsecutiveFallbackFailures.coerceAtLeast(1)
 
-        for ((index, id) in empty.withIndex()) {
+        for ((index, id) in toQuery.withIndex()) {
             currentCoroutineContext().ensureActive()
             if (consecutiveFailures >= failureLimit) {
-                failed.addAll(empty.subList(index, empty.size))
+                failed.addAll(toQuery.subList(index, toQuery.size))
                 break
             }
             try {
@@ -870,7 +892,7 @@ class XtreamSource(
             }
         }
         if (extra.isNotEmpty()) {
-            android.util.Log.i("Xtream", "${extra.size} live channels only given per category (${empty.size} asked, failed=${failed.size})")
+            android.util.Log.i("Xtream", "${extra.size} live channels only given per category (${toQuery.size} asked, failed=${failed.size})")
         }
         return Triple(extra, failed.isNotEmpty() || anySkipped, failed)
     }
@@ -879,7 +901,7 @@ class XtreamSource(
     private fun unixMs(s: String?): Long? = s?.trim()?.toLongOrNull()?.takeIf { it > 0 }?.times(1000)
 
     private fun XVodStream.toMovie(): Movie? {
-        val id = streamId ?: return null
+        val id = sanitizeRecordId(streamId) ?: return null
         return Movie(
             remoteId = id,
             categoryRemoteId = resolveCategoryId(categoryId, categoryIds),
@@ -893,7 +915,7 @@ class XtreamSource(
     }
 
     private fun XSeries.toSeries(): Series? {
-        val sid = seriesId ?: id ?: return null
+        val sid = sanitizeRecordId(seriesId) ?: sanitizeRecordId(id) ?: return null
         val catId = resolveCategoryId(categoryId, categoryIds)
         val year = yearOf(releaseDate ?: releaseDateSnake) ?: year
         return Series(sid, catId, name ?: sid, cover, year, rating, unixMs(lastModified))

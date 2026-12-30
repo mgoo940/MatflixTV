@@ -160,6 +160,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val tab = MutableStateFlow(Tab.LIVE)
     val form = MutableStateFlow(FormState())
     val settings: StateFlow<AppSettings> = c.settings.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val allProviders: StateFlow<List<ProviderEntity>> = c.db.providerDao().observeAll().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val connectionLimitAlert = MutableStateFlow<ConnectionLimitAlert?>(null)
     private val startupResolveError = MutableStateFlow<String?>(null)
     val startupState: StateFlow<StartupMaintenanceState> = kotlinx.coroutines.flow.combine(
         c.startupState,
@@ -360,15 +362,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
     override fun onCleared() = dropTiles()
 
-    /** Adds [tile] (a fifth replaces the last) and opens Multi-Watch; the main player lets go of its stream until it closes. */
-    fun addToMulti(tile: MultiTile) {
-        multiTiles.value = withMultiTile(multiTiles.value, tile)
-        dropTiles(multiTiles.value.mapTo(HashSet()) { it.tileKey })
-        if (stack.value.last() != Screen.MultiWatch) { player.toBackground(); push(Screen.MultiWatch) }
+    /** Evaluates cached subscription connection limits locally without network requests. */
+    fun canAddToMulti(tile: MultiTile): MultiWatchLimitDecision = evaluateMultiWatchAddition(
+        currentTiles = multiTiles.value,
+        candidate = tile,
+        providers = allProviders.value,
+        cachedSubscriptions = subscriptionAccounts.value,
+        runningRecordings = c.recordings.running.value.values,
+        willReleaseMainPlayback = true,
+    )
+
+    fun dismissConnectionLimitAlert() {
+        connectionLimitAlert.value = null
+    }
+
+    /**
+     * Reports an explicit provider-confirmed connection-limit playback failure on [tile].
+     * Never overwrites an already-open alert to prevent duplicate popups.
+     */
+    fun reportProviderConnectionLimit(tile: MultiTile) {
+        if (connectionLimitAlert.value != null) return
+        val providers = allProviders.value
+        val providersById = providers.associateBy { it.id }
+        val accountKey = tileSubscriptionAccountKey(tile, providersById) ?: return
+        val maxConnections = resolveAccountMaxConnections(accountKey, providers, subscriptionAccounts.value)
+        val activeCount = countActiveConnectionsForAccount(
+            accountKey = accountKey,
+            tiles = multiTiles.value,
+            providers = providers,
+            runningRecordings = c.recordings.running.value.values,
+        ).coerceAtLeast(1)
+        val required = if (maxConnections != null && maxConnections > 0) {
+            maxOf(activeCount, maxConnections + 1)
+        } else {
+            activeCount
+        }
+        connectionLimitAlert.value = ConnectionLimitAlert(
+            maxConnections = maxConnections,
+            requiredConnections = required,
+            accountKey = accountKey,
+            confirmedByProvider = true,
+        )
+    }
+
+    /**
+     * Adds [tile] (a fifth replaces the last) and opens Multi-Watch; the main player lets go of its
+     * stream before tiles open. Returns `false` and shows [ConnectionLimitDialog] when the cached
+     * subscription connection limit would be exceeded.
+     */
+    fun addToMulti(tile: MultiTile): Boolean {
+        if (connectionLimitAlert.value != null) return false
+        when (val decision = canAddToMulti(tile)) {
+            is MultiWatchLimitDecision.Blocked -> {
+                connectionLimitAlert.value = ConnectionLimitAlert(
+                    maxConnections = decision.maxConnections,
+                    requiredConnections = decision.requiredConnections,
+                    accountKey = decision.accountKey,
+                    confirmedByProvider = false,
+                )
+                return false
+            }
+            MultiWatchLimitDecision.Allowed -> Unit
+        }
+        val nextTiles = withMultiTile(multiTiles.value, tile)
+        // Release any evicted tile player BEFORE opening the replacement stream so its connection is freed first.
+        dropTiles(nextTiles.mapTo(HashSet()) { it.tileKey })
+        val enteringMulti = stack.value.last() != Screen.MultiWatch
+        if (enteringMulti) {
+            // Release main playback connection BEFORE Multi-Watch tiles start opening.
+            player.toBackground()
+        }
+        multiTiles.value = nextTiles
+        if (enteringMulti) {
+            push(Screen.MultiWatch)
+        }
+        return true
     }
 
     /** Backwards-compatible overload for adding a Live TV channel to Multi-Watch. */
-    fun addToMulti(ch: com.matflixtv.app.data.db.ChannelEntity) = addToMulti(MultiTile.Live(ch))
+    fun addToMulti(ch: com.matflixtv.app.data.db.ChannelEntity) {
+        addToMulti(MultiTile.Live(ch))
+    }
 
     fun removeFromMulti(tile: MultiTile) {
         multiTiles.value = multiTiles.value.filter { it.tileKey != tile.tileKey }
@@ -426,6 +500,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Leaves Multi-Watch without playing the stream it paused (a tile's channel or VOD goes full screen next). */
     fun leaveMulti() {
         if (stack.value.last() != Screen.MultiWatch) return
+        connectionLimitAlert.value = null
         multiPickerOpen = false
         player.forgetResume()
         dropTiles()
@@ -447,7 +522,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (top is Screen.Player && !top.live && !keepCatchUp) player.stop()
         keptCatchUp = if (keepCatchUp) (top as Screen.Player) to player.playingUrl.value else null
         stack.value = stack.value.dropLast(1)
-        if (top == Screen.MultiWatch) { multiPickerOpen = false; dropTiles(); player.toForeground() } // the stream it paused
+        if (top == Screen.MultiWatch) { connectionLimitAlert.value = null; multiPickerOpen = false; dropTiles(); player.toForeground() } // the stream it paused
         // A channel played from search: there is no preview to return to.
         if (top is Screen.Player && stack.value.last() == Screen.Search) player.stop()
         // Catch-up opened from live full screen: back to the live stream.

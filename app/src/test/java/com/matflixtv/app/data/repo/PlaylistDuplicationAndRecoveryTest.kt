@@ -1105,4 +1105,77 @@ class PlaylistDuplicationAndRecoveryTest {
         assertEquals(corruptPayload, env.prefs.data.first()[journalKey])
         assertNull(env.prefs.data.first()[completedKey])
     }
+
+    @Test
+    fun recoveryConsolidatesCatchUpProgressAndRemapsDeletedRecordingTombstones() = runTest {
+        val env = newEnv()
+        val p1 = env.db.providerDao().insert(xtreamProvider(name = "Matflix Primary", lastSync = 2_000_000L))
+        val p2 = env.db.providerDao().insert(xtreamProvider(name = "Matflix Duplicate", lastSync = 1_500_000L))
+        env.providers.setActive(p1)
+        CatalogueSync(env.db).sync(p1, defaultSource)
+        CatalogueSync(env.db).sync(p2, defaultSource)
+
+        val p1Ch1 = env.db.channelDao().byProvider(p1).single { it.remoteId == "101" }.id
+        val p1Ch2 = env.db.channelDao().byProvider(p1).single { it.remoteId == "102" }.id
+        val p2Ch1 = env.db.channelDao().byProvider(p2).single { it.remoteId == "101" }.id
+        val p2Ch2 = env.db.channelDao().byProvider(p2).single { it.remoteId == "102" }.id
+
+        // Give p1 richer user state (favourites) so p1 is deterministically chosen as canonical
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Ch1, addedAt = 1_000L))
+        env.db.favouriteDao().add(FavouriteEntity(p1, Kind.LIVE, p1Ch2, addedAt = 1_000L))
+
+        // p1 has older catch-up progress on ch101; p2 has newer catch-up progress on ch101 AND unique catch-up progress on ch102
+        env.db.catchUpProgressDao().upsert(
+            com.matflixtv.app.data.db.CatchUpProgressEntity(
+                providerId = p1, channelId = p1Ch1, donorChannelId = p1Ch1, programmeStart = 10_000L, programmeStop = 46_000L,
+                title = "News", channelName = "BBC One FHD", positionMs = 5_000L, durationMs = 36_000L, updatedAt = 1_000L,
+            )
+        )
+        env.db.catchUpProgressDao().upsert(
+            com.matflixtv.app.data.db.CatchUpProgressEntity(
+                providerId = p2, channelId = p2Ch1, donorChannelId = p2Ch1, programmeStart = 10_000L, programmeStop = 46_000L,
+                title = "News", channelName = "BBC One FHD", positionMs = 22_000L, durationMs = 36_000L, updatedAt = 5_000L,
+            )
+        )
+        env.db.catchUpProgressDao().upsert(
+            com.matflixtv.app.data.db.CatchUpProgressEntity(
+                providerId = p2, channelId = p2Ch2, donorChannelId = p2Ch2, programmeStart = 50_000L, programmeStop = 86_000L,
+                title = "Premier League", channelName = "Sky Sports Main Event", positionMs = 18_000L, durationMs = 36_000L, updatedAt = 6_000L,
+            )
+        )
+
+        // Deleted recording tombstones referencing duplicate provider ID and duplicate channel ID
+        env.db.deletedRecordingDao().upsert(
+            com.matflixtv.app.data.db.DeletedRecordingEntity(
+                fileKey = "server:$p2:99",
+                title = "Deleted Server Rec",
+                channelId = p2Ch1,
+                deletedAt = 7_000L,
+            )
+        )
+        env.db.deletedRecordingDao().upsert(
+            com.matflixtv.app.data.db.DeletedRecordingEntity(
+                fileKey = "loc:/rec/42.ts",
+                title = "Deleted Local Rec",
+                channelId = p2Ch2,
+                deletedAt = 8_000L,
+            )
+        )
+
+        val report = env.recovery.runOnce()
+        assertEquals(1, report.duplicatesRemoved)
+        assertEquals(listOf(p1), env.db.providerDao().all().map { it.id })
+
+        // Verify catch-up progress rows were consolidated onto p1 with newest updatedAt winning and remapped channel IDs
+        val mergedProgress = env.db.catchUpProgressDao().all(p1).associateBy { it.channelId to it.programmeStart }
+        assertEquals(2, mergedProgress.size)
+        assertEquals(22_000L, mergedProgress[p1Ch1 to 10_000L]?.positionMs)
+        assertEquals(18_000L, mergedProgress[p1Ch2 to 50_000L]?.positionMs)
+
+        // Verify deleted recording tombstones were preserved and remapped to canonical provider & channel IDs
+        val tombstones = env.db.deletedRecordingDao().all().associateBy { it.fileKey }
+        assertEquals(p1Ch1, tombstones["server:$p1:99"]?.channelId)
+        assertEquals(p1Ch2, tombstones["loc:/rec/42.ts"]?.channelId)
+    }
 }
+

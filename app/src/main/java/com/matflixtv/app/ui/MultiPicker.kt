@@ -81,6 +81,8 @@ fun MultiPicker(
     tileProgs: Map<Long, List<GuideProgramme>>,
     onToggle: (MultiTile) -> Unit,
     onWatch: () -> Unit,
+    canAddTile: (MultiTile) -> MultiWatchLimitDecision = { MultiWatchLimitDecision.Allowed },
+    dialogOpen: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val strip by live.strip.collectAsState()
@@ -88,6 +90,8 @@ fun MultiPicker(
     val rail by live.rail.collectAsState()
     var mode by remember { mutableStateOf(PickerMode.LIVE) }
     var selectedSeries by remember { mutableStateOf<VodItem?>(null) }
+    var pendingKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var lastFocusedRequester by remember { mutableStateOf<FocusRequester?>(null) }
 
     // Live TV categories & channels
     val liveEntries = rail.orEmpty().map { it.entry }.filter { it !is RailEntry.CatchUp }
@@ -125,12 +129,22 @@ fun MultiPicker(
     }
 
     // Pressing Back while browsing a series' episodes returns cleanly to the Series list.
-    BackHandler(enabled = selectedSeries != null) { selectedSeries = null }
+    BackHandler(enabled = selectedSeries != null && !dialogOpen) { selectedSeries = null }
 
     val now = System.currentTimeMillis()
     val full = chosen.size >= MULTI_MAX
     val first = remember { FocusRequester() }
     LaunchedEffect(Unit) { androidx.compose.runtime.withFrameNanos { }; runCatching { first.requestFocus() } }
+    var prevDialogOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(dialogOpen) {
+        val justDismissed = prevDialogOpen && !dialogOpen
+        prevDialogOpen = dialogOpen
+        if (justDismissed) {
+            androidx.compose.runtime.withFrameNanos { }
+            val target = lastFocusedRequester ?: first
+            runCatching { target.requestFocus() }.onFailure { runCatching { first.requestFocus() } }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color(0x99000000))) {
         val glassy = LocalGlassBackdrop.current != null
@@ -215,13 +229,18 @@ fun MultiPicker(
                             val tile = MultiTile.Live(ch)
                             val isChosen = chosen.any { it.tileKey == tile.tileKey }
                             val prog = liveProgs.now(ch, now)
+                            val rowFocus = remember(tile.tileKey) { FocusRequester() }
                             PickRow(
                                 kicker = ch.displayName(strip),
                                 title = prog?.title ?: ch.displayName(strip),
                                 meta = prog?.let { stringResource(R.string.live_overlay_min_left, ((it.stop - now) / 60_000).toInt().coerceAtLeast(0)) },
                                 chosen = isChosen,
                                 enabled = isChosen || !full,
-                            ) { onToggle(tile) }
+                                modifier = Modifier.focusRequester(rowFocus),
+                                onFocused = { lastFocusedRequester = rowFocus },
+                            ) {
+                                if (!dialogOpen) onToggle(tile)
+                            }
                         }
                     }
 
@@ -237,31 +256,44 @@ fun MultiPicker(
                             val key = "vod:${movie.kind.name}:${movie.id}:"
                             val existing = chosen.firstOrNull { it.tileKey == key }
                             val isChosen = existing != null
+                            val rowFocus = remember(key) { FocusRequester() }
                             PickRow(
                                 kicker = movie.year?.toString() ?: stringResource(R.string.multi_tab_movies),
                                 title = cleanTitle,
                                 meta = movie.rating?.takeIf { it > 0f }?.let { "★ %.1f".format(it) },
                                 chosen = isChosen,
                                 enabled = isChosen || !full,
+                                modifier = Modifier.focusRequester(rowFocus),
+                                onFocused = { lastFocusedRequester = rowFocus },
                             ) {
+                                if (dialogOpen) return@PickRow
                                 if (existing != null) {
                                     onToggle(existing)
-                                } else {
+                                } else if (key !in pendingKeys) {
                                     val url = movie.streamUrl ?: return@PickRow
+                                    val candidate = MultiTile.Vod(
+                                        item = movie,
+                                        episode = null,
+                                        streamUrl = url,
+                                        displayTitle = cleanTitle,
+                                        subtitle = movie.year?.toString(),
+                                        sourceProviderId = movie.providerId,
+                                        sourceItem = movie,
+                                        startMs = 0L,
+                                    )
+                                    // Synchronous pre-check prevents rapid double-taps from racing past limits.
+                                    if (canAddTile(candidate) is MultiWatchLimitDecision.Blocked) {
+                                        onToggle(candidate)
+                                        return@PickRow
+                                    }
+                                    pendingKeys = pendingKeys + key
                                     scope.launch {
-                                        val startMs = vod.resumePositionFor(movie)
-                                        onToggle(
-                                            MultiTile.Vod(
-                                                item = movie,
-                                                episode = null,
-                                                streamUrl = url,
-                                                displayTitle = cleanTitle,
-                                                subtitle = movie.year?.toString(),
-                                                sourceProviderId = movie.providerId,
-                                                sourceItem = movie,
-                                                startMs = startMs,
-                                            ),
-                                        )
+                                        try {
+                                            val startMs = vod.resumePositionFor(movie)
+                                            onToggle(candidate.copy(startMs = startMs))
+                                        } finally {
+                                            pendingKeys = pendingKeys - key
+                                        }
                                     }
                                 }
                             }
@@ -307,30 +339,42 @@ fun MultiPicker(
                                     val isChosen = existing != null
                                     val code = "S%dE%02d".format(ep.season, ep.number)
                                     val display = "$seriesTitle · $code"
+                                    val rowFocus = remember(epKey) { FocusRequester() }
                                     PickRow(
                                         kicker = code,
                                         title = ep.title.ifBlank { code },
                                         meta = ep.durationSecs?.takeIf { it > 0 }?.let { "${(it / 60).coerceAtLeast(1)}m" },
                                         chosen = isChosen,
                                         enabled = isChosen || !full,
+                                        modifier = Modifier.focusRequester(rowFocus),
+                                        onFocused = { lastFocusedRequester = rowFocus },
                                     ) {
+                                        if (dialogOpen) return@PickRow
                                         if (existing != null) {
                                             onToggle(existing)
-                                        } else {
+                                        } else if (epKey !in pendingKeys) {
+                                            val candidate = MultiTile.Vod(
+                                                item = series,
+                                                episode = ep,
+                                                streamUrl = ep.streamUrl,
+                                                displayTitle = display,
+                                                subtitle = ep.title.takeIf { it.isNotBlank() },
+                                                sourceProviderId = series.providerId,
+                                                sourceItem = series,
+                                                startMs = 0L,
+                                            )
+                                            if (canAddTile(candidate) is MultiWatchLimitDecision.Blocked) {
+                                                onToggle(candidate)
+                                                return@PickRow
+                                            }
+                                            pendingKeys = pendingKeys + epKey
                                             scope.launch {
-                                                val startMs = vod.resumePositionFor(series, ep.remoteId)
-                                                onToggle(
-                                                    MultiTile.Vod(
-                                                        item = series,
-                                                        episode = ep,
-                                                        streamUrl = ep.streamUrl,
-                                                        displayTitle = display,
-                                                        subtitle = ep.title.takeIf { it.isNotBlank() },
-                                                        sourceProviderId = series.providerId,
-                                                        sourceItem = series,
-                                                        startMs = startMs,
-                                                    ),
-                                                )
+                                                try {
+                                                    val startMs = vod.resumePositionFor(series, ep.remoteId)
+                                                    onToggle(candidate.copy(startMs = startMs))
+                                                } finally {
+                                                    pendingKeys = pendingKeys - epKey
+                                                }
                                             }
                                         }
                                     }
@@ -444,9 +488,11 @@ private fun PickRow(
     meta: String?,
     chosen: Boolean,
     enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit = {},
     onClick: () -> Unit,
 ) {
-    FocusBox(onClick = { if (enabled) onClick() }) { f ->
+    FocusBox(onClick = { if (enabled) onClick() }, modifier = modifier, onFocused = onFocused) { f ->
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
                 .background(if (f) Color.White else Color(0x1FFFFFFF))

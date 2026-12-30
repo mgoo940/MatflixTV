@@ -2089,6 +2089,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             tile.streamUrl
         }
         val persisted = ensurePersisted(tile.item)
+        tilePersistedItems[tile.tileKey] = persisted
         val resumeMs = if (tile.startMs > 0L) tile.startMs else resumePositionFor(persisted, tile.episode?.remoteId.orEmpty())
         pm.play(
             url = realUrl,
@@ -2101,6 +2102,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         return TilePlayResult.Started
     }
 
+    private val tilePersistedItems = java.util.concurrent.ConcurrentHashMap<String, VodItem>()
+
     /**
      * Saves watch progress for a Multi-Watch VOD tile independently without touching main WatchProgress
      * or any other tile's progress. Must be invoked on the Main thread (reads ExoPlayer position).
@@ -2112,17 +2115,23 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val dur = p.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
         val done = p.playbackState == androidx.media3.common.Player.STATE_ENDED || com.matflixtv.app.player.isWatched(pos, dur)
         if (!done && pos < com.matflixtv.app.player.MIN_PROGRESS_MS) return
-        val row = ProgressEntity(
-            providerId = tile.item.providerId,
-            kind = tile.item.kind,
-            itemId = tile.item.id,
-            positionMs = if (done) 0L else pos,
-            durationMs = dur,
-            updatedAt = System.currentTimeMillis(),
-            completed = done,
-            episode = tile.episode?.remoteId.orEmpty(),
-        )
+        val cachedItem = tilePersistedItems[tile.tileKey] ?: tile.item
+        val updatedAt = System.currentTimeMillis()
         c.background.launch {
+            val persisted = if (cachedItem.id > 0L) cachedItem else ensurePersisted(cachedItem).also {
+                tilePersistedItems[tile.tileKey] = it
+            }
+            if (persisted.id <= 0L) return@launch
+            val row = ProgressEntity(
+                providerId = persisted.providerId,
+                kind = persisted.kind,
+                itemId = persisted.id,
+                positionMs = if (done) 0L else pos,
+                durationMs = dur,
+                updatedAt = updatedAt,
+                completed = done,
+                episode = tile.episode?.remoteId.orEmpty(),
+            )
             c.db.progressDao().upsert(row)
         }
     }

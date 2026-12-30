@@ -72,13 +72,22 @@ fun MultiWatchScreen(
     onToggle: (MultiTile) -> Unit = {},
     /** Back's choice: true = close Multi-Watch (its tiles go), false = keep them for next time. */
     onLeave: ((Boolean) -> Unit)? = null,
+    /** Whether the ConnectionLimitDialog modal is currently open above Multi-Watch. */
+    connectionLimitAlertOpen: Boolean = false,
+    /** Evaluates whether a candidate tile fits within cached subscription connection limits. */
+    canAddTile: (MultiTile) -> MultiWatchLimitDecision = { MultiWatchLimitDecision.Allowed },
+    /** Reports an explicit provider-confirmed connection-limit error on a playing tile. */
+    onProviderConnectionLimit: (MultiTile) -> Unit = {},
 ) {
     val strip by live.strip.collectAsState()
     val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val onScreen = lifecycle.isAtLeast(Lifecycle.State.STARTED)
     var focusedKey by remember { mutableStateOf<String?>(null) }
+    var lastFocusTarget by remember { mutableStateOf<String?>(null) }
     var menuFor by remember { mutableStateOf<MultiTile?>(null) }
     val first = remember { FocusRequester() }
+    val addTileFocus = remember { FocusRequester() }
+    val tileRequesters = remember { HashMap<String, FocusRequester>() }
     val liveChannels = remember(tiles) { tiles.filterIsInstance<MultiTile.Live>().map { it.channel } }
     // Live tile labels: what's on, refreshed each minute.
     val progs by androidx.compose.runtime.produceState(emptyMap<Long, List<com.matflixtv.app.data.repo.GuideProgramme>>(), liveChannels) {
@@ -92,10 +101,8 @@ fun MultiWatchScreen(
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         // One box whatever the layout, so a tile keeps its player (and stream) when the layout changes.
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-            val of = remember {
-                HashMap<String, FocusRequester>().let { all ->
-                    { tile: MultiTile? -> tile?.let { all.getOrPut(it.tileKey) { FocusRequester() } } ?: FocusRequester.Default }
-                }
+            val of = remember(tileRequesters) {
+                { tile: MultiTile? -> tile?.let { tileRequesters.getOrPut(it.tileKey) { FocusRequester() } } ?: FocusRequester.Default }
             }
             val adds = addTileSlots(tiles.size, pip)
             val slots = tiles.size + adds.size
@@ -122,7 +129,11 @@ fun MultiWatchScreen(
                                 onScreen = onScreen,
                                 sound = focusedKey == tile.tileKey,
                                 modifier = tileMod,
-                                onFocused = { focusedKey = tile.tileKey },
+                                onFocused = {
+                                    focusedKey = tile.tileKey
+                                    lastFocusTarget = tile.tileKey
+                                },
+                                onProviderConnectionLimit = { onProviderConnectionLimit(tile) },
                                 over = pip && i > 0,
                                 bare = pip && i == 0,
                                 frame = frame && !pip,
@@ -137,8 +148,12 @@ fun MultiWatchScreen(
                                 onScreen = onScreen,
                                 sound = focusedKey == tile.tileKey,
                                 modifier = tileMod,
-                                onFocused = { focusedKey = tile.tileKey },
+                                onFocused = {
+                                    focusedKey = tile.tileKey
+                                    lastFocusTarget = tile.tileKey
+                                },
                                 onRegisterFlush = { flush -> onRegisterTileFlush(tile.tileKey, flush) },
+                                onProviderConnectionLimit = { onProviderConnectionLimit(tile) },
                                 over = pip && i > 0,
                                 bare = pip && i == 0,
                                 frame = frame && !pip,
@@ -150,7 +165,11 @@ fun MultiWatchScreen(
             // "+ Add to Multi-Watch" in the next empty space of the grid: opens the panel.
             adds.forEach { i ->
                 val r = multiRect(i, slots, false, maxWidth.value, maxHeight.value)
-                FocusBox(onClick = { onPicker(true) }, modifier = Modifier.offset(r.x.dp, r.y.dp).size(r.w.dp, r.h.dp).testTag("multi_add_tile_btn")) { f ->
+                FocusBox(
+                    onClick = { onPicker(true) },
+                    modifier = Modifier.offset(r.x.dp, r.y.dp).size(r.w.dp, r.h.dp).focusRequester(addTileFocus).testTag("multi_add_tile_btn"),
+                    onFocused = { lastFocusTarget = "__add__" },
+                ) { f ->
                     androidx.compose.foundation.layout.Column(
                         Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(if (f) Color(0xFF2A3560) else Color(0xFF1B2244))
                             .border(if (f) 3.dp else 0.dp, Color.White, RoundedCornerShape(10.dp)),
@@ -175,17 +194,39 @@ fun MultiWatchScreen(
         )
     }
     if (pickerOpen) {
-        androidx.activity.compose.BackHandler { onPicker(false) }
-        MultiPicker(tiles, live, vod, progs, onToggle = onToggle, onWatch = { onPicker(false) })
+        androidx.activity.compose.BackHandler(enabled = !connectionLimitAlertOpen) { onPicker(false) }
+        MultiPicker(
+            chosen = tiles,
+            live = live,
+            vod = vod,
+            tileProgs = progs,
+            onToggle = onToggle,
+            onWatch = { onPicker(false) },
+            canAddTile = canAddTile,
+            dialogOpen = connectionLimitAlertOpen,
+        )
     }
     var leaving by remember { mutableStateOf(false) }
-    if (onLeave != null) androidx.activity.compose.BackHandler(enabled = !pickerOpen && menuFor == null && !leaving) { leaving = true }
+    if (onLeave != null) androidx.activity.compose.BackHandler(enabled = !pickerOpen && menuFor == null && !leaving && !connectionLimitAlertOpen) { leaving = true }
     if (leaving && onLeave != null) MenuFrame(stringResource(R.string.multi_leave_title), onDismiss = { leaving = false }) { f ->
         MenuItem(stringResource(R.string.multi_leave_close), Modifier.focusRequester(f)) { leaving = false; onLeave(true) }
         MenuItem(stringResource(R.string.multi_leave_keep), Modifier) { leaving = false; onLeave(false) }
     }
-    // The panel closed (or never open): focus goes back to the tiles.
-    LaunchedEffect(pickerOpen) { if (!pickerOpen) { androidx.compose.runtime.withFrameNanos { }; runCatching { first.requestFocus() } } }
+    // Restore focus cleanly when the picker or ConnectionLimitDialog closes.
+    var prevDialogOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(pickerOpen, connectionLimitAlertOpen) {
+        val justDismissedDialog = prevDialogOpen && !connectionLimitAlertOpen
+        prevDialogOpen = connectionLimitAlertOpen
+        if (!pickerOpen && !connectionLimitAlertOpen) {
+            androidx.compose.runtime.withFrameNanos { }
+            val target = when {
+                justDismissedDialog && lastFocusTarget == "__add__" && addTileSlots(tiles.size, pip).isNotEmpty() -> addTileFocus
+                justDismissedDialog -> lastFocusTarget?.let { tileRequesters[it] } ?: first
+                else -> first
+            }
+            runCatching { target.requestFocus() }.onFailure { runCatching { first.requestFocus() } }
+        }
+    }
     menuFor?.let { tile ->
         val pm = tilePlayer(tile.tileKey)
         val menuTitle = when (tile) {
@@ -275,6 +316,7 @@ private fun LiveTile(
     sound: Boolean,
     modifier: Modifier,
     onFocused: () -> Unit,
+    onProviderConnectionLimit: () -> Unit,
     over: Boolean,
     bare: Boolean,
     frame: Boolean,
@@ -289,9 +331,19 @@ private fun LiveTile(
     LaunchedEffect(onScreen) {
         if (!onScreen) return@LaunchedEffect pm.stop()
         problem = null
-        if (!live.playInTile(pm, ch)) problem = context.getString(R.string.multi_locked)
+        // Already playing this tile's stream (e.g. layout or picker toggled): never restart unnecessarily.
+        if (pm.playingUrl.value == null) {
+            if (!live.playInTile(pm, ch)) problem = context.getString(R.string.multi_locked)
+        }
     }
-    LaunchedEffect(pm) { pm.errors.collect { e -> problem = e?.let { com.matflixtv.app.player.playErrorText(context, it) } } }
+    LaunchedEffect(pm) {
+        pm.errors.collect { e ->
+            if (e != null && isExplicitProviderConnectionLimitError(e)) {
+                onProviderConnectionLimit()
+            }
+            problem = e?.let { com.matflixtv.app.player.playErrorText(context, it) }
+        }
+    }
     // The player is only rebuilt for a decoder change, which tiles never get: the volume stays set.
     LaunchedEffect(sound) { pm.player.volume = if (sound) 1f else 0f }
     val buffering by pm.buffering.collectAsState()
@@ -322,6 +374,7 @@ private fun VodTile(
     modifier: Modifier,
     onFocused: () -> Unit,
     onRegisterFlush: ((() -> Unit)?) -> Unit,
+    onProviderConnectionLimit: () -> Unit,
     over: Boolean,
     bare: Boolean,
     frame: Boolean,
@@ -372,6 +425,9 @@ private fun VodTile(
     // Strict tile error isolation: playback errors stay on this tile only and never disturb other tiles.
     LaunchedEffect(pm) {
         pm.errors.collect { e ->
+            if (e != null && !tile.isStremio && isExplicitProviderConnectionLimitError(e)) {
+                onProviderConnectionLimit()
+            }
             problem = e?.let {
                 if (tile.isStremio) context.getString(R.string.vod_stremio_err_source_failed_title)
                 else com.matflixtv.app.player.playErrorText(context, it)

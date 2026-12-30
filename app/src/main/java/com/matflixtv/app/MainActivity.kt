@@ -491,6 +491,7 @@ class MainActivity : ComponentActivity() {
                         activeRecordingPrompt != null ||
                         activeWhatsNew != null,
                 )
+                val activeConnectionLimitAlert by app.connectionLimitAlert.collectAsState()
                 val criticalModalOpen = activeParentalPrompt != null ||
                     activePairingPrompt != null ||
                     activeRecordingPrompt != null ||
@@ -499,7 +500,8 @@ class MainActivity : ComponentActivity() {
                     stremioPromptVisible ||
                     activeStremioPlaybackErr != null ||
                     activeWhatsNew != null ||
-                    showRecoveryWarning
+                    showRecoveryWarning ||
+                    activeConnectionLimitAlert != null
                 Box(Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { e ->
                     lastKey[0] = android.os.SystemClock.uptimeMillis()
                     if (e.key != Key.Back) {
@@ -615,6 +617,9 @@ class MainActivity : ComponentActivity() {
                             onPicker = { open -> app.multiPickerOpen = open; if (!open && multi.isEmpty()) app.back() },
                             onToggle = { tile -> if (multi.any { it.tileKey == tile.tileKey }) app.removeFromMulti(tile) else app.addToMulti(tile) },
                             onLeave = { close -> if (close) app.multiTiles.value = emptyList(); app.back() },
+                            connectionLimitAlertOpen = activeConnectionLimitAlert != null,
+                            canAddTile = app::canAddToMulti,
+                            onProviderConnectionLimit = app::reportProviderConnectionLimit,
                         )
                     }
                     val screens = @androidx.compose.runtime.Composable { card: XcubeCard? ->
@@ -827,6 +832,12 @@ class MainActivity : ComponentActivity() {
                     if (showRecoveryWarning) {
                         com.matflixtv.app.ui.RecoveryMaintenanceDialog(
                             onContinue = container.duplicatePlaylistRecovery::dismissCorruptJournalWarning,
+                        )
+                    }
+                    activeConnectionLimitAlert?.let { alert ->
+                        com.matflixtv.app.ui.ConnectionLimitDialog(
+                            alert = alert,
+                            onDismiss = app::dismissConnectionLimitAlert,
                         )
                     }
                     if (exitHint) com.matflixtv.app.ui.InfoBar(

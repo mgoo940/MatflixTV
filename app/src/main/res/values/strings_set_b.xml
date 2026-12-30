@@ -736,4 +736,15 @@
     <string name="recovery_warning_settings_summary">An incomplete playlist maintenance record could not be read. Automatic cleanup is paused to protect your playlists and settings. Contact Matflix TV Support or use Send Logs if you notice duplicate playlists.</string>
     <string name="set_b_introdb">Skip Intro &amp; Recap (IntroDB)</string>
     <string name="set_b_introdb_expl">Shows Skip Intro and Skip Recap buttons on TV episodes using IntroDB. Sends only the show\'s IMDb ID, season and episode number to api.introdb.app</string>
+
+    <!-- Multi-Watch subscription connection limit notification -->
+    <string name="multi_conn_limit_title">Connection limit reached</string>
+    <plurals name="multi_conn_limit_body">
+        <item quantity="one">Your current Matflix TV subscription supports %1$d simultaneous connection.</item>
+        <item quantity="other">Your current Matflix TV subscription supports %1$d simultaneous connections.</item>
+    </plurals>
+    <string name="multi_conn_limit_body_provider">Your current Matflix TV subscription has reached its simultaneous connection limit.</string>
+    <string name="multi_conn_limit_max">Subscription connection limit: %1$d</string>
+    <string name="multi_conn_limit_required">Connections required: %1$d</string>
+    <string name="multi_conn_limit_upgrade">To enjoy multiple Matflix TV streams at the same time, please contact Matflix TV Support to upgrade your subscription.</string>
 </resources>

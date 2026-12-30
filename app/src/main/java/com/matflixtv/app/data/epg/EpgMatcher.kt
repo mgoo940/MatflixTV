@@ -78,6 +78,24 @@ class EpgMatcher(
     private val ownUrls: suspend (Long) -> Set<String>? = { null },
 ) {
     private val lastInputFingerprints = java.util.concurrent.ConcurrentHashMap<Long, Pair<Long, MatchResult>>()
+    private val _cacheHits = java.util.concurrent.atomic.AtomicInteger(0)
+    private val _fullRuns = java.util.concurrent.atomic.AtomicInteger(0)
+
+    @androidx.annotation.VisibleForTesting
+    internal val cacheHits: Int get() = _cacheHits.get()
+
+    @androidx.annotation.VisibleForTesting
+    internal val fullRuns: Int get() = _fullRuns.get()
+
+    /** Clears cached fingerprint for [providerId] so the next rematch runs unconditionally. */
+    fun invalidate(providerId: Long) {
+        lastInputFingerprints.remove(providerId)
+    }
+
+    /** Clears cached fingerprints for every provider (e.g. after clearing guide data). */
+    fun invalidateAll() {
+        lastInputFingerprints.clear()
+    }
 
     suspend fun rematch(providerId: Long, mode: List<GuideKind>? = null, borrow: Boolean? = null, force: Boolean = false): MatchResult {
         val s = settings()
@@ -102,19 +120,39 @@ class EpgMatcher(
         val own = ownUrls(providerId)
         val allSources = epg.sources(providerId)
         val sources = selectSources(allSources, mode, own, off)
+        val sourceChannels = sources.map { s ->
+            currentCoroutineContext().ensureActive()
+            s to epg.channels(s.id)
+        }
         val existingLinks = epg.links(providerId)
         val channels = db.channelDao().byProvider(providerId)
+        val categories = db.categoryDao().allKinds(providerId)
         // A guide that has run out (provider feeds sometimes stop hours early) gives way to a later source that still has one.
         val live = db.programmeDao().liveKeys(now()).toHashSet()
 
-        val fp = computeFingerprint(channels, sources, rules, existingLinks, mode, borrow, off, live)
+        val fp = computeFingerprint(
+            channels = channels,
+            categories = categories,
+            allSources = allSources,
+            sources = sources,
+            sourceChannels = sourceChannels,
+            own = own,
+            rules = rules,
+            links = existingLinks,
+            mode = mode,
+            borrow = borrow,
+            off = off,
+            live = live,
+        )
         if (!force) {
             val cached = lastInputFingerprints[providerId]
             if (cached != null && cached.first == fp) {
+                _cacheHits.incrementAndGet()
                 android.util.Log.i(EpgImporter.TAG, "rematch $providerId skipped (inputs unchanged, matched=${cached.second.matched})")
                 return@withContext cached.second
             }
         }
+        _fullRuns.incrementAndGet()
 
         val normaliser = NameNormaliser(rules)
         val openSource = sources.indices.filter { guideKindOf(sources[it], own) == GuideKind.OPEN_SOURCE }.toSet()
@@ -125,9 +163,8 @@ class EpgMatcher(
         val ids = ArrayList<Pair<Long, Set<String>>>(sources.size)
         val names = ArrayList<NameIndex>(sources.size)
         val guideNames = HashMap<String, MutableList<String>>() // what the other guides call their channels, by programme key
-        for (s in sources) {
+        for ((s, rows) in sourceChannels) {
             currentCoroutineContext().ensureActive()
-            val rows = epg.channels(s.id)
             ids += s.id to rows.mapTo(HashSet(rows.size * 4 / 3 + 1)) { it.xmltvId }
             names += indexOf(s.id, rows.map { it.xmltvId to it.displayName }, normaliser)
             if (openSource.isNotEmpty() && names.lastIndex !in openSource) {
@@ -195,7 +232,7 @@ class EpgMatcher(
         }
         phase("match")
         val borrowed = if (!borrow) emptyList() else {
-            val country = db.categoryDao().allKinds(providerId).associate { it.id to it.country }
+            val country = categories.associate { it.id to it.country }
             borrowSiblings(channels, { ch -> ch.categoryId?.let(country::get) }, links + manualLinks)
         }
         links += borrowed
@@ -234,9 +271,9 @@ class EpgMatcher(
                 upsertedCount = toUpsert.size
                 toUpsert.chunked(500).forEach { epg.upsertLinks(it) }
             }
-            if (toDelete.isNotEmpty() || toUpsert.isNotEmpty()) {
-                epg.refreshEpgLogos(providerId)
-            }
+            // Always refresh EPG artwork so icon updates on unchanged (sourceId, xmltvId) links propagate;
+            // SQL filters WHERE epgLogo IS NOT (...) so unchanged channels perform zero writes.
+            epg.refreshEpgLogos(providerId)
         }
         phase("write")
         android.util.Log.i(EpgImporter.TAG, "rematch $providerId phases (ms, cumulative):$phases (upserted=$upsertedCount, deleted=$deletedCount)")
@@ -244,14 +281,39 @@ class EpgMatcher(
         val result = MatchResult(matched = matched, unmatched = channels.size - matched, borrowed = borrowed.size)
         // Recompute fingerprint against post-write links so consecutive identical rematch calls skip cleanly.
         val postLinks = epg.links(providerId)
-        val postFp = computeFingerprint(channels, sources, rules, postLinks, mode, borrow, off, live)
+        val postFp = computeFingerprint(
+            channels = channels,
+            categories = categories,
+            allSources = allSources,
+            sources = sources,
+            sourceChannels = sourceChannels,
+            own = own,
+            rules = rules,
+            links = postLinks,
+            mode = mode,
+            borrow = borrow,
+            off = off,
+            live = live,
+        )
         lastInputFingerprints[providerId] = postFp to result
         result
     }
 
+    private fun fnv64(s: String): Long {
+        var h = -3750763034362895579L // FNV-1a 64-bit offset basis
+        for (i in 0 until s.length) {
+            h = (h xor s[i].code.toLong()) * 1099511628211L
+        }
+        return h
+    }
+
     private fun computeFingerprint(
         channels: List<ChannelEntity>,
+        categories: List<com.matflixtv.app.data.db.CategoryEntity>,
+        allSources: List<EpgSourceEntity>,
         sources: List<EpgSourceEntity>,
+        sourceChannels: List<Pair<EpgSourceEntity, List<com.matflixtv.app.data.db.EpgChannelEntity>>>,
+        own: Set<String>?,
         rules: List<com.matflixtv.app.data.db.NameRuleEntity>,
         links: List<EpgLinkEntity>,
         mode: List<GuideKind>,
@@ -259,33 +321,73 @@ class EpgMatcher(
         off: Set<String>,
         live: Set<String>,
     ): Long {
-        var h = 1469598103934665603L
+        var h = -3750763034362895579L
         fun mix(v: Long) { h = (h xor v) * 1099511628211L }
-        fun mixStr(s: String?) { mix((s?.hashCode() ?: 0).toLong()) }
+        fun mixStr(s: String?) {
+            if (s == null) {
+                mix(-1L)
+            } else {
+                mix(s.length.toLong())
+                mix(fnv64(s))
+            }
+        }
         mix(channels.size.toLong())
         for (c in channels) {
-            mix(c.id); mixStr(c.name); mixStr(c.tvgId); mix(c.categoryId ?: -1L)
+            mix(c.id); mixStr(c.name); mixStr(c.tvgId); mix(c.categoryId ?: -1L); mix(if (c.hidden) 1L else 0L)
+        }
+        mix(categories.size.toLong())
+        for (cat in categories) {
+            mix(cat.id); mixStr(cat.country); mix(if (cat.hidden) 1L else 0L)
+        }
+        if (own == null) {
+            mix(-1L)
+        } else {
+            mix(own.size.toLong())
+            for (u in own.sorted()) mixStr(u)
+        }
+        mix(allSources.size.toLong())
+        for (s in allSources) {
+            mix(s.id); mix(s.priority.toLong()); mix(s.gen.toLong()); mix(s.lastFetched ?: -1L); mixStr(s.url); mixStr(s.origin)
         }
         mix(sources.size.toLong())
         for (s in sources) {
-            mix(s.id); mix(s.priority.toLong()); mix(s.gen.toLong()); mix(s.lastFetched ?: -1L); mixStr(s.url)
+            mix(s.id); mix(s.priority.toLong()); mix(s.gen.toLong()); mix(s.lastFetched ?: -1L); mixStr(s.url); mixStr(s.origin)
+        }
+        mix(sourceChannels.size.toLong())
+        for ((s, rows) in sourceChannels) {
+            mix(s.id)
+            mix(rows.size.toLong())
+            for (r in rows) {
+                mixStr(r.xmltvId); mixStr(r.displayName); mixStr(r.icon)
+            }
         }
         mix(rules.size.toLong())
         for (r in rules) {
-            mix(r.id); mix(r.order.toLong()); mix(if (r.enabled) 1L else 0L); mixStr(r.pattern); mixStr(r.replacement)
+            mix(r.id); mix(r.order.toLong()); mix(if (r.enabled) 1L else 0L); mix(r.type.ordinal.toLong()); mixStr(r.pattern); mixStr(r.replacement)
         }
-        mix(links.size.toLong())
-        for (l in links) {
-            if (l.manual) { mix(l.channelId); mix(l.sourceId); mixStr(l.xmltvId) }
+        val sortedLinks = links.sortedBy { it.channelId }
+        mix(sortedLinks.size.toLong())
+        for (l in sortedLinks) {
+            mix(l.channelId); mix(l.sourceId); mixStr(l.xmltvId)
+            mix(if (l.manual) 1L else 0L)
+            mix(l.fillSourceId ?: -1L); mixStr(l.fillXmltvId)
         }
+        mix(mode.size.toLong())
         for (g in mode) mix(g.ordinal.toLong())
         mix(if (borrow) 1L else 0L)
         mix(off.size.toLong())
         for (o in off.sorted()) mixStr(o)
         mix(live.size.toLong())
+        var liveSum = 0L
         var liveXor = 0L
-        for (k in live) liveXor = liveXor xor k.hashCode().toLong()
-        mix(liveXor)
+        var liveSq = 0L
+        for (k in live) {
+            val kh = fnv64(k)
+            liveSum += kh
+            liveXor = liveXor xor kh
+            liveSq += kh * kh
+        }
+        mix(liveSum); mix(liveXor); mix(liveSq)
         return h
     }
 

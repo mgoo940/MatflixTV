@@ -201,6 +201,7 @@ class CatalogueSync(
         incoming: List<Category>,
         preserveExisting: Boolean = false,
         keepRemoteIds: Set<String> = emptySet(),
+        deleteMissing: Boolean = true,
     ): CatResult {
         val dao = db.categoryDao()
         val hideRules = db.ruleDao().hideRules(providerId, kind).mapNotNull {
@@ -229,7 +230,7 @@ class CatalogueSync(
             }
         }
         dao.upsert(rows)
-        val deletedIds = if (!preserveExisting) {
+        val deletedIds = if (!preserveExisting && deleteMissing) {
             val retain = if (keepRemoteIds.isEmpty()) unique.map { it.remoteId } else (unique.map { it.remoteId } + keepRemoteIds).distinct()
             dao.deleteMissing(providerId, kind, retain).toHashSet()
         } else {
@@ -246,8 +247,30 @@ class CatalogueSync(
         )
     }
 
+    private suspend fun pruneMissingCategories(
+        providerId: Long,
+        kind: Kind,
+        incoming: List<Category>,
+        keepRemoteIds: Set<String>,
+        base: CatResult,
+    ): CatResult {
+        val dao = db.categoryDao()
+        val unique = incoming.distinctBy { it.remoteId }
+        val retain = if (keepRemoteIds.isEmpty()) unique.map { it.remoteId } else (unique.map { it.remoteId } + keepRemoteIds).distinct()
+        val deletedIds = db.withTransaction { dao.deleteMissing(providerId, kind, retain).toHashSet() }
+        val persistedCats = dao.byRemoteIds(providerId, kind)
+        val hiddenCount = persistedCats.count { it.hidden }
+        return base.copy(
+            idByRemote = persistedCats.associate { it.remoteId to it.id },
+            visible = persistedCats.size - hiddenCount,
+            hidden = hiddenCount,
+            deletedIds = deletedIds,
+        )
+    }
+
     // No transaction around a whole kind (46k channels, 185k movies): new rows go in chunks, rows the provider changed
     // get a provider-columns-only update, unchanged rows aren't written at all, so user writes never wait long.
+    // Destructive pruning of removed items and categories only runs AFTER all batched writes complete without cancellation.
     private suspend fun syncLive(
         providerId: Long,
         cats: List<Category>,
@@ -258,7 +281,7 @@ class CatalogueSync(
     ): KindResult {
         val unique = channels.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.LIVE, unique.map { it.categoryRemoteId })
-        val c = db.withTransaction { syncCategories(providerId, Kind.LIVE, allCats, preserveExisting, keepCats) }
+        var c = db.withTransaction { syncCategories(providerId, Kind.LIVE, allCats, preserveExisting, keepCats, deleteMissing = false) }
         val dao = db.channelDao()
         val existingList = dao.byProvider(providerId)
         val existing = HashMap<String, ChannelEntity>(existingList.size * 4 / 3 + 1)
@@ -297,6 +320,7 @@ class CatalogueSync(
             saved(fresh.size + end, writes)
             idx = end
         }
+        currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
@@ -306,11 +330,14 @@ class CatalogueSync(
             }
             var gIdx = 0
             while (gIdx < gone.size) {
+                currentCoroutineContext().ensureActive()
                 val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
                 val ids = gone.subList(gIdx, end)
                 db.withTransaction { dao.unmergeFrom(ids); dao.deleteIds(ids); db.favouriteDao().deleteForItems(providerId, Kind.LIVE, ids) }
                 gIdx = end
             }
+            currentCoroutineContext().ensureActive()
+            c = pruneMissingCategories(providerId, Kind.LIVE, allCats, keepCats, c)
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=LIVE (partial response; retained existing entries)")
         }
@@ -335,14 +362,14 @@ class CatalogueSync(
         val unique = movies.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.MOVIE, unique.map { it.categoryRemoteId })
         val dao = db.movieDao()
-        // Read existing rows ONCE before category pruning to avoid two full-table scans on huge catalogues.
+        // Read existing rows ONCE before writes so we can protect on-demand persisted titles (categoryId == null) without extra scans.
         val existingList = dao.byProvider(providerId)
         val originallyNullCategoryIds = if (!preserveExisting) {
             existingList.mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
         } else {
             emptySet()
         }
-        val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats) }
+        var c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats, deleteMissing = false) }
         val existing = HashMap<String, MovieEntity>(existingList.size * 4 / 3 + 1)
         for (e in existingList) existing[e.remoteId] = e
         val t = now()
@@ -355,10 +382,9 @@ class CatalogueSync(
                 fresh += MovieEntity(providerId = providerId, categoryId = catId, remoteId = m.remoteId, name = m.name,
                     poster = m.poster, year = m.year, rating = m.rating, streamUrl = m.streamUrl, addedAt = m.added ?: t)
             } else {
-                val effectiveOldCatId = if (old.categoryId != null && old.categoryId in c.deletedIds) null else old.categoryId
                 val nextAdded = m.added ?: old.addedAt
                 if (old.name != m.name || old.poster != m.poster || old.year != m.year || old.rating != m.rating ||
-                    old.streamUrl != m.streamUrl || effectiveOldCatId != catId || old.addedAt != nextAdded
+                    old.streamUrl != m.streamUrl || old.categoryId != catId || old.addedAt != nextAdded
                 ) {
                     changed += MovieFromProvider(old.id, m.name, m.poster, m.year, m.rating, m.streamUrl, catId, nextAdded)
                 }
@@ -381,6 +407,7 @@ class CatalogueSync(
             saved(fresh.size + end, writes)
             idx = end
         }
+        currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
@@ -395,13 +422,13 @@ class CatalogueSync(
             }
             val gone = ArrayList<Long>()
             for (e in existingList) {
-                val curCat = if (e.categoryId != null && e.categoryId in c.deletedIds) null else e.categoryId
-                if (e.remoteId !in keep && curCat !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                if (e.remoteId !in keep && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
                     gone += e.id
                 }
             }
             var gIdx = 0
             while (gIdx < gone.size) {
+                currentCoroutineContext().ensureActive()
                 val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
                 val ids = gone.subList(gIdx, end)
                 db.withTransaction {
@@ -411,6 +438,8 @@ class CatalogueSync(
                 }
                 gIdx = end
             }
+            currentCoroutineContext().ensureActive()
+            c = pruneMissingCategories(providerId, Kind.MOVIE, allCats, keepCats, c)
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
@@ -436,7 +465,7 @@ class CatalogueSync(
         } else {
             emptySet()
         }
-        val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats) }
+        var c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats, deleteMissing = false) }
         val existing = HashMap<String, SeriesEntity>(existingList.size * 4 / 3 + 1)
         for (e in existingList) existing[e.remoteId] = e
         val t = now()
@@ -449,10 +478,9 @@ class CatalogueSync(
                 fresh += SeriesEntity(providerId = providerId, categoryId = catId, remoteId = s.remoteId, name = s.name,
                     poster = s.poster, year = s.year, rating = s.rating, addedAt = s.added ?: t)
             } else {
-                val effectiveOldCatId = if (old.categoryId != null && old.categoryId in c.deletedIds) null else old.categoryId
                 val nextAdded = s.added ?: old.addedAt
                 if (old.name != s.name || old.poster != s.poster || old.year != s.year || old.rating != s.rating ||
-                    effectiveOldCatId != catId || old.addedAt != nextAdded
+                    old.categoryId != catId || old.addedAt != nextAdded
                 ) {
                     changed += SeriesFromProvider(old.id, s.name, s.poster, s.year, s.rating, catId, nextAdded)
                 }
@@ -475,6 +503,7 @@ class CatalogueSync(
             saved(fresh.size + end, writes)
             idx = end
         }
+        currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
@@ -489,13 +518,13 @@ class CatalogueSync(
             }
             val gone = ArrayList<Long>()
             for (e in existingList) {
-                val curCat = if (e.categoryId != null && e.categoryId in c.deletedIds) null else e.categoryId
-                if (e.remoteId !in keep && curCat !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                if (e.remoteId !in keep && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
                     gone += e.id
                 }
             }
             var gIdx = 0
             while (gIdx < gone.size) {
+                currentCoroutineContext().ensureActive()
                 val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
                 val ids = gone.subList(gIdx, end)
                 db.withTransaction {
@@ -505,6 +534,8 @@ class CatalogueSync(
                 }
                 gIdx = end
             }
+            currentCoroutineContext().ensureActive()
+            c = pruneMissingCategories(providerId, Kind.SERIES, allCats, keepCats, c)
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }

@@ -368,6 +368,7 @@ class DuplicatePlaylistRecovery internal constructor(
         val series = db.seriesDao().countForProvider(p.id)
         val favs = db.favouriteDao().allForProvider(p.id).size
         val prog = db.progressDao().all(p.id).size
+        val catchUpProg = db.catchUpProgressDao().all(p.id).size
         val recents = db.recentDao().all(p.id).size
         val groups = db.customGroupDao().all(p.id).size
         val recordings = db.recordingDao().countForProvider(p.id)
@@ -383,7 +384,7 @@ class DuplicatePlaylistRecovery internal constructor(
             it.customName != null || it.pinned || it.parentalLock || it.locked ||
                 it.hidden || it.sortBy != SortBy.PLAYLIST
         }
-        val userScore = favs + prog + recents + groups * 2 + recordings * 3 + rules * 3 +
+        val userScore = favs + prog + catchUpProg + recents + groups * 2 + recordings * 3 + rules * 3 +
             reminders * 2 + manualLinks * 2 + editedChannels + editedCategories
         return CandidateScore(
             provider = p,
@@ -855,6 +856,60 @@ class DuplicatePlaylistRecovery internal constructor(
                 }
                 if (remappedCatchUp.isNotEmpty()) db.catchUpLinkDao().upsertAll(remappedCatchUp)
                 db.catchUpLinkDao().deleteForProvider(dup.id)
+
+                // 13b. Reconcile catch-up Continue Watching progress before duplicate provider/channels are removed.
+                val canonCatchUpProg = db.catchUpProgressDao().all(canonical.id)
+                    .associateBy { it.channelId to it.programmeStart }
+                    .toMutableMap()
+                for (dp in db.catchUpProgressDao().all(dup.id)) {
+                    val mappedChId = chIdMap[dp.channelId] ?: continue
+                    val mappedDonorId = chIdMap[dp.donorChannelId] ?: mappedChId
+                    val key = mappedChId to dp.programmeStart
+                    val existing = canonCatchUpProg[key]
+                    val merged = when {
+                        existing == null -> dp.copy(
+                            providerId = canonical.id,
+                            channelId = mappedChId,
+                            donorChannelId = mappedDonorId,
+                        )
+                        dp.updatedAt > existing.updatedAt -> dp.copy(
+                            providerId = canonical.id,
+                            channelId = mappedChId,
+                            donorChannelId = mappedDonorId,
+                        )
+                        dp.updatedAt == existing.updatedAt -> existing.copy(
+                            positionMs = maxOf(existing.positionMs, dp.positionMs),
+                            completed = existing.completed || dp.completed,
+                            dismissedAt = existing.dismissedAt ?: dp.dismissedAt,
+                        )
+                        else -> existing
+                    }
+                    if (merged != existing) {
+                        db.catchUpProgressDao().upsert(merged)
+                        canonCatchUpProg[key] = merged
+                    }
+                }
+                db.catchUpProgressDao().deleteForProvider(dup.id)
+
+                // 13c. Preserve deleted-recording tombstones and remap server/channel references from the duplicate.
+                val dupServerPrefix = "server:${dup.id}:"
+                for (tombstone in db.deletedRecordingDao().all()) {
+                    val mappedChannelId = tombstone.channelId?.let { chIdMap[it] ?: it }
+                    if (tombstone.fileKey.startsWith(dupServerPrefix)) {
+                        val remappedKey = "server:${canonical.id}:${tombstone.fileKey.removePrefix(dupServerPrefix)}"
+                        db.deletedRecordingDao().upsert(
+                            tombstone.copy(
+                                fileKey = remappedKey,
+                                channelId = mappedChannelId,
+                            ),
+                        )
+                        if (remappedKey != tombstone.fileKey) {
+                            db.deletedRecordingDao().delete(tombstone.fileKey)
+                        }
+                    } else if (mappedChannelId != tombstone.channelId) {
+                        db.deletedRecordingDao().upsert(tombstone.copy(channelId = mappedChannelId))
+                    }
+                }
 
                 // 14. Reconcile custom name rules & hide rules.
                 val canonNameRules = db.ruleDao().nameRules(canonical.id)

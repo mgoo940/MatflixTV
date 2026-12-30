@@ -71,6 +71,7 @@ internal fun shouldShowStremioSessionPrompt(
     isStremioContext: Boolean? = null,
 ): Boolean {
     if (prompt == null) return false
+    if (top == Screen.MultiWatch) return false
     if (top is Screen.Player && top.live) return false
     if (top is Screen.Player && isStremioContext == false) return false
     if (top is Screen.Detail && isStremioContext == false) return false

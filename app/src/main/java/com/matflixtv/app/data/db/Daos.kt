@@ -848,6 +848,12 @@ abstract class CatchUpProgressDao {
     )
     abstract suspend fun dismiss(providerId: Long, channelId: Long, programmeStart: Long, dismissedAt: Long)
 
+    @Query("SELECT * FROM catchup_progress WHERE providerId = :providerId")
+    abstract suspend fun all(providerId: Long): List<CatchUpProgressEntity>
+
+    @Query("DELETE FROM catchup_progress WHERE providerId = :providerId")
+    abstract suspend fun deleteForProvider(providerId: Long)
+
     @Query("DELETE FROM catchup_progress WHERE programmeStop < :beforeStopMs")
     abstract suspend fun deleteExpired(beforeStopMs: Long)
 
@@ -857,6 +863,9 @@ abstract class CatchUpProgressDao {
 
 @Dao
 abstract class DeletedRecordingDao {
+    @Query("SELECT * FROM deleted_recording")
+    abstract suspend fun all(): List<DeletedRecordingEntity>
+
     @Query("SELECT fileKey FROM deleted_recording")
     abstract suspend fun allKeys(): List<String>
 

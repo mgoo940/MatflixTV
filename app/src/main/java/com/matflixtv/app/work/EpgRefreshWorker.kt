@@ -56,6 +56,7 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
         var failed = 0
         val started = System.currentTimeMillis()
         val overdueOnly = inputData.getBoolean(OVERDUE, false)
+        val manualRefresh = inputData.getBoolean(MANUAL, false)
         // Android stops a job after 10 minutes and WorkManager restarts it; big guides on two playlists can take longer.
         // A restart skips what the stopped run already imported, so it carries on instead of starting over (#66). The run's
         // first start is kept on disk: Android may have killed the app too.
@@ -117,7 +118,7 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
             if (overdueOnly && failed - failedBefore == due.size) continue // nothing new to match
             val t = System.currentTimeMillis()
             stage(GuideStage.MATCHING, "", 0, 0, started)
-            val m = c.epgMatcher.rematch(p.id, mode)
+            val m = c.epgMatcher.rematch(p.id, mode, force = manualRefresh)
             Log.i(EpgImporter.TAG, "Provider ${p.id}: ${m.matched} matched (${m.borrowed} borrowed), ${m.unmatched} unmatched in ${System.currentTimeMillis() - t} ms")
             if (!p.type.mediaServer && settings.autoLinkCatchUp) {
                 runCatching { c.catchUpLinker.relink(p.id) }
@@ -172,6 +173,7 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
         fun overduePolicy(states: List<WorkInfo.State>) = if (WorkInfo.State.RUNNING in states) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE
 
         private const val OVERDUE = "overdue"
+        private const val MANUAL = "manual"
 
         /**
          * The app is back on screen: guides that are overdue are fetched now. In standby the periodic run fails (no network, or no
@@ -239,7 +241,14 @@ class EpgRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWo
                 // Update now on one waiting hours for its retry: start again now.
                 val retrying = all.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
                 (if (!automatic && retrying) ExistingWorkPolicy.REPLACE else policy(states, automatic, backlogOnly))?.let {
-                    wm.enqueueUniqueWork(NOW, it, OneTimeWorkRequestBuilder<EpgRefreshWorker>().setConstraints(network).build())
+                    wm.enqueueUniqueWork(
+                        NOW,
+                        it,
+                        OneTimeWorkRequestBuilder<EpgRefreshWorker>()
+                            .setConstraints(network)
+                            .setInputData(workDataOf(MANUAL to !automatic))
+                            .build(),
+                    )
                 }
             }, Runnable::run)
         }
