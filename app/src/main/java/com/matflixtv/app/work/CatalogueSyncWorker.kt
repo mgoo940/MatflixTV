@@ -170,6 +170,21 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                             confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
                         )
                         when (outcome) {
+                            com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED -> {
+                                Log.i(TAG, "Catalogue sync recovered Stremio session for provider ${p.id}; retrying sync once")
+                                try {
+                                    if (candidate.forceOnLaunch) {
+                                        c.providerRepository.syncNow(p.id)
+                                    } else {
+                                        c.providerRepository.syncIfStale(p.id, candidate.maxAge)
+                                    }
+                                } catch (retryErr: CancellationException) {
+                                    throw retryErr
+                                } catch (retryErr: Throwable) {
+                                    failed = true
+                                    Log.w(TAG, "Catalogue sync retry failed after Stremio recovery for provider ${p.id} error=${retryErr::class.simpleName}")
+                                }
+                            }
                             com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED ->
                                 Log.w(TAG, "Catalogue sync halted for Stremio provider ${p.id}: session confirmed expired")
                             com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ->

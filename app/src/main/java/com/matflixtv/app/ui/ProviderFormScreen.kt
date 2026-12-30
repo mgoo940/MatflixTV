@@ -105,6 +105,7 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
     var contentOff by rememberSaveable { mutableStateOf("") }
     var sendLogs by remember { mutableStateOf(false) }
     val firstRun = editing == null && vm.stack.collectAsState().value.size == 1
+    var autoLinkStremioConsent by rememberSaveable { mutableStateOf(true) }
     var page by rememberSaveable { mutableStateOf(if (firstRun) SetupPage.WELCOME else SetupPage.FORM) }
     // Where the form's focus starts: Save once there is something to send again or to correct, else its first row.
     var toSave by remember { mutableStateOf(false) }
@@ -160,7 +161,19 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                         agent = ""
                         name = MatflixConfig.XTREAM_PLAYLIST_NAME
                         if (user.isNotBlank() && pass.isNotBlank()) {
-                            vm.save(ProviderType.XTREAM, effectiveUrl, user, pass, "", "", editing, MatflixConfig.XTREAM_PLAYLIST_NAME, contentOff)
+                            val consentVisible = firstRun && page == SetupPage.FORM
+                            vm.save(
+                                ProviderType.XTREAM,
+                                effectiveUrl,
+                                user,
+                                pass,
+                                "",
+                                "",
+                                editing,
+                                MatflixConfig.XTREAM_PLAYLIST_NAME,
+                                contentOff,
+                                autoLinkStremioConsent = consentVisible && autoLinkStremioConsent,
+                            )
                             return@PhoneFormQr
                         }
                     }
@@ -193,6 +206,8 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                 flow = settingsVm.stremio,
                 onLinked = vm::completeStremioOnboarding,
                 onSkip = vm::skipStremioOnboarding,
+                autoLinkPlaylistId = state.providerId,
+                autoLinkConsent = state.stremioAutoLinkConsent,
             )
             return
         }
@@ -236,20 +251,53 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                 )
             } else if (!showAltServerField) {
                 altServerValidationError = null
-                vm.save(ProviderType.XTREAM, MatflixConfig.XTREAM_SERVER_URL, user, pass, "", "", null, MatflixConfig.XTREAM_PLAYLIST_NAME, contentOff)
+                vm.save(
+                    ProviderType.XTREAM,
+                    MatflixConfig.XTREAM_SERVER_URL,
+                    user,
+                    pass,
+                    "",
+                    "",
+                    null,
+                    MatflixConfig.XTREAM_PLAYLIST_NAME,
+                    contentOff,
+                    autoLinkStremioConsent = firstRun && autoLinkStremioConsent,
+                )
             } else {
                 val normalized = MatflixConfig.normalizeUrl(xtreamServerUrl)
                 if (normalized == null || MatflixConfig.isMatflixServer(normalized)) {
                     altServerValidationError = null
                     xtreamServerUrl = MatflixConfig.XTREAM_SERVER_URL
-                    vm.save(ProviderType.XTREAM, MatflixConfig.XTREAM_SERVER_URL, user, pass, "", "", null, MatflixConfig.XTREAM_PLAYLIST_NAME, contentOff)
+                    vm.save(
+                        ProviderType.XTREAM,
+                        MatflixConfig.XTREAM_SERVER_URL,
+                        user,
+                        pass,
+                        "",
+                        "",
+                        null,
+                        MatflixConfig.XTREAM_PLAYLIST_NAME,
+                        contentOff,
+                        autoLinkStremioConsent = firstRun && autoLinkStremioConsent,
+                    )
                 } else {
                     val validAlt = MatflixConfig.validateAlternativeServerUrl(normalized)
                     if (validAlt == null) {
                         altServerValidationError = invalidAltUrlMessage
                     } else if (user.trim().isEmpty() || pass.isEmpty()) {
                         altServerValidationError = null
-                        vm.save(ProviderType.XTREAM, validAlt, user, pass, "", "", null, MatflixConfig.XTREAM_PLAYLIST_NAME, contentOff)
+                        vm.save(
+                            ProviderType.XTREAM,
+                            validAlt,
+                            user,
+                            pass,
+                            "",
+                            "",
+                            null,
+                            MatflixConfig.XTREAM_PLAYLIST_NAME,
+                            contentOff,
+                            autoLinkStremioConsent = firstRun && autoLinkStremioConsent,
+                        )
                     } else if (confirmedOverride == validAlt || confirmedAltServerUrl == validAlt) {
                         altServerValidationError = null
                         xtreamServerUrl = validAlt
@@ -265,6 +313,7 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                             MatflixConfig.XTREAM_PLAYLIST_NAME,
                             contentOff,
                             alternativeServerConfirmed = true,
+                            autoLinkStremioConsent = firstRun && autoLinkStremioConsent,
                         )
                     } else {
                         altServerValidationError = null
@@ -390,6 +439,14 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                     value = name.ifBlank { stringResource(R.string.set_b_automatic) }, initial = name, saveLabel = stringResource(R.string.set_b_confirm)) { name = it } // "Save" here read as the form's Save (user, 2026-11-15)
             }
             if (editing == null && !isMatflixXtream) ContentRow(contentOff, save) { contentOff = it }
+            if (isNewMatflixXtream && firstRun) {
+                com.matflixtv.app.ui.settings.SwitchRow(
+                    title = stringResource(R.string.matflix_stremio_consent_title),
+                    explanation = stringResource(R.string.matflix_stremio_consent_body),
+                    checked = autoLinkStremioConsent,
+                    modifier = Modifier.testTag("matflix_stremio_consent_toggle"),
+                ) { autoLinkStremioConsent = it }
+            }
             FormButton(
                 stringResource(if (isNewMatflixXtream) R.string.set_b_matflix_sign_in else R.string.set_b_save),
                 Modifier.fillMaxWidth().focusRequester(save).testTag("provider_save_button"),

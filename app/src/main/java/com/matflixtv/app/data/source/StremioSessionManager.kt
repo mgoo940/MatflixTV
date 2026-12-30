@@ -50,6 +50,7 @@ data class StremioSessionPrompt(
 enum class StremioAuthMethod {
     QR_CODE,
     EMAIL_PASSWORD,
+    MATFLIX_AUTO,
     DIRECT_ADDONS,
     UNKNOWN,
 }
@@ -57,6 +58,7 @@ enum class StremioAuthMethod {
 /** High-level Stremio connection state for the Settings information panel. */
 enum class StremioConnectionStatus {
     CONNECTED,
+    RECONNECTING,
     SESSION_EXPIRED,
     FALLBACK_ACTIVE,
     CONNECTION_UNAVAILABLE,
@@ -85,10 +87,34 @@ enum class StremioAuthErrorClass {
 /** Outcome of [StremioSessionManager.confirmAndReportError]. */
 enum class StremioAuthConfirmOutcome {
     CONFIRMED_EXPIRED,
+    AUTO_RECONNECTED,
     RECOVERED_VALID,
     TRANSIENT_UNAVAILABLE,
     IGNORED_STALE_TOKEN,
     NOT_AUTH_ERROR,
+}
+
+/**
+ * Credential-free association linking an automatically authenticated Stremio account back to its
+ * Matflix TV Xtream playlist. Never stores a second copy of the password — only a one-way SHA-256
+ * digest of the playlist credentials so credential edits invalidate automatic reconnection safely.
+ */
+data class StremioAutoAssociation(
+    val playlistProviderId: Long,
+    val playlistCredentialDigest: String,
+    val verifiedIdentity: String,
+    val autoReconnectEnabled: Boolean = true,
+)
+
+/** Outcome returned by an automatic expired-session reauthentication delegate. */
+sealed interface StremioAutoRecoveryResult {
+    data class Recovered(
+        val newAuthKey: String,
+        val verifiedIdentity: String,
+        val addons: List<StremioAddon>? = null,
+    ) : StremioAutoRecoveryResult
+
+    data class Failed(val reason: String) : StremioAutoRecoveryResult
 }
 
 /** Credential-free summary of an installed Stremio add-on (never contains raw manifest URLs or secrets). */
@@ -126,6 +152,16 @@ data class StremioAccountMeta(
     val activeTokenDigest: String? = null,
     /** SHA-256 digest of the confirmed-invalid authKey so invalidation state survives restarts until reconnected. */
     val invalidatedTokenDigest: String? = null,
+    /** Associated Matflix TV Xtream playlist ID when this Stremio account was automatically linked. */
+    val associatedPlaylistId: Long? = null,
+    /** One-way SHA-256 digest of the associated playlist's server + username + password at link time. */
+    val associatedPlaylistCredentialDigest: String? = null,
+    /** Verified Stremio account identity recorded at automatic link time for reconnection verification. */
+    val verifiedIdentity: String? = null,
+    /** True only when this Stremio account was automatically linked from a Matflix TV playlist with user consent. */
+    val autoLinked: Boolean = false,
+    /** User preference permitting automatic expired-session reconnection for this automatically linked account. */
+    val autoReconnectEnabled: Boolean = false,
 )
 
 @Serializable
@@ -171,12 +207,15 @@ class StremioSessionManager(
     private val cachedAddonUrls = HashMap<Long, List<String>>()
     /** providerId -> credential-free persistent metadata. */
     private val accounts = HashMap<Long, StremioAccountMeta>()
-    /** Deduplicates concurrent invalid-session confirmation calls per "providerId:tokenDigest:generation". */
+    /** providerId -> SHA-256 hex digest of an expired token for which automatic recovery was already attempted once. */
+    private val autoRecoveryAttemptedTokens = HashMap<Long, String>()
+    /** Deduplicates concurrent invalid-session confirmation (and any follow-up automatic recovery) per "providerId:tokenDigest:generation". */
     private val inFlightConfirmations = ConcurrentHashMap<String, CompletableDeferred<StremioAuthConfirmOutcome>>()
     /** Listeners notified whenever a Stremio session or authoritative add-on list changes. */
     private val sessionChangeListeners = CopyOnWriteArrayList<(Long) -> Unit>()
 
     @Volatile private var loadedFromPrefs = false
+    @Volatile private var autoReconnectHandler: (suspend (providerId: Long, expiredAuthKey: String, expectedGeneration: Long, meta: StremioAccountMeta) -> StremioAutoRecoveryResult)? = null
 
     private val _prompt = MutableStateFlow<StremioSessionPrompt?>(null)
     val prompt: StateFlow<StremioSessionPrompt?> = _prompt.asStateFlow()
@@ -184,9 +223,20 @@ class StremioSessionManager(
     private val _metaByProvider = MutableStateFlow<Map<Long, StremioAccountMeta>>(emptyMap())
     val metaByProvider: StateFlow<Map<Long, StremioAccountMeta>> = _metaByProvider.asStateFlow()
 
+    private val _reconnectingProviders = MutableStateFlow<Set<Long>>(emptySet())
+    /** Stremio provider IDs currently undergoing silent automatic expired-session recovery. */
+    val reconnectingProviders: StateFlow<Set<Long>> = _reconnectingProviders.asStateFlow()
+
     private val _sessionRevision = MutableStateFlow(0L)
     /** Monotonically incremented whenever a Stremio session or authoritative add-on list changes. */
     val sessionRevision: StateFlow<Long> = _sessionRevision.asStateFlow()
+
+    /** Configures the delegate invoked once per confirmed-expired session for eligible auto-linked accounts. */
+    fun setAutoReconnectHandler(
+        handler: (suspend (providerId: Long, expiredAuthKey: String, expectedGeneration: Long, meta: StremioAccountMeta) -> StremioAutoRecoveryResult)?,
+    ) {
+        autoReconnectHandler = handler
+    }
 
     /** Registers a callback invoked when a provider's session is linked/reconnected/removed or its add-ons change. */
     fun addSessionChangeListener(listener: (Long) -> Unit) {
@@ -258,6 +308,7 @@ class StremioSessionManager(
         val authKey = provider.password.orEmpty()
         if (authKey.isBlank()) return StremioConnectionStatus.NOT_CONNECTED
         if (addonUrls(authKey) != null) return StremioConnectionStatus.CONNECTED
+        if (provider.id in _reconnectingProviders.value) return StremioConnectionStatus.RECONNECTING
         val (meta, hasUsableFallback) = synchronized(lock) {
             accounts[provider.id] to hasUsableFallbackAddonsLocked(provider.id)
         }
@@ -368,6 +419,13 @@ class StremioSessionManager(
         val existing = inFlightConfirmations.putIfAbsent(dedupKey, candidate)
         if (existing != null) {
             val outcome = existing.await()
+            if (outcome == StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                return if (synchronized(lock) { providerId in removedProviders }) {
+                    StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                } else {
+                    StremioAuthConfirmOutcome.AUTO_RECONNECTED
+                }
+            }
             if (isStaleSession(providerId, authKey, effectiveGen)) {
                 return StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
             }
@@ -406,32 +464,44 @@ class StremioSessionManager(
                 if (isStaleSession(providerId, authKey, effectiveGen)) {
                     StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
                 } else if (isStremioSessionExpiredError(confirmError)) {
-                    val canFallback = fallbackAllowed && getCachedAddonUrls(providerId).isNotEmpty()
-                    val ts = now()
-                    val applied = updateMetaIfCurrent(providerId, digest, effectiveGen) { cur ->
-                        cur.copy(
-                            fallbackActive = canFallback,
-                            temporarilyUnavailable = false,
-                            lastErrorClass = StremioAuthErrorClass.CONFIRMED_SESSION_EXPIRED,
-                            lastErrorOperation = operation,
-                            lastErrorConfirmed = true,
-                            lastErrorAtMs = ts,
-                            invalidatedTokenDigest = digest,
-                        )
-                    }
-                    if (!applied) {
-                        StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    // Attempt silent, single-shot automatic recovery for eligible auto-linked Matflix accounts
+                    // BEFORE marking the session expired or emitting any user-facing expiry prompt.
+                    val recoveryOutcome = attemptAutomaticRecoveryIfEligible(
+                        providerId = providerId,
+                        expiredAuthKey = authKey,
+                        expiredDigest = digest,
+                        expectedGeneration = effectiveGen,
+                    )
+                    if (recoveryOutcome != null) {
+                        recoveryOutcome
                     } else {
-                        markInvalidatedAndPrompt(
-                            providerId = providerId,
-                            providerName = providerName,
-                            authKey = authKey,
-                            userInitiated = userInitiated,
-                            fallbackActive = canFallback,
-                            expectedGeneration = effectiveGen,
-                            allowBackgroundPrompt = allowBackgroundPrompt,
-                        )
-                        StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
+                        val canFallback = fallbackAllowed && getCachedAddonUrls(providerId).isNotEmpty()
+                        val ts = now()
+                        val applied = updateMetaIfCurrent(providerId, digest, effectiveGen) { cur ->
+                            cur.copy(
+                                fallbackActive = canFallback,
+                                temporarilyUnavailable = false,
+                                lastErrorClass = StremioAuthErrorClass.CONFIRMED_SESSION_EXPIRED,
+                                lastErrorOperation = operation,
+                                lastErrorConfirmed = true,
+                                lastErrorAtMs = ts,
+                                invalidatedTokenDigest = digest,
+                            )
+                        }
+                        if (!applied) {
+                            StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                        } else {
+                            markInvalidatedAndPrompt(
+                                providerId = providerId,
+                                providerName = providerName,
+                                authKey = authKey,
+                                userInitiated = userInitiated,
+                                fallbackActive = canFallback,
+                                expectedGeneration = effectiveGen,
+                                allowBackgroundPrompt = allowBackgroundPrompt,
+                            )
+                            StremioAuthConfirmOutcome.CONFIRMED_EXPIRED
+                        }
                     }
                 } else {
                     // Transient network/5xx during confirmation: do NOT invalidate the session.
@@ -447,6 +517,110 @@ class StremioSessionManager(
             throw t
         } finally {
             inFlightConfirmations.remove(dedupKey, candidate)
+        }
+    }
+
+    /**
+     * Attempts silent automatic reauthentication at most once per confirmed-expired token for an
+     * automatically linked Matflix TV Stremio account with automatic reconnection enabled.
+     *
+     * Returns [StremioAuthConfirmOutcome.AUTO_RECONNECTED] on success, [StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN]
+     * if superseded during recovery, or `null` if ineligible or automatic recovery failed (caller should
+     * then fall through to standard expiry + direct add-on fallback handling).
+     */
+    private suspend fun attemptAutomaticRecoveryIfEligible(
+        providerId: Long,
+        expiredAuthKey: String,
+        expiredDigest: String,
+        expectedGeneration: Long,
+    ): StremioAuthConfirmOutcome? {
+        val handler = autoReconnectHandler ?: return null
+        val eligibleMeta: StremioAccountMeta? = synchronized(lock) {
+            if (isRequestStaleLocked(providerId, expiredDigest, expectedGeneration)) return@synchronized null
+            val meta = accounts[providerId] ?: return@synchronized null
+            if (!meta.autoLinked || !meta.autoReconnectEnabled) return@synchronized null
+            if (meta.associatedPlaylistId == null || meta.associatedPlaylistCredentialDigest.isNullOrBlank()) return@synchronized null
+            if (autoRecoveryAttemptedTokens[providerId] == expiredDigest) return@synchronized null
+            autoRecoveryAttemptedTokens[providerId] = expiredDigest
+            _reconnectingProviders.value = _reconnectingProviders.value + providerId
+            meta
+        }
+        if (eligibleMeta == null) return null
+
+        val result = try {
+            handler(providerId, expiredAuthKey, expectedGeneration, eligibleMeta)
+        } catch (ce: CancellationException) {
+            synchronized(lock) {
+                if (autoRecoveryAttemptedTokens[providerId] == expiredDigest) {
+                    autoRecoveryAttemptedTokens.remove(providerId)
+                }
+                _reconnectingProviders.value = _reconnectingProviders.value - providerId
+            }
+            throw ce
+        } catch (t: Throwable) {
+            logWarn("Automatic Stremio session recovery failed for provider=$providerId (${t.javaClass.simpleName})")
+            StremioAutoRecoveryResult.Failed(t.javaClass.simpleName)
+        } finally {
+            synchronized(lock) {
+                _reconnectingProviders.value = _reconnectingProviders.value - providerId
+            }
+        }
+
+        return when (result) {
+            is StremioAutoRecoveryResult.Recovered -> {
+                val newKey = result.newAuthKey
+                if (newKey.isBlank() || addonUrls(newKey) != null) return null
+                val newDigest = tokenDigest(newKey)
+                val cleanedUrls = result.addons?.map { it.manifestUrl.trim() }?.filter { it.isNotEmpty() }?.distinct()
+                val ts = now()
+                val committed = synchronized(lock) {
+                    if (isRequestStaleLocked(providerId, expiredDigest, expectedGeneration)) {
+                        false
+                    } else {
+                        sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
+                        invalidatedTokens.remove(providerId)
+                        dismissedTokens.remove(providerId)
+                        autoRecoveryAttemptedTokens.remove(providerId)
+                        activeTokens[providerId] = newDigest
+                        if (_prompt.value?.providerId == providerId) _prompt.value = null
+                        val cur = accounts[providerId] ?: eligibleMeta
+                        val nextSummaries = if (result.addons != null) buildAddonSummaries(result.addons, cur.addons) else cur.addons
+                        if (cleanedUrls != null) {
+                            cachedAddonUrls[providerId] = cleanedUrls
+                        }
+                        val normalizedId = result.verifiedIdentity.trim().lowercase(Locale.ROOT)
+                        accounts[providerId] = cur.copy(
+                            email = normalizedId.ifBlank { cur.email },
+                            verifiedIdentity = normalizedId.ifBlank { cur.verifiedIdentity },
+                            lastAuthSuccessMs = ts,
+                            addons = nextSummaries,
+                            fallbackActive = false,
+                            temporarilyUnavailable = false,
+                            lastErrorClass = StremioAuthErrorClass.NONE,
+                            lastErrorOperation = null,
+                            lastErrorConfirmed = false,
+                            lastErrorAtMs = null,
+                            activeTokenDigest = newDigest,
+                            invalidatedTokenDigest = null,
+                        )
+                        _metaByProvider.value = accounts.toMap()
+                        true
+                    }
+                }
+                if (!committed) {
+                    logInfo("Discarding stale automatic Stremio recovery for provider=$providerId")
+                    StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                } else {
+                    persistProviderState(providerId, syncAddonUrls = cleanedUrls != null)
+                    notifySessionChanged(providerId)
+                    logInfo("Stremio session automatically recovered for provider=$providerId")
+                    StremioAuthConfirmOutcome.AUTO_RECONNECTED
+                }
+            }
+            is StremioAutoRecoveryResult.Failed -> {
+                logWarn("Automatic Stremio session recovery unsuccessful for provider=$providerId (reason=${result.reason}); falling back")
+                null
+            }
         }
     }
 
@@ -563,6 +737,8 @@ class StremioSessionManager(
         authMethod: StremioAuthMethod,
         authKey: String,
         addons: List<StremioAddon>? = null,
+        autoAssociation: StremioAutoAssociation? = null,
+        preserveExistingAutoAssociation: Boolean = false,
     ) {
         ensureLoaded()
         val digest = authKey.takeIf { it.isNotBlank() && addonUrls(it) == null }?.let(::tokenDigest)
@@ -573,12 +749,39 @@ class StremioSessionManager(
             sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
+            autoRecoveryAttemptedTokens.remove(providerId)
+            _reconnectingProviders.value = _reconnectingProviders.value - providerId
             if (digest != null) activeTokens[providerId] = digest else activeTokens.remove(providerId)
             if (_prompt.value?.providerId == providerId) _prompt.value = null
             val cur = accounts[providerId] ?: StremioAccountMeta(providerId)
             val summaries = if (addons != null) buildAddonSummaries(addons, cur.addons) else cur.addons
             if (cleanedUrls != null) {
                 cachedAddonUrls[providerId] = cleanedUrls
+            }
+            val nextPlaylistId = when {
+                autoAssociation != null -> autoAssociation.playlistProviderId
+                preserveExistingAutoAssociation -> cur.associatedPlaylistId
+                else -> null
+            }
+            val nextCredDigest = when {
+                autoAssociation != null -> autoAssociation.playlistCredentialDigest
+                preserveExistingAutoAssociation -> cur.associatedPlaylistCredentialDigest
+                else -> null
+            }
+            val nextVerifiedId = when {
+                autoAssociation != null -> autoAssociation.verifiedIdentity.trim().lowercase(Locale.ROOT)
+                preserveExistingAutoAssociation -> cur.verifiedIdentity ?: email?.trim()?.lowercase(Locale.ROOT)
+                else -> email?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            }
+            val nextAutoLinked = when {
+                autoAssociation != null -> true
+                preserveExistingAutoAssociation -> cur.autoLinked
+                else -> false
+            }
+            val nextAutoReconnect = when {
+                autoAssociation != null -> autoAssociation.autoReconnectEnabled
+                preserveExistingAutoAssociation -> cur.autoReconnectEnabled
+                else -> false
             }
             accounts[providerId] = cur.copy(
                 email = email?.trim()?.takeIf { it.isNotEmpty() } ?: cur.email,
@@ -594,12 +797,85 @@ class StremioSessionManager(
                 lastErrorAtMs = null,
                 activeTokenDigest = digest,
                 invalidatedTokenDigest = null,
+                associatedPlaylistId = nextPlaylistId,
+                associatedPlaylistCredentialDigest = nextCredDigest,
+                verifiedIdentity = nextVerifiedId,
+                autoLinked = nextAutoLinked,
+                autoReconnectEnabled = nextAutoReconnect,
             )
             _metaByProvider.value = accounts.toMap()
         }
         persistProviderState(providerId, syncAddonUrls = cleanedUrls != null)
         notifySessionChanged(providerId)
-        logInfo("Stremio account linked for provider=$providerId (method=$authMethod, addons=${addons?.size ?: -1})")
+        logInfo("Stremio account linked for provider=$providerId (method=$authMethod, autoLinked=${autoAssociation != null || preserveExistingAutoAssociation}, addons=${addons?.size ?: -1})")
+    }
+
+    /** Updates the user's automatic-reconnection preference for an automatically linked Stremio account. */
+    suspend fun setAutoReconnectEnabled(providerId: Long, enabled: Boolean): Boolean {
+        ensureLoaded()
+        val changed = synchronized(lock) {
+            if (providerId in removedProviders) return@synchronized false
+            val cur = accounts[providerId] ?: return@synchronized false
+            if (!cur.autoLinked || cur.associatedPlaylistId == null) return@synchronized false
+            if (cur.autoReconnectEnabled == enabled) return@synchronized false
+            accounts[providerId] = cur.copy(autoReconnectEnabled = enabled)
+            _metaByProvider.value = accounts.toMap()
+            true
+        }
+        if (changed) {
+            persistProviderState(providerId, syncAddonUrls = false)
+            logInfo("Updated Stremio auto-reconnect for provider=$providerId to $enabled")
+        }
+        return changed
+    }
+
+    /**
+     * Invalidates or clears automatic Stremio account associations linked to [playlistProviderId]
+     * (e.g. when the Matflix TV playlist's credentials change or the playlist is deleted).
+     */
+    suspend fun invalidateAutoAssociationForPlaylist(playlistProviderId: Long) {
+        ensureLoaded()
+        val affected = synchronized(lock) {
+            val ids = ArrayList<Long>()
+            accounts.forEach { (stremioId, meta) ->
+                if (meta.associatedPlaylistId == playlistProviderId) {
+                    accounts[stremioId] = meta.copy(
+                        associatedPlaylistId = null,
+                        associatedPlaylistCredentialDigest = null,
+                        autoLinked = false,
+                        autoReconnectEnabled = false,
+                    )
+                    autoRecoveryAttemptedTokens.remove(stremioId)
+                    ids += stremioId
+                }
+            }
+            if (ids.isNotEmpty()) _metaByProvider.value = accounts.toMap()
+            ids
+        }
+        affected.forEach { stremioId ->
+            persistProviderState(stremioId, syncAddonUrls = false)
+            logInfo("Invalidated automatic Stremio association for provider=$stremioId after playlist=$playlistProviderId change")
+        }
+    }
+
+    /** Remaps automatic Stremio associations from a removed duplicate playlist ID to its canonical playlist ID. */
+    suspend fun remapAssociatedPlaylist(fromPlaylistId: Long, toPlaylistId: Long) {
+        if (fromPlaylistId == toPlaylistId) return
+        ensureLoaded()
+        val affected = synchronized(lock) {
+            val ids = ArrayList<Long>()
+            accounts.forEach { (stremioId, meta) ->
+                if (meta.associatedPlaylistId == fromPlaylistId) {
+                    accounts[stremioId] = meta.copy(associatedPlaylistId = toPlaylistId)
+                    ids += stremioId
+                }
+            }
+            if (ids.isNotEmpty()) _metaByProvider.value = accounts.toMap()
+            ids
+        }
+        affected.forEach { stremioId ->
+            persistProviderState(stremioId, syncAddonUrls = false)
+        }
     }
 
     /**
@@ -694,6 +970,8 @@ class StremioSessionManager(
                 activeTokens.remove(providerId)
                 invalidatedTokens.remove(providerId)
                 dismissedTokens.remove(providerId)
+                autoRecoveryAttemptedTokens.remove(providerId)
+                _reconnectingProviders.value = _reconnectingProviders.value - providerId
                 cachedAddonUrls.remove(providerId)
                 if (_prompt.value?.providerId == providerId) _prompt.value = null
             } else if (isRequestStaleLocked(providerId, digest = null, expectedGeneration = expectedGeneration)) {
@@ -710,6 +988,11 @@ class StremioSessionManager(
                 temporarilyUnavailable = false,
                 activeTokenDigest = null,
                 invalidatedTokenDigest = null,
+                associatedPlaylistId = if (isExplicitLink) null else cur.associatedPlaylistId,
+                associatedPlaylistCredentialDigest = if (isExplicitLink) null else cur.associatedPlaylistCredentialDigest,
+                verifiedIdentity = if (isExplicitLink) null else cur.verifiedIdentity,
+                autoLinked = if (isExplicitLink) false else cur.autoLinked,
+                autoReconnectEnabled = if (isExplicitLink) false else cur.autoReconnectEnabled,
             )
             _metaByProvider.value = accounts.toMap()
             true
@@ -897,6 +1180,8 @@ class StremioSessionManager(
             sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
+            autoRecoveryAttemptedTokens.remove(providerId)
+            _reconnectingProviders.value = _reconnectingProviders.value - providerId
             if (isDirectKey) {
                 activeTokens.remove(providerId)
                 cachedAddonUrls.remove(providerId)
@@ -929,6 +1214,8 @@ class StremioSessionManager(
             removedProviders.add(providerId)
             invalidatedTokens.remove(providerId)
             dismissedTokens.remove(providerId)
+            autoRecoveryAttemptedTokens.remove(providerId)
+            _reconnectingProviders.value = _reconnectingProviders.value - providerId
             activeTokens.remove(providerId)
             cachedAddonUrls.remove(providerId)
             accounts.remove(providerId)
@@ -967,8 +1254,9 @@ class StremioSessionManager(
             val errClass = meta?.lastErrorClass ?: StremioAuthErrorClass.NONE
             val errOp = meta?.lastErrorOperation ?: "none"
             val errConf = meta?.lastErrorConfirmed ?: false
-            "Stremio[id=${p.id}]: status=$status method=$method linkedAge=$linkedAge lastAuthAge=$lastAuthAge " +
-                "lastSyncAge=$lastSyncAge addons=$addonCount fallbackSetting=$fallbackSettingOn fallbackActive=${meta?.fallbackActive == true} " +
+            "Stremio[id=${p.id}]: status=$status method=$method autoLinked=${meta?.autoLinked == true} autoReconnect=${meta?.autoReconnectEnabled == true} " +
+                "linkedAge=$linkedAge lastAuthAge=$lastAuthAge lastSyncAge=$lastSyncAge addons=$addonCount " +
+                "fallbackSetting=$fallbackSettingOn fallbackActive=${meta?.fallbackActive == true} " +
                 "lastErr=$errClass op=$errOp confirmed=$errConf"
         }
     }
@@ -1011,6 +1299,18 @@ class StremioSessionManager(
         internal fun tokenDigest(value: String): String {
             val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
+        }
+
+        /**
+         * Computes a one-way SHA-256 digest of a Matflix TV Xtream playlist's normalized server URL,
+         * username, and password so automatic Stremio session recovery can verify that the associated
+         * playlist's credentials have not changed without storing a second copy of the password.
+         */
+        fun playlistCredentialDigest(serverUrl: String?, username: String?, password: String?): String? {
+            val normUrl = MatflixConfig.normalizeUrl(serverUrl)?.lowercase(Locale.ROOT) ?: return null
+            val user = username?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val pass = password?.takeIf { it.isNotEmpty() } ?: return null
+            return tokenDigest("matflix-xtream-cred|$normUrl|$user|$pass")
         }
 
         private fun formatAge(deltaMs: Long): String {

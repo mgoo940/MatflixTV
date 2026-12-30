@@ -113,6 +113,7 @@ data class FormState(
     val keyAnyway: Boolean = false,
     val stremioEligible: Boolean = false,
     val stremioOffer: Boolean = false,
+    val stremioAutoLinkConsent: Boolean = false,
 )
 
 internal fun hasLinkedStremioAccount(providers: List<ProviderEntity>): Boolean =
@@ -559,7 +560,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A blank [name] keeps the automatic one: the URL's host. */
     fun save(type: ProviderType, url: String, username: String, password: String, epgUrls: String, userAgent: String, editing: ProviderEntity? = null, name: String = "", contentOff: String = "",
-             keyChecked: Boolean = false, alternativeServerConfirmed: Boolean = false) {
+             keyChecked: Boolean = false, alternativeServerConfirmed: Boolean = false, autoLinkStremioConsent: Boolean = false) {
         val dispatcharr = type == ProviderType.DISPATCHARR
         val isMatflixXtream = type == ProviderType.XTREAM
         val trimmed = when {
@@ -615,7 +616,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             epgOverrideUrls = epgUrls.split('\n', ',', ' ').map { it.trim() }.filter { it.isNotEmpty() },
             lastSync = null, contentOff = contentOff,
         )
-        startImport(FormState(busy = true, load = LoadState.of(), name = entity.name, m3u = type == ProviderType.M3U, matflix = isMatflixXtream || MatflixConfig.isMatflixServer(trimmed))) { show ->
+        startImport(
+            FormState(
+                busy = true,
+                load = LoadState.of(),
+                name = entity.name,
+                m3u = type == ProviderType.M3U,
+                matflix = isMatflixXtream || MatflixConfig.isMatflixServer(trimmed),
+                stremioAutoLinkConsent = isMatflixXtream && autoLinkStremioConsent,
+            ),
+        ) { show ->
             var addResult: com.matflixtv.app.data.repo.AddProviderResult? = null
             try {
                 val res = withContext(NonCancellable) { c.providerRepository.addOrUpdate(entity) } // cancelled inside, it would be added with no id to undo
@@ -801,6 +811,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 newUsername = new.username,
                 newServerKey = new.url,
             ) == com.matflixtv.app.data.subscription.AccountContinuity.ACCOUNT_CHANGED
+        val credentialsChanged = old.type == ProviderType.XTREAM && new.type == ProviderType.XTREAM && (
+            old.username != new.username ||
+                old.password != new.password ||
+                MatflixConfig.normalizeUrl(old.url) != MatflixConfig.normalizeUrl(new.url)
+            )
         startImport(FormState(busy = true, load = LoadState.of(), job = FormJob.EDIT, name = new.name, m3u = new.type == ProviderType.M3U, matflix = new.type == ProviderType.XTREAM || MatflixConfig.isMatflixServer(new.url), guide = guide)) { show ->
             val duplicate = c.providerRepository.findXtreamDuplicate(new, excludingId = old.id)
             if (duplicate != null) {
@@ -813,6 +828,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             c.providerRepository.update(new)
             try {
                 val r = c.providerRepository.syncNow(new.id, onStage = { s -> show { it.copy(load = it.load?.after(s, System.currentTimeMillis())) } })
+                if (credentialsChanged) {
+                    // Never send newly edited playlist credentials to Stremio automatically; require explicit confirmation.
+                    c.stremioSession.invalidateAutoAssociationForPlaylist(new.id)
+                }
                 if (accountChanged && subscriptionPrompt.value?.providerId == new.id) {
                     subscriptionPrompt.value = null
                     subscriptionDialogStatus.value = null
@@ -852,6 +871,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             c.settings.update { s -> if (id in s.lastGuideCategories) s.copy(lastGuideCategories = s.lastGuideCategories - id) else s }
             c.subscriptions.removeProvider(id)
             c.stremioSession.clearAccountData(id)
+            c.stremioSession.invalidateAutoAssociationForPlaylist(id)
             c.clearStremioCaches()
             if (subscriptionPrompt.value?.providerId == id) {
                 subscriptionPrompt.value = null

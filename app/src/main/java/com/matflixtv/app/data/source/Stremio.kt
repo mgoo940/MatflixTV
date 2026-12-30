@@ -466,16 +466,26 @@ class StremioSource(
     private val providerName: String = "Stremio",
     private val sessionManager: StremioSessionManager? = null,
     private val allowAddonFallback: suspend () -> Boolean = { true },
+    private val resolveAuthKey: (suspend () -> String?)? = null,
 ) : PlaylistSource {
     private val requestPermits = Semaphore(4)
     private val inFlightMeta = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
     private val inFlightStreams = ConcurrentHashMap<String, CompletableDeferred<StremioStreamResult>>()
 
+    @Volatile private var activeAuthKey: String = authKey
     @Volatile private var addonCache: List<StremioAddon>? = null
     @Volatile private var usingFallbackAddons: Boolean = false
     @Volatile private var cachedSessionRevision: Long = -1L
 
-    private fun syncRevisionAndClearIfChanged(sm: StremioSessionManager) {
+    private suspend fun refreshActiveAuthKey(): String {
+        val resolved = resolveAuthKey?.invoke()?.takeIf { it.isNotBlank() }
+        if (resolved != null) {
+            activeAuthKey = resolved
+        }
+        return activeAuthKey
+    }
+
+    private fun syncRevisionAndClearIfChanged(sm: StremioSessionManager): Boolean {
         val currentRevision = sm.sessionRevision.value
         if (cachedSessionRevision != currentRevision) {
             addonCache = null
@@ -487,13 +497,15 @@ class StremioSource(
             val streams = inFlightStreams.values.toList()
             inFlightStreams.clear()
             streams.forEach { it.cancel() }
+            return true
         }
+        return false
     }
 
-    private fun checkSessionCurrent(session: StremioSessionHandle?) {
+    private fun checkSessionCurrent(session: StremioSessionHandle?, key: String = activeAuthKey) {
         val sm = sessionManager ?: return
         if (providerId <= 0L || session == null) return
-        if (sm.isStaleSession(providerId, authKey, session.generation)) {
+        if (sm.isStaleSession(providerId, key, session.generation)) {
             throw StremioStaleSessionException(providerId)
         }
     }
@@ -502,24 +514,28 @@ class StremioSource(
         userInitiated: Boolean = false,
         allowBackgroundPrompt: Boolean = true,
     ): List<StremioAddon> {
-        val directOnly = addonUrls(authKey) != null
         val sm = sessionManager
         if (sm == null || providerId <= 0L) {
-            return addonCache ?: auth.addons(authKey).also { addonCache = it }
+            val key = activeAuthKey
+            return addonCache ?: auth.addons(key).also { addonCache = it }
         }
         sm.ensureLoaded()
-        syncRevisionAndClearIfChanged(sm)
-        val session = sm.captureSession(providerId, authKey)
-        checkSessionCurrent(session)
+        if (syncRevisionAndClearIfChanged(sm)) {
+            refreshActiveAuthKey()
+        }
+        val key = activeAuthKey
+        val directOnly = addonUrls(key) != null
+        val session = sm.captureSession(providerId, key)
+        checkSessionCurrent(session, key)
         if (directOnly) {
             addonCache?.let { return it }
-            val loaded = auth.addons(authKey)
+            val loaded = auth.addons(key)
             val accepted = sm.recordDirectAddons(
                 providerId = providerId,
                 addons = loaded,
                 expectedGeneration = session.generation,
             )
-            if (!accepted || sm.isStaleSession(providerId, authKey, session.generation)) {
+            if (!accepted || sm.isStaleSession(providerId, key, session.generation)) {
                 throw StremioStaleSessionException(providerId)
             }
             usingFallbackAddons = false
@@ -528,15 +544,15 @@ class StremioSource(
             return loaded
         }
         val fallbackOn = allowAddonFallback()
-        if (sm.isInvalidated(providerId, authKey)) {
+        if (sm.isInvalidated(providerId, key)) {
             if (fallbackOn) {
                 addonCache?.takeIf { usingFallbackAddons }?.let { return it }
                 val cachedUrls = sm.getCachedAddonUrls(providerId)
                 if (cachedUrls.isNotEmpty()) {
                     val directLoaded = auth.addons(STREMIO_ADDONS + cachedUrls.joinToString("\n"))
-                    checkSessionCurrent(session)
+                    checkSessionCurrent(session, key)
                     val applied = sm.setFallbackActive(providerId, true, expectedGeneration = session.generation)
-                    if (!applied || sm.isStaleSession(providerId, authKey, session.generation)) {
+                    if (!applied || sm.isStaleSession(providerId, key, session.generation)) {
                         throw StremioStaleSessionException(providerId)
                     }
                     usingFallbackAddons = true
@@ -545,13 +561,13 @@ class StremioSource(
                     return directLoaded
                 }
             }
-            checkSessionCurrent(session)
+            checkSessionCurrent(session, key)
             sm.setFallbackActive(providerId, false, expectedGeneration = session.generation)
             if (userInitiated) {
                 sm.notifyAlreadyInvalidated(
                     providerId = providerId,
                     providerName = providerName,
-                    authKey = authKey,
+                    authKey = key,
                     userInitiated = true,
                     fallbackActive = false,
                     expectedGeneration = session.generation,
@@ -562,14 +578,14 @@ class StremioSource(
 
         addonCache?.takeIf { !usingFallbackAddons }?.let { return it }
         return try {
-            val loaded = auth.addons(authKey)
+            val loaded = auth.addons(key)
             val accepted = sm.recordAuthSuccess(
                 providerId = providerId,
-                authKey = authKey,
+                authKey = key,
                 addons = loaded,
                 expectedGeneration = session.generation,
             )
-            if (!accepted || sm.isStaleSession(providerId, authKey, session.generation)) {
+            if (!accepted || sm.isStaleSession(providerId, key, session.generation)) {
                 throw StremioStaleSessionException(providerId)
             }
             usingFallbackAddons = false
@@ -582,28 +598,48 @@ class StremioSource(
             val outcome = sm.confirmAndReportError(
                 providerId = providerId,
                 providerName = providerName,
-                authKey = authKey,
+                authKey = key,
                 operation = "addonCollectionGet",
                 error = t,
                 userInitiated = userInitiated,
                 fallbackAllowed = fallbackOn,
                 expectedGeneration = session.generation,
                 allowBackgroundPrompt = allowBackgroundPrompt,
-                confirmAuth = { key -> auth.userIdentity(key) },
+                confirmAuth = { candidateKey -> auth.userIdentity(candidateKey) },
             )
             when (outcome) {
                 StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN -> {
                     throw StremioStaleSessionException(providerId)
                 }
+                StremioAuthConfirmOutcome.AUTO_RECONNECTED -> {
+                    val freshKey = refreshActiveAuthKey()
+                    if (freshKey.isBlank()) throw StremioSessionExpiredException(providerId)
+                    val newSession = sm.captureSession(providerId, freshKey)
+                    checkSessionCurrent(newSession, freshKey)
+                    val retried = auth.addons(freshKey)
+                    val accepted = sm.recordAuthSuccess(
+                        providerId = providerId,
+                        authKey = freshKey,
+                        addons = retried,
+                        expectedGeneration = newSession.generation,
+                    )
+                    if (!accepted || sm.isStaleSession(providerId, freshKey, newSession.generation)) {
+                        throw StremioStaleSessionException(providerId)
+                    }
+                    usingFallbackAddons = false
+                    addonCache = retried
+                    cachedSessionRevision = sm.sessionRevision.value
+                    retried
+                }
                 StremioAuthConfirmOutcome.CONFIRMED_EXPIRED -> {
-                    checkSessionCurrent(session)
+                    checkSessionCurrent(session, key)
                     if (fallbackOn) {
                         val cachedUrls = sm.getCachedAddonUrls(providerId)
                         if (cachedUrls.isNotEmpty()) {
                             val directLoaded = auth.addons(STREMIO_ADDONS + cachedUrls.joinToString("\n"))
-                            checkSessionCurrent(session)
+                            checkSessionCurrent(session, key)
                             val applied = sm.setFallbackActive(providerId, true, expectedGeneration = session.generation)
-                            if (!applied || sm.isStaleSession(providerId, authKey, session.generation)) {
+                            if (!applied || sm.isStaleSession(providerId, key, session.generation)) {
                                 throw StremioStaleSessionException(providerId)
                             }
                             usingFallbackAddons = true
@@ -615,15 +651,15 @@ class StremioSource(
                     throw StremioSessionExpiredException(providerId)
                 }
                 StremioAuthConfirmOutcome.RECOVERED_VALID -> {
-                    checkSessionCurrent(session)
-                    val retried = auth.addons(authKey)
+                    checkSessionCurrent(session, key)
+                    val retried = auth.addons(key)
                     val accepted = sm.recordAuthSuccess(
                         providerId = providerId,
-                        authKey = authKey,
+                        authKey = key,
                         addons = retried,
                         expectedGeneration = session.generation,
                     )
-                    if (!accepted || sm.isStaleSession(providerId, authKey, session.generation)) {
+                    if (!accepted || sm.isStaleSession(providerId, key, session.generation)) {
                         throw StremioStaleSessionException(providerId)
                     }
                     usingFallbackAddons = false
@@ -632,7 +668,7 @@ class StremioSource(
                     retried
                 }
                 else -> {
-                    checkSessionCurrent(session)
+                    checkSessionCurrent(session, key)
                     throw t
                 }
             }
@@ -663,8 +699,9 @@ class StremioSource(
 
     /** The same title in several catalogs is kept once, in the first (a title has one category). */
     private suspend fun <T> list(kind: Kind, make: (JsonElement, String) -> T): List<T> = coroutineScope {
-        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
-        val rows = catalogs(kind).map { (a, c) ->
+        val cats = catalogs(kind)
+        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
+        val rows = cats.map { (a, c) ->
             async {
                 requestPermits.withPermit {
                     c.key to try {
@@ -694,8 +731,8 @@ class StremioSource(
     override suspend fun moviesIn(cat: String, since: Long?, fetched: (Int, Int?) -> Unit) = catalog(Kind.MOVIE, cat, fetched) { m, c -> movie(m, c) }
     override suspend fun seriesIn(cat: String, since: Long?, fetched: (Int, Int?) -> Unit) = catalog(Kind.SERIES, cat, fetched) { m, c -> series(m, c) }
     private suspend fun <T> catalog(kind: Kind, cat: String, fetched: (Int, Int?) -> Unit, make: (JsonElement, String) -> T): LibraryPage<T> {
-        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
         val (a, c) = catalogs(kind).first { it.second.key == cat }
+        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
         val metas = try {
             items(a, c, fetched)
         } catch (ce: CancellationException) {
@@ -709,7 +746,9 @@ class StremioSource(
     }
 
     private suspend fun meta(type: String, id: String, allowBackgroundPrompt: Boolean = true): JsonElement? {
-        sessionManager?.takeIf { providerId > 0L }?.let(::syncRevisionAndClearIfChanged)
+        sessionManager?.takeIf { providerId > 0L }?.let { sm ->
+            if (syncRevisionAndClearIfChanged(sm)) refreshActiveAuthKey()
+        }
         val key = "$type:$id"
         val candidate = CompletableDeferred<JsonElement?>()
         val existing = inFlightMeta.putIfAbsent(key, candidate)
@@ -727,8 +766,8 @@ class StremioSource(
     }
 
     private suspend fun fetchMeta(type: String, id: String, allowBackgroundPrompt: Boolean = true): JsonElement? {
-        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
         val list = addons(userInitiated = false, allowBackgroundPrompt = allowBackgroundPrompt)
+        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
         val found = list.filter { it.serves("meta", type, id) }.firstNotNullOfOrNull { a ->
             requestPermits.withPermit {
                 try {
@@ -807,7 +846,9 @@ class StremioSource(
      * add-on timeout, add-on unavailable, or no playable direct streams).
      */
     suspend fun streamsResult(play: String, userInitiated: Boolean = true): StremioStreamResult {
-        sessionManager?.takeIf { providerId > 0L }?.let(::syncRevisionAndClearIfChanged)
+        sessionManager?.takeIf { providerId > 0L }?.let { sm ->
+            if (syncRevisionAndClearIfChanged(sm)) refreshActiveAuthKey()
+        }
         val candidate = CompletableDeferred<StremioStreamResult>()
         val existing = inFlightStreams.putIfAbsent(play, candidate)
         if (existing != null) return existing.await()
@@ -826,17 +867,17 @@ class StremioSource(
     private suspend fun resolveStreamsUncached(play: String, userInitiated: Boolean): StremioStreamResult {
         val (type, id) = play.removePrefix(STREMIO_PLAY).split('/', limit = 2).takeIf { it.size == 2 }
             ?: return StremioStreamResult.Failure(StremioStreamFailureReason.NO_PLAYABLE_STREAMS)
-        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
-        checkSessionCurrent(session)
+        val preSession = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
+        checkSessionCurrent(preSession)
         val loadedAddons = try {
             addons(userInitiated = userInitiated)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: StremioSessionExpiredException) {
-            checkSessionCurrent(session)
+            checkSessionCurrent(preSession)
             return StremioStreamResult.Failure(StremioStreamFailureReason.SESSION_EXPIRED, fallbackActive = false)
         } catch (t: Throwable) {
-            checkSessionCurrent(session)
+            checkSessionCurrent(preSession)
             val reason = if (isStremioSessionExpiredError(t)) {
                 StremioStreamFailureReason.SESSION_EXPIRED
             } else {
@@ -845,6 +886,8 @@ class StremioSource(
             return StremioStreamResult.Failure(reason, fallbackActive = usingFallbackAddons)
         }
 
+        // Capture post-addon session handle so seamless automatic recovery does not look stale during stream fetches.
+        val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
         val matching = loadedAddons.filter { it.serves("stream", type, id) }
         if (matching.isEmpty()) {
             checkSessionCurrent(session)
@@ -916,13 +959,18 @@ class StremioSource(
     // Account-authenticated watch-history sync is suspended while direct add-on fallback is active (or session expired).
     override suspend fun resumePoints(): List<ResumePoint> {
         val sm = sessionManager
-        val session = sm?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
-        if (sm != null && providerId > 0L && (sm.isStaleSession(providerId, authKey, session?.generation) || sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, authKey))) {
+        if (sm != null && providerId > 0L) {
+            sm.ensureLoaded()
+            if (syncRevisionAndClearIfChanged(sm)) refreshActiveAuthKey()
+        }
+        val key = activeAuthKey
+        val session = sm?.takeIf { providerId > 0L }?.captureSession(providerId, key)
+        if (sm != null && providerId > 0L && (sm.isStaleSession(providerId, key, session?.generation) || sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, key))) {
             return emptyList()
         }
         return try {
-            val points = auth.continueWatching(authKey)
-            if (sm != null && providerId > 0L && sm.isStaleSession(providerId, authKey, session?.generation)) {
+            val points = auth.continueWatching(key)
+            if (sm != null && providerId > 0L && sm.isStaleSession(providerId, key, session?.generation)) {
                 return emptyList()
             }
             points
@@ -930,17 +978,31 @@ class StremioSource(
             throw ce
         } catch (t: Throwable) {
             if (sm != null && providerId > 0L) {
-                sm.confirmAndReportError(
+                val outcome = sm.confirmAndReportError(
                     providerId = providerId,
                     providerName = providerName,
-                    authKey = authKey,
+                    authKey = key,
                     operation = "datastoreGet",
                     error = t,
                     userInitiated = false,
                     fallbackAllowed = allowAddonFallback(),
                     expectedGeneration = session?.generation,
-                    confirmAuth = { key -> auth.userIdentity(key) },
+                    confirmAuth = { candidateKey -> auth.userIdentity(candidateKey) },
                 )
+                if (outcome == StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                    val freshKey = refreshActiveAuthKey()
+                    if (freshKey.isNotBlank()) {
+                        val newSession = sm.captureSession(providerId, freshKey)
+                        return try {
+                            val retried = auth.continueWatching(freshKey)
+                            if (sm.isStaleSession(providerId, freshKey, newSession.generation)) emptyList() else retried
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    }
+                }
             }
             emptyList()
         }
@@ -948,27 +1010,44 @@ class StremioSource(
 
     override suspend fun reportProgress(p: ProgressReport) {
         val sm = sessionManager
-        val session = sm?.takeIf { providerId > 0L }?.captureSession(providerId, authKey)
-        if (sm != null && providerId > 0L && (sm.isStaleSession(providerId, authKey, session?.generation) || sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, authKey))) {
+        if (sm != null && providerId > 0L) {
+            sm.ensureLoaded()
+            if (syncRevisionAndClearIfChanged(sm)) refreshActiveAuthKey()
+        }
+        val key = activeAuthKey
+        val session = sm?.takeIf { providerId > 0L }?.captureSession(providerId, key)
+        if (sm != null && providerId > 0L && (sm.isStaleSession(providerId, key, session?.generation) || sm.isFallbackActive(providerId) || sm.isInvalidated(providerId, key))) {
             return
         }
         try {
-            auth.saveProgress(authKey, p)
+            auth.saveProgress(key, p)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             if (sm != null && providerId > 0L) {
-                sm.confirmAndReportError(
+                val outcome = sm.confirmAndReportError(
                     providerId = providerId,
                     providerName = providerName,
-                    authKey = authKey,
+                    authKey = key,
                     operation = "datastorePut",
                     error = t,
                     userInitiated = false,
                     fallbackAllowed = allowAddonFallback(),
                     expectedGeneration = session?.generation,
-                    confirmAuth = { key -> auth.userIdentity(key) },
+                    confirmAuth = { candidateKey -> auth.userIdentity(candidateKey) },
                 )
+                if (outcome == StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                    val freshKey = refreshActiveAuthKey()
+                    if (freshKey.isNotBlank()) {
+                        try {
+                            auth.saveProgress(freshKey, p)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Single retry only; never loop.
+                        }
+                    }
+                }
             }
         }
     }

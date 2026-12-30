@@ -247,9 +247,10 @@ class StremioSearchRepository(
 
         return try {
             val encoded = encodeStremioSearchSegment(trimmed)
+            val autoRecovered = java.util.concurrent.atomic.AtomicBoolean(false)
             val rawHits = coroutineScope {
                 providers.map { provider ->
-                    async { searchProvider(provider, encoded, effectiveKinds) }
+                    async { searchProvider(provider, encoded, effectiveKinds, autoRecovered) }
                 }.awaitAll().flatten()
             }
 
@@ -279,7 +280,7 @@ class StremioSearchRepository(
                     false
                 }
             }
-            val finalResults = if (stillCurrent) results else StremioSearchResults.EMPTY
+            val finalResults = if (stillCurrent || autoRecovered.get()) results else StremioSearchResults.EMPTY
             candidate.complete(finalResults)
             finalResults
         } catch (t: Throwable) {
@@ -294,6 +295,7 @@ class StremioSearchRepository(
         provider: ProviderEntity,
         encodedQuery: String,
         kinds: Set<Kind>,
+        autoRecovered: java.util.concurrent.atomic.AtomicBoolean,
     ): List<StremioSearchHit> {
         val authKey = provider.password?.takeIf { it.isNotBlank() } ?: return emptyList()
         val wantMovie = Kind.MOVIE in kinds && provider.loads(Kind.MOVIE)
@@ -301,13 +303,24 @@ class StremioSearchRepository(
         if (!wantMovie && !wantSeries) return emptyList()
 
         sessionManager?.ensureLoaded()
-        val session = sessionManager?.captureSession(provider.id, authKey)
-        if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+        val initialSession = sessionManager?.captureSession(provider.id, authKey)
+        if (sessionManager?.isStaleSession(provider.id, authKey, initialSession?.generation) == true) {
             return emptyList()
         }
 
-        val addons = loadSearchAddons(provider, authKey, session)
+        val addons = loadSearchAddons(provider, authKey, initialSession, autoRecovered)
         if (addons.isEmpty()) return emptyList()
+
+        val activeKey = if (autoRecovered.get()) {
+            db.providerDao().get(provider.id)?.password?.takeIf { it.isNotBlank() } ?: authKey
+        } else {
+            authKey
+        }
+        val activeSession = if (autoRecovered.get()) {
+            sessionManager?.captureSession(provider.id, activeKey)
+        } else {
+            initialSession
+        }
 
         val targets = buildSearchTargets(addons, wantMovie, wantSeries)
         if (targets.isEmpty()) return emptyList()
@@ -321,7 +334,7 @@ class StremioSearchRepository(
                 }
             }.awaitAll().flatten()
         }
-        if (sessionManager?.isStaleSession(provider.id, authKey, session?.generation) == true) {
+        if (sessionManager?.isStaleSession(provider.id, activeKey, activeSession?.generation) == true) {
             return emptyList()
         }
         return hits
@@ -331,6 +344,7 @@ class StremioSearchRepository(
         provider: ProviderEntity,
         authKey: String,
         capturedSession: com.matflixtv.app.data.source.StremioSessionHandle? = null,
+        autoRecovered: java.util.concurrent.atomic.AtomicBoolean? = null,
     ): List<StremioAddon> {
         sessionManager?.ensureLoaded()
         val session = capturedSession ?: sessionManager?.captureSession(provider.id, authKey)
@@ -397,6 +411,42 @@ class StremioSearchRepository(
             )
             if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN) {
                 return emptyList()
+            }
+            if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                autoRecovered?.set(true)
+                val freshKey = db.providerDao().get(provider.id)?.password?.takeIf { it.isNotBlank() } ?: return emptyList()
+                val newSession = sessionManager.captureSession(provider.id, freshKey)
+                val postRecoveryCacheGen = synchronized(cacheLock) { cacheGeneration }
+                val retried = try {
+                    auth.addons(freshKey)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    return emptyList()
+                }
+                val accepted = if (com.matflixtv.app.data.source.addonUrls(freshKey) == null) {
+                    sessionManager.recordAuthSuccess(
+                        providerId = provider.id,
+                        authKey = freshKey,
+                        addons = retried,
+                        expectedGeneration = newSession.generation,
+                    )
+                } else {
+                    !sessionManager.isStaleSession(provider.id, freshKey, newSession.generation)
+                }
+                if (!accepted || sessionManager.isStaleSession(provider.id, freshKey, newSession.generation)) {
+                    return emptyList()
+                }
+                val withCinemeta = ensureCinemetaSearchAddon(retried)
+                if (sessionManager.isStaleSession(provider.id, freshKey, newSession.generation)) {
+                    return emptyList()
+                }
+                synchronized(cacheLock) {
+                    if (cacheGeneration == postRecoveryCacheGen && withCinemeta.isNotEmpty()) {
+                        addonCache[freshKey] = CachedAddons(withCinemeta, now())
+                    }
+                }
+                return withCinemeta
             }
             if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
                 synchronized(cacheLock) { addonCache.remove(authKey) }

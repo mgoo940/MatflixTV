@@ -77,11 +77,16 @@ fun StremioSettingsPanel(
     LaunchedEffect(Unit) { vm.ensureStremioSessionLoaded() }
     val settings by vm.settings.collectAsState()
     val metaMap by vm.stremioMeta.collectAsState()
+    val reconnectingIds by vm.stremioReconnecting.collectAsState()
     val testingIds by vm.stremioTesting.collectAsState()
     val testMessages by vm.stremioTestMessage.collectAsState()
 
     val accountProviders = stremioProviders.filter { addonUrls(it.password.orEmpty()) == null }
     val primaryProvider = accountProviders.firstOrNull() ?: stremioProviders.firstOrNull()
+    val autoLinkedProvider = accountProviders.firstOrNull { p ->
+        val m = metaMap[p.id]
+        m?.autoLinked == true && m.associatedPlaylistId != null
+    }
 
     SettingsHeading(R.string.stremio_info_heading, top = false)
 
@@ -91,7 +96,11 @@ fun StremioSettingsPanel(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             stremioProviders.forEachIndexed { idx, provider ->
                 val meta = metaMap[provider.id]
-                val status = vm.stremioConnectionStatus(provider, settings.allowStremioAddonFallback)
+                val status = if (provider.id in reconnectingIds) {
+                    StremioConnectionStatus.RECONNECTING
+                } else {
+                    vm.stremioConnectionStatus(provider, settings.allowStremioAddonFallback)
+                }
                 val isDirectOnly = addonUrls(provider.password.orEmpty()) != null
                 StremioConnectionCard(
                     provider = provider,
@@ -106,6 +115,20 @@ fun StremioSettingsPanel(
                     onReconnect = { onReconnect(provider.id) },
                 )
             }
+        }
+    }
+
+    if (autoLinkedProvider != null) {
+        val autoReconnectOn = metaMap[autoLinkedProvider.id]?.autoReconnectEnabled == true
+        SwitchRow(
+            title = stringResource(R.string.stremio_auto_reconnect_setting),
+            explanation = stringResource(R.string.stremio_auto_reconnect_setting_expl),
+            checked = autoReconnectOn,
+            modifier = Modifier
+                .padding(top = 6.dp)
+                .testTag("stremio_auto_reconnect_switch"),
+        ) { on ->
+            vm.setStremioAutoReconnect(autoLinkedProvider.id, on)
         }
     }
 
@@ -287,8 +310,10 @@ internal fun StremioConnectionCard(
     onTestConnection: () -> Unit,
     onReconnect: () -> Unit,
 ) {
+    val themeAccent = LocalTheme.current.colors.accent
     val (accent, badgeBg) = when (status) {
         StremioConnectionStatus.CONNECTED -> SubGreen to SubGreenTint
+        StremioConnectionStatus.RECONNECTING -> themeAccent to themeAccent.copy(alpha = 0.20f)
         StremioConnectionStatus.FALLBACK_ACTIVE,
         StremioConnectionStatus.CONNECTION_UNAVAILABLE,
         -> SubAmber to SubAmberTint
@@ -297,6 +322,7 @@ internal fun StremioConnectionCard(
     }
     val statusText = when (status) {
         StremioConnectionStatus.CONNECTED -> stringResource(R.string.stremio_status_connected)
+        StremioConnectionStatus.RECONNECTING -> stringResource(R.string.stremio_status_reconnecting)
         StremioConnectionStatus.FALLBACK_ACTIVE -> stringResource(R.string.stremio_status_fallback_active)
         StremioConnectionStatus.SESSION_EXPIRED -> stringResource(R.string.stremio_status_expired)
         StremioConnectionStatus.CONNECTION_UNAVAILABLE -> stringResource(R.string.stremio_status_unavailable)
@@ -310,6 +336,7 @@ internal fun StremioConnectionCard(
     val methodText = when (if (isDirectOnly) StremioAuthMethod.DIRECT_ADDONS else (meta?.authMethod ?: StremioAuthMethod.UNKNOWN)) {
         StremioAuthMethod.QR_CODE -> stringResource(R.string.stremio_auth_method_qr)
         StremioAuthMethod.EMAIL_PASSWORD -> stringResource(R.string.stremio_auth_method_password)
+        StremioAuthMethod.MATFLIX_AUTO -> stringResource(R.string.stremio_auth_method_matflix_auto)
         StremioAuthMethod.DIRECT_ADDONS -> stringResource(R.string.stremio_auth_method_addons)
         StremioAuthMethod.UNKNOWN -> unavailable
     }
@@ -424,11 +451,12 @@ internal fun StremioConnectionCard(
         ) {
             val statusLine = when {
                 testing -> stringResource(R.string.stremio_testing_connection)
+                status == StremioConnectionStatus.RECONNECTING -> stringResource(R.string.stremio_status_reconnecting)
                 !testMessage.isNullOrBlank() -> testMessage
                 else -> stringResource(R.string.stremio_test_idle_hint)
             }
             val statusColor = when {
-                testing -> Color.White
+                testing || status == StremioConnectionStatus.RECONNECTING -> Color.White
                 !testMessage.isNullOrBlank() -> accent
                 else -> LocalTheme.current.colors.muted
             }

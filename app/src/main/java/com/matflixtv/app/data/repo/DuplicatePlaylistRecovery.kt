@@ -116,6 +116,7 @@ class DuplicatePlaylistRecovery internal constructor(
     private val subscriptions: SubscriptionRepository? = null,
     private val logoPack: LogoPackRepository? = null,
     private val onStageCheckpoint: suspend (RecoveryStage) -> Unit = {},
+    private val onRemapPlaylistId: suspend (Long, Long) -> Unit = { _, _ -> },
 ) {
     constructor(
         db: AppDatabase,
@@ -124,6 +125,7 @@ class DuplicatePlaylistRecovery internal constructor(
         providers: ProviderRepository,
         subscriptions: SubscriptionRepository? = null,
         logoPack: LogoPackRepository? = null,
+        onRemapPlaylistId: suspend (Long, Long) -> Unit = { _, _ -> },
     ) : this(
         db = db,
         prefs = prefs,
@@ -132,6 +134,7 @@ class DuplicatePlaylistRecovery internal constructor(
         subscriptions = subscriptions,
         logoPack = logoPack,
         onStageCheckpoint = {},
+        onRemapPlaylistId = onRemapPlaylistId,
     )
 
     private val completedKey = booleanPreferencesKey(RECOVERY_COMPLETED_KEY)
@@ -1065,6 +1068,11 @@ class DuplicatePlaylistRecovery internal constructor(
             entry = entry.copy(logoPackDone = true)
             persistJournalEntry(entry)
             onStageCheckpoint(RecoveryStage.AFTER_LOGO_PACK_CONSOLIDATE)
+        }
+
+        // 5. Remap any associated Stremio auto-link playlist references onto the canonical playlist ID (idempotent).
+        entry.duplicateIds.forEach { dupId ->
+            runCatching { onRemapPlaylistId(dupId, entry.canonicalId) }
         }
 
         onStageCheckpoint(RecoveryStage.BEFORE_JOURNAL_CLEAR)

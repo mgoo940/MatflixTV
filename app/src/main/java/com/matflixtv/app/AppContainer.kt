@@ -111,6 +111,7 @@ class AppContainer(context: Context) {
             providerName = p.name,
             sessionManager = stremioSession,
             allowAddonFallback = { settings.settings.first().allowStremioAddonFallback },
+            resolveAuthKey = { db.providerDao().get(p.id)?.password },
         )
     }
 
@@ -124,6 +125,13 @@ class AppContainer(context: Context) {
     val stremioAuth by lazy { com.matflixtv.app.data.source.StremioAuth(http, json) }
     val stremioSession by lazy {
         com.matflixtv.app.data.source.StremioSessionManager(prefs, json).also { sm ->
+            sm.setAutoReconnectHandler(
+                com.matflixtv.app.data.source.MatflixStremioAutoRecovery(
+                    providerDao = db.providerDao(),
+                    stremioAuth = stremioAuth,
+                    sessionManager = sm,
+                )::recover,
+            )
             sm.addSessionChangeListener { clearStremioCaches() }
         }
     }
@@ -167,6 +175,7 @@ class AppContainer(context: Context) {
             }
         }, onProviderRemoved = { id ->
             stremioSession.clearAccountData(id)
+            stremioSession.invalidateAutoAssociationForPlaylist(id)
             clearStremioCaches()
         })
     }
@@ -185,6 +194,7 @@ class AppContainer(context: Context) {
             providers = providerRepository,
             subscriptions = subscriptions,
             logoPack = logoPack,
+            onRemapPlaylistId = { oldId, newId -> stremioSession.remapAssociatedPlaylist(oldId, newId) },
         )
     }
 
@@ -270,7 +280,28 @@ class AppContainer(context: Context) {
                             allowBackgroundPrompt = false,
                             confirmAuth = { key -> stremioAuth.userIdentity(key) },
                         )
-                        if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED &&
+                        if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                            val freshKey = db.providerDao().get(prov.id)?.password?.takeIf { it.isNotBlank() }
+                            if (freshKey != null) {
+                                val newSession = stremioSession.captureSession(prov.id, freshKey)
+                                val retried = runCatching { stremioAuth.addons(freshKey) }.getOrNull()
+                                if (retried != null) {
+                                    val accepted = if (com.matflixtv.app.data.source.addonUrls(freshKey) == null) {
+                                        stremioSession.recordAuthSuccess(
+                                            providerId = prov.id,
+                                            authKey = freshKey,
+                                            addons = retried,
+                                            expectedGeneration = newSession.generation,
+                                        )
+                                    } else {
+                                        !stremioSession.isStaleSession(prov.id, freshKey, newSession.generation)
+                                    }
+                                    if (accepted && !stremioSession.isStaleSession(prov.id, freshKey, newSession.generation)) {
+                                        retried
+                                    } else emptyList()
+                                } else emptyList()
+                            } else emptyList()
+                        } else if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED &&
                             fallbackOn &&
                             !stremioSession.isStaleSession(prov.id, authKey, session.generation)
                         ) {

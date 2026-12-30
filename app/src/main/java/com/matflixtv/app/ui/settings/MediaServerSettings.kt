@@ -80,6 +80,10 @@ sealed interface ServerStep {
     data class Libraries(val name: String, val libs: List<Triple<String, String, Kind>>, val skip: Set<String>, val provider: ProviderEntity) : ServerStep
     data class ConfirmReconnect(val identity: String) : ServerStep
     data class ConfirmAccountReplace(val previousIdentity: String, val newIdentity: String) : ServerStep
+    /** Automatic Matflix TV Stremio onboarding authentication in progress. */
+    data object AutoConnecting : ServerStep
+    /** Automatic Matflix TV Stremio onboarding authentication succeeded; transitions to [nextLibraries] or Done on Next. */
+    data class AutoConnected(val nextLibraries: Libraries? = null) : ServerStep
     data class Adding(val progress: String) : ServerStep
     data class Done(val text: String, @StringRes val titleRes: Int = R.string.set_b_plex_added) : ServerStep
     data class Failed(val text: String) : ServerStep
@@ -119,13 +123,22 @@ abstract class ServerAddFlow(protected val c: AppContainer, private val scope: C
         val l = step.value as? ServerStep.Libraries ?: return
         if (!step.compareAndSet(l, ServerStep.Adding(""))) return
         launchStep {
+            val alreadySaved = l.provider.id != 0L
             val savedProvider = l.provider.copy(skipLibraries = l.skip.joinToString(","))
-            val id = c.providerRepository.add(savedProvider)
+            val id = if (alreadySaved) {
+                c.providerRepository.update(savedProvider)
+                l.provider.id
+            } else {
+                c.providerRepository.add(savedProvider)
+            }
             try {
                 onProviderAdded(id, savedProvider)
                 val r = c.providerRepository.syncNow(id) { step.value = ServerStep.Adding(it) }
                 step.value = ServerStep.Done(r.summary())
-            } catch (e: Exception) { c.providerRepository.remove(id); throw e } // no half-added server
+            } catch (e: Exception) {
+                if (!alreadySaved) c.providerRepository.remove(id) // no half-added server
+                throw e
+            }
         }
     }
 
@@ -318,14 +331,20 @@ class StremioAddFlow(
     private var reconnectProviderId: Long? = null
     private var pendingLegacyReconnect: PendingLegacyReconnect? = null
     private var pendingAccountReplace: PendingAccountReplace? = null
+    private var pendingAutoAssociation: com.matflixtv.app.data.source.StremioAutoAssociation? = null
     private var lastAuthMethod: com.matflixtv.app.data.source.StremioAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.QR_CODE
     private var pendingVerifiedAddons: List<com.matflixtv.app.data.source.StremioAddon> = emptyList()
+
+    /** True only after an automatic onboarding Stremio sign-in attempt failed or timed out. */
+    val autoLinkFailed = MutableStateFlow(false)
 
     /** #42 Add-ons by address, no account. */
     fun startAddons() {
         reconnectProviderId = null
         pendingLegacyReconnect = null
         pendingAccountReplace = null
+        pendingAutoAssociation = null
+        autoLinkFailed.value = false
         lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.DIRECT_ADDONS
         addons.clear()
         step.value = ServerStep.Address
@@ -336,13 +355,170 @@ class StremioAddFlow(
         reconnectProviderId = providerId
         pendingLegacyReconnect = null
         pendingAccountReplace = null
+        pendingAutoAssociation = null
+        autoLinkFailed.value = false
         start()
+    }
+
+    /**
+     * Automatically authenticates and links the Matflix TV user's associated Stremio account during
+     * onboarding using the Xtream playlist username + [com.matflixtv.app.data.source.MatflixConfig.STREMIO_EMAIL_DOMAIN]
+     * and the securely stored Xtream password.
+     *
+     * Never throws or blocks onboarding: on any error, timeout, missing account, or identity mismatch,
+     * sets [autoLinkFailed] to `true` and returns cleanly to the optional manual linking screen (`step == null`).
+     */
+    fun startAutoLink(
+        playlistProviderId: Long,
+        timeoutMs: Long = AUTO_LINK_TIMEOUT_MS,
+    ) {
+        reconnectProviderId = null
+        pendingLegacyReconnect = null
+        pendingAccountReplace = null
+        pendingAutoAssociation = null
+        pendingVerifiedAddons = emptyList()
+        autoLinkFailed.value = false
+        launchStep {
+            step.value = ServerStep.AutoConnecting
+            try {
+                val playlist = c.db.providerDao().get(playlistProviderId)
+                    ?.takeIf { it.type == ProviderType.XTREAM }
+                val stremioEmail = com.matflixtv.app.data.source.MatflixConfig.buildStremioEmail(playlist?.username)
+                val password = playlist?.password?.takeIf { it.isNotEmpty() }
+                val credDigest = com.matflixtv.app.data.source.StremioSessionManager.playlistCredentialDigest(
+                    serverUrl = playlist?.url,
+                    username = playlist?.username,
+                    password = password,
+                )
+                if (playlist == null || stremioEmail == null || password == null || credDigest == null) {
+                    autoLinkFailed.value = true
+                    step.value = null
+                    return@launchStep
+                }
+
+                val (key, verifiedIdentity, verifiedAddons) = kotlinx.coroutines.withTimeout(timeoutMs) {
+                    // Exchange credentials in memory without logging or copying the password.
+                    val authKey = auth.withPassword(stremioEmail, password)
+                    val resolvedIdentity = auth.userIdentity(authKey)?.trim()?.takeIf { it.isNotEmpty() }
+                    if (evaluateStremioReconnectIdentity(stremioEmail, resolvedIdentity) != StremioReconnectIdentityCheck.MATCHED) {
+                        throw IllegalStateException("Stremio account identity verification failed")
+                    }
+                    val addonsList = auth.addons(authKey)
+                    Triple(authKey, resolvedIdentity!!, addonsList)
+                }
+
+                val autoAssoc = com.matflixtv.app.data.source.StremioAutoAssociation(
+                    playlistProviderId = playlist.id,
+                    playlistCredentialDigest = credDigest,
+                    verifiedIdentity = verifiedIdentity,
+                    autoReconnectEnabled = true,
+                )
+
+                val existingAccount = c.db.providerDao().all().firstOrNull {
+                    it.type == ProviderType.STREMIO &&
+                        it.url != STREMIO_ADDONS_URL &&
+                        com.matflixtv.app.data.source.addonUrls(it.password.orEmpty()) == null
+                }
+
+                val cats = auth.catalogs(verifiedAddons)
+                val linkedProvider: ProviderEntity = if (existingAccount != null) {
+                    if (evaluateStremioReconnectIdentity(existingAccount.username, verifiedIdentity) != StremioReconnectIdentityCheck.MATCHED) {
+                        // Never silently overwrite or duplicate a different existing Stremio account.
+                        autoLinkFailed.value = true
+                        step.value = null
+                        return@launchStep
+                    }
+                    val updated = existingAccount.copy(username = verifiedIdentity, password = key)
+                    c.providerRepository.update(updated)
+                    c.stremioSession.recordAccountLinked(
+                        providerId = existingAccount.id,
+                        email = verifiedIdentity,
+                        authMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO,
+                        authKey = key,
+                        addons = verifiedAddons,
+                        autoAssociation = autoAssoc,
+                    )
+                    c.clearStremioCaches()
+                    updated
+                } else {
+                    val defaultSkip = cats.filter { plexSkipByDefault(it.second) }.map { it.first }.toSet()
+                    val toCreate = ProviderEntity(
+                        name = "Stremio",
+                        type = ProviderType.STREMIO,
+                        url = "https://api.strem.io",
+                        username = verifiedIdentity,
+                        password = key,
+                        userAgent = null,
+                        streamFormat = StreamFormat.TS,
+                        epgOverrideUrls = emptyList(),
+                        lastSync = null,
+                        contentOff = Kind.LIVE.name,
+                        skipLibraries = defaultSkip.joinToString(","),
+                    )
+                    val id = c.providerRepository.add(toCreate)
+                    c.stremioSession.recordAccountLinked(
+                        providerId = id,
+                        email = verifiedIdentity,
+                        authMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO,
+                        authKey = key,
+                        addons = verifiedAddons,
+                        autoAssociation = autoAssoc,
+                    )
+                    c.clearStremioCaches()
+                    toCreate.copy(id = id)
+                }
+
+                pendingVerifiedAddons = verifiedAddons
+                pendingAutoAssociation = autoAssoc
+                lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO
+                val nextLibraries = if (cats.isNotEmpty()) {
+                    val initialSkip = linkedProvider.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet()
+                    ServerStep.Libraries(
+                        name = linkedProvider.name,
+                        libs = cats,
+                        skip = initialSkip,
+                        provider = linkedProvider,
+                    )
+                } else {
+                    null
+                }
+                step.value = ServerStep.AutoConnected(nextLibraries = nextLibraries)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                if (ce is kotlinx.coroutines.TimeoutCancellationException) {
+                    android.util.Log.w("Stremio", "Automatic Stremio onboarding link timed out")
+                    autoLinkFailed.value = true
+                    step.value = null
+                } else {
+                    throw ce
+                }
+            } catch (e: Throwable) {
+                // Never log credentials, generated emails, or tokens.
+                android.util.Log.w("Stremio", "Automatic Stremio onboarding link failed (${e.javaClass.simpleName})")
+                autoLinkFailed.value = true
+                step.value = null
+            }
+        }
+    }
+
+    /** Advances from the automatic-link confirmation screen into catalogue selection (or completes onboarding). */
+    fun proceedFromAutoConnected() {
+        val current = step.value as? ServerStep.AutoConnected ?: return
+        val libs = current.nextLibraries
+        if (libs != null) {
+            step.value = libs
+        } else {
+            step.value = ServerStep.Done(
+                text = c.appContext.getString(R.string.pl_stremio_auto_connected_body_1),
+                titleRes = R.string.pl_stremio_auto_connected_title,
+            )
+        }
     }
 
     override fun cancel() {
         reconnectProviderId = null
         pendingLegacyReconnect = null
         pendingAccountReplace = null
+        pendingAutoAssociation = null
         pendingVerifiedAddons = emptyList()
         super.cancel()
     }
@@ -366,6 +542,8 @@ class StremioAddFlow(
     }
 
     override fun start() = launchStep {
+        pendingAutoAssociation = null
+        autoLinkFailed.value = false
         lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.QR_CODE
         var key: String? = null
         while (key == null) { // a new code every 10 minutes
@@ -378,6 +556,8 @@ class StremioAddFlow(
     }
 
     override fun usePassword() = launchStep {
+        pendingAutoAssociation = null
+        autoLinkFailed.value = false
         lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.EMAIL_PASSWORD
         step.value = ServerStep.SignIn("Stremio")
     }
@@ -392,6 +572,7 @@ class StremioAddFlow(
             return
         }
         launchStep {
+            pendingAutoAssociation = null
             lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.EMAIL_PASSWORD
             step.value = ServerStep.Working(R.string.set_b_jf_connecting)
             // Never persist or log the Stremio password — only exchange it for an authKey in memory.
@@ -418,9 +599,11 @@ class StremioAddFlow(
                 authMethod = lastAuthMethod,
                 authKey = key,
                 addons = pendingVerifiedAddons,
+                autoAssociation = pendingAutoAssociation,
             )
         }
         pendingVerifiedAddons = emptyList()
+        pendingAutoAssociation = null
     }
 
     private suspend fun signedIn(
@@ -595,6 +778,7 @@ class StremioAddFlow(
             authMethod = method,
             authKey = key,
             addons = addons,
+            preserveExistingAutoAssociation = true,
         )
         c.clearStremioCaches()
         step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
@@ -615,6 +799,10 @@ class StremioAddFlow(
                 titleRes = R.string.stremio_reconnected_partial_title,
             )
         }
+    }
+
+    companion object {
+        const val AUTO_LINK_TIMEOUT_MS = 15_000L
     }
 }
 
@@ -799,6 +987,8 @@ internal fun serverStepHeader(flow: ServerAddFlow, s: ServerStep): Pair<String, 
     is ServerStep.Libraries -> stringResource(R.string.set_b_plex_pick_libraries, s.name) to ""
     is ServerStep.ConfirmReconnect -> stringResource(R.string.stremio_reconnect_confirm_title) to stringResource(R.string.stremio_reconnect_confirm_body, s.identity)
     is ServerStep.ConfirmAccountReplace -> stringResource(R.string.stremio_replace_title) to stringResource(R.string.stremio_replace_body, s.newIdentity, s.previousIdentity)
+    ServerStep.AutoConnecting -> stringResource(R.string.pl_stremio_auto_connecting_title) to stringResource(R.string.pl_stremio_auto_connecting_body)
+    is ServerStep.AutoConnected -> stringResource(R.string.pl_stremio_auto_connected_title) to stringResource(R.string.pl_stremio_auto_connected_body_1)
     is ServerStep.Adding -> stringResource(R.string.set_b_plex_adding) to s.progress
     is ServerStep.Done -> stringResource(s.titleRes) to s.text
     is ServerStep.Failed -> stringResource(R.string.set_b_plex_failed_title) to s.text

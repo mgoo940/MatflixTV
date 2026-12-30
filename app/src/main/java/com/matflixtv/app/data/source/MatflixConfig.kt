@@ -10,6 +10,22 @@ object MatflixConfig {
     const val APP_NAME = "Matflix TV"
     const val XTREAM_SERVER_URL = "https://matflixtv.xyz"
     const val XTREAM_PLAYLIST_NAME = "Matflix TV"
+    /** Centralised domain appended to a Matflix TV Xtream username to construct the associated Stremio email. */
+    const val STREMIO_EMAIL_DOMAIN = "matflixstreaming.co.uk"
+
+    /**
+     * Constructs the associated Stremio account email from a Matflix TV Xtream username
+     * (e.g. `"billy"` → `"billy@matflixstreaming.co.uk"`), leaving the original playlist
+     * username untouched. Returns `null` if [username] is blank or contains invalid email
+     * local-part characters such as whitespace, control characters, or `@`.
+     */
+    fun buildStremioEmail(username: String?): String? {
+        val trimmed = username?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        if ('@' in trimmed) return null
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+        return "${trimmed.lowercase(java.util.Locale.ROOT)}@$STREMIO_EMAIL_DOMAIN"
+    }
 
     fun isMatflixServer(url: String?): Boolean {
         val normalized = normalizeUrl(url) ?: return false

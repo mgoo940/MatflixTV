@@ -231,12 +231,18 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     val stremioMeta: StateFlow<Map<Long, com.matflixtv.app.data.source.StremioAccountMeta>>
         get() = c.stremioSession.metaByProvider
+    val stremioReconnecting: StateFlow<Set<Long>>
+        get() = c.stremioSession.reconnectingProviders
     val stremioTesting = MutableStateFlow<Set<Long>>(emptySet())
     val stremioTestMessage = MutableStateFlow<Map<Long, String>>(emptyMap())
     val stremioAddonTesting = MutableStateFlow<Set<String>>(emptySet())
 
     fun ensureStremioSessionLoaded() {
         viewModelScope.launch { c.stremioSession.ensureLoaded() }
+    }
+
+    fun setStremioAutoReconnect(providerId: Long, enabled: Boolean) {
+        viewModelScope.launch { c.stremioSession.setAutoReconnectEnabled(providerId, enabled) }
     }
 
     fun stremioConnectionStatus(
@@ -314,6 +320,10 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                         expectedGeneration = session.generation,
                         confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
                     )
+                    if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                        stremioTestMessage.value = stremioTestMessage.value + (providerId to str(R.string.stremio_test_connected))
+                        return@launch
+                    }
                     if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ||
                         c.stremioSession.isStaleSession(providerId, authKey, session.generation)
                     ) {

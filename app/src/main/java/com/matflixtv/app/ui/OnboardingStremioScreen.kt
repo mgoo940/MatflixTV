@@ -56,16 +56,20 @@ import com.matflixtv.app.ui.settings.ServerStep
 import com.matflixtv.app.ui.settings.SettingRow
 import com.matflixtv.app.ui.settings.StremioAddFlow
 import com.matflixtv.app.ui.settings.serverStepHeader
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.style.TextAlign
+import com.matflixtv.app.ui.subscription.SubGreen
+import com.matflixtv.app.ui.subscription.SubGreenTint
 import com.matflixtv.app.ui.theme.LocalTheme
 
 /**
  * Optional initial-setup step positioned after Languages/Countries and Favourites,
  * immediately before entering Matflix TV.
  *
- * Reuses [StremioAddFlow] directly so QR code linking, device code linking, email/password sign-in,
- * add-on discovery, catalogue selection, and secure account persistence behave identically to
- * Settings › Media Servers › Stremio. Does not start any network request or QR polling until the user
- * selects "Link Stremio account".
+ * Reuses [StremioAddFlow] directly so automatic Matflix TV Stremio authentication, QR code linking,
+ * device code linking, email/password sign-in, add-on discovery, catalogue selection, and secure
+ * account persistence behave identically to Settings › Media Servers › Stremio.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -73,16 +77,29 @@ fun OnboardingStremioScreen(
     flow: StremioAddFlow,
     onLinked: () -> Unit,
     onSkip: () -> Unit,
+    autoLinkPlaylistId: Long? = null,
+    autoLinkConsent: Boolean = false,
 ) {
     val step by flow.step.collectAsState()
+    val autoLinkFailed by flow.autoLinkFailed.collectAsState()
     val colors = LocalTheme.current.colors
     val scope = rememberCoroutineScope()
     val linkFocus = remember { FocusRequester() }
     val skipFocus = remember { FocusRequester() }
     val stepFirstFocus = remember { FocusRequester() }
     val continueFocus = remember { FocusRequester() }
+    val autoNextFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     var onSkipButton by remember { mutableStateOf(false) }
+    var autoAttempted by rememberSaveable(autoLinkPlaylistId) { mutableStateOf(false) }
+
+    // Attempt automatic Matflix TV Stremio authentication at most once per onboarding session when consented.
+    LaunchedEffect(autoLinkPlaylistId, autoLinkConsent) {
+        if (autoLinkConsent && autoLinkPlaylistId != null && !autoAttempted && flow.step.value == null) {
+            autoAttempted = true
+            flow.startAutoLink(autoLinkPlaylistId)
+        }
+    }
 
     // Cancel any active linking/polling request if the user leaves this screen (except while committing an add).
     DisposableEffect(flow) {
@@ -99,11 +116,13 @@ fun OnboardingStremioScreen(
         }
     }
 
-    // Focus management: intro focuses "Link Stremio account"; Libraries focuses bottom-right Continue;
+    // Focus management: AutoConnected focuses Next; intro focuses "Link Stremio account"; Libraries focuses bottom-right Continue;
     // other linking steps focus their primary control or Cancel.
     LaunchedEffect(step?.javaClass) {
+        if (step is ServerStep.AutoConnecting) return@LaunchedEffect
         val target = when (step) {
             null -> linkFocus
+            is ServerStep.AutoConnected -> autoNextFocus
             is ServerStep.Libraries -> continueFocus
             is ServerStep.Code, is ServerStep.SignIn, is ServerStep.ConfirmReconnect, is ServerStep.ConfirmAccountReplace, is ServerStep.Failed -> stepFirstFocus
             is ServerStep.Working, is ServerStep.Adding -> cancelFocus
@@ -122,9 +141,11 @@ fun OnboardingStremioScreen(
     }
 
     fun skipNow() {
-        if (flow.step.value !is ServerStep.Adding) {
+        val current = flow.step.value
+        if (current !is ServerStep.Adding) {
+            val alreadyLinked = current is ServerStep.Libraries && current.provider.id != 0L
             flow.cancel()
-            onSkip()
+            if (alreadyLinked) onLinked() else onSkip()
         }
     }
 
@@ -132,6 +153,9 @@ fun OnboardingStremioScreen(
         val current = flow.step.value
         when {
             current is ServerStep.Adding -> Unit // avoid interrupting an in-progress provider commit
+            current is ServerStep.AutoConnecting -> flow.cancel() // allow leaving slow auto-connect to manual options
+            current is ServerStep.AutoConnected -> flow.proceedFromAutoConnected()
+            current is ServerStep.Libraries && current.provider.id != 0L -> onLinked()
             current != null -> flow.cancel() // stop polling immediately and return to intro choice
             onSkipButton -> onSkip()
             else -> runCatching { skipFocus.requestFocus() }
@@ -180,8 +204,135 @@ fun OnboardingStremioScreen(
         }
 
         val current = step
-        if (current == null) {
-            Spacer(Modifier.height(22.dp))
+        if (current is ServerStep.AutoConnecting) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("onboarding_stremio_auto_connecting"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = 380.dp, max = 560.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x660B111C))
+                        .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 36.dp, vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Spinner(size = 38.dp, color = colors.accent)
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_connecting_title),
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("onboarding_stremio_auto_connecting_title"),
+                    )
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_connecting_body),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = colors.muted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("onboarding_stremio_auto_connecting_body"),
+                    )
+                }
+            }
+        } else if (current is ServerStep.AutoConnected) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("onboarding_stremio_auto_connected"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = 420.dp, max = 600.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x660B111C))
+                        .border(1.dp, SubGreen.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 36.dp, vertical = 30.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(SubGreenTint)
+                            .border(1.5.dp, SubGreen, CircleShape)
+                            .testTag("onboarding_stremio_success_tick"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "✓",
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SubGreen,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_connected_title),
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_title"),
+                    )
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_connected_body_1),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = Color(0xE6FFFFFF),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_1"),
+                    )
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_connected_body_2),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = colors.muted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_2"),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OnboardingPrimaryActionButton(
+                        label = stringResource(R.string.pl_stremio_auto_connected_next),
+                        modifier = Modifier
+                            .focusRequester(autoNextFocus)
+                            .testTag("onboarding_stremio_next_button"),
+                        onClick = { flow.proceedFromAutoConnected() },
+                    )
+                }
+            }
+        } else if (current == null) {
+            if (autoLinkFailed) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 16.dp)
+                        .widthIn(max = 760.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x22FFFFFF))
+                        .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("onboarding_stremio_auto_failed_notice"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.pl_stremio_auto_failed_notice),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = Color(0xE6FFFFFF),
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            } else {
+                Spacer(Modifier.height(22.dp))
+            }
             StremioBenefitsCard(Modifier.widthIn(max = 760.dp))
             Spacer(Modifier.height(24.dp))
             Row(

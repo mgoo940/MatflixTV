@@ -628,6 +628,7 @@ class BetterPostersRepository(
                     continue
                 }
                 allInvalidated = false
+                var recoveredAddons: List<StremioAddon>? = null
                 val addons = try {
                     val loaded = stremioAuth.addons(authKey)
                     val accepted = if (com.matflixtv.app.data.source.addonUrls(authKey) == null) {
@@ -662,6 +663,28 @@ class BetterPostersRepository(
                     )
                     if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN) {
                         null
+                    } else if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED) {
+                        val freshKey = providerDao.get(provider.id)?.password?.takeIf { it.isNotBlank() }
+                        if (freshKey != null) {
+                            val newSession = sessionManager.captureSession(provider.id, freshKey)
+                            val retried = runCatching { stremioAuth.addons(freshKey) }.getOrNull()
+                            if (retried != null) {
+                                val accepted = if (com.matflixtv.app.data.source.addonUrls(freshKey) == null) {
+                                    sessionManager.recordAuthSuccess(
+                                        providerId = provider.id,
+                                        authKey = freshKey,
+                                        addons = retried,
+                                        expectedGeneration = newSession.generation,
+                                    )
+                                } else {
+                                    !sessionManager.isStaleSession(provider.id, freshKey, newSession.generation)
+                                }
+                                if (accepted && !sessionManager.isStaleSession(provider.id, freshKey, newSession.generation)) {
+                                    recoveredAddons = retried
+                                }
+                            }
+                        }
+                        null
                     } else if (outcome == com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED) {
                         warn("BetterPosters: Stremio session expired for provider=${provider.id}; fallback=$fallbackOn")
                         if (fallbackOn &&
@@ -687,12 +710,13 @@ class BetterPostersRepository(
                         null
                     }
                 }
-                if (addons != null &&
+                val resolvedAddons = recoveredAddons ?: addons?.takeIf {
                     stremioGeneration == startStremioGen &&
-                    sessionManager?.isStaleSession(provider.id, authKey, session?.generation) != true
-                ) {
+                        sessionManager?.isStaleSession(provider.id, authKey, session?.generation) != true
+                }
+                if (resolvedAddons != null) {
                     anySucceeded = true
-                    val hit = addons.firstOrNull { isBetterPostersAddon(it) && !it.configurationRequired }
+                    val hit = resolvedAddons.firstOrNull { isBetterPostersAddon(it) && !it.configurationRequired }
                     if (hit != null) {
                         found = hit
                         break

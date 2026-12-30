@@ -658,12 +658,14 @@
     <string name="stremio_info_addon_count">Installed add-ons</string>
     <string name="stremio_info_fallback">Direct add-on fallback</string>
     <string name="stremio_status_connected">Connected</string>
-    <string name="stremio_status_expired">Session expired</string>
-    <string name="stremio_status_fallback_active">Add-on fallback active</string>
-    <string name="stremio_status_unavailable">Connection unavailable</string>
-    <string name="stremio_status_not_connected">Not connected</string>
+    <string name="stremio_status_reconnecting">Reconnecting</string>
+    <string name="stremio_status_expired">Session Expired</string>
+    <string name="stremio_status_fallback_active">Direct Add-on Fallback Active</string>
+    <string name="stremio_status_unavailable">Connection Unavailable</string>
+    <string name="stremio_status_not_connected">Not Connected</string>
     <string name="stremio_auth_method_qr">QR code</string>
     <string name="stremio_auth_method_password">Email &amp; password</string>
+    <string name="stremio_auth_method_matflix_auto">Matflix TV (automatic)</string>
     <string name="stremio_auth_method_addons">Direct add-ons</string>
     <string name="stremio_info_unavailable">Unavailable</string>
     <string name="stremio_info_never">Never</string>
@@ -747,4 +749,17 @@
     <string name="multi_conn_limit_max">Subscription connection limit: %1$d</string>
     <string name="multi_conn_limit_required">Connections required: %1$d</string>
     <string name="multi_conn_limit_upgrade">To enjoy multiple Matflix TV streams at the same time, please contact Matflix TV Support to upgrade your subscription.</string>
+
+    <!-- Automatic Stremio account linking & session recovery -->
+    <string name="matflix_stremio_consent_title">Automatically link Stremio</string>
+    <string name="matflix_stremio_consent_body">Use these Matflix TV credentials to automatically connect and reconnect your associated Stremio account.</string>
+    <string name="pl_stremio_auto_connecting_title">Connecting to Stremio</string>
+    <string name="pl_stremio_auto_connecting_body">Please wait while we link your Stremio account.</string>
+    <string name="pl_stremio_auto_connected_title">Stremio connected</string>
+    <string name="pl_stremio_auto_connected_body_1">Your Stremio account has been successfully linked to Matflix TV.</string>
+    <string name="pl_stremio_auto_connected_body_2">You can now enjoy additional movies and TV series from your installed add-ons.</string>
+    <string name="pl_stremio_auto_connected_next">Next</string>
+    <string name="pl_stremio_auto_failed_notice">We couldn\'t automatically link your Stremio account. You can connect manually or skip this step for now.</string>
+    <string name="stremio_auto_reconnect_setting">Automatically Reconnect Stremio</string>
+    <string name="stremio_auto_reconnect_setting_expl">Automatically reconnect your associated Matflix TV Stremio account if its session expires.</string>
 </resources>
