@@ -1,5 +1,14 @@
 package com.matflixtv.app.ui.live
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.floor
+
 /** Offset from the window start and visible length, both in whole minutes. */
 data class Span(val offsetMin: Int, val lengthMin: Int)
 
@@ -10,7 +19,65 @@ object Timeline {
     private const val MIN = 60_000L
     private const val HALF_HOUR = 30 * MIN
 
+    /** Small visual right-edge breathing room (in minutes) so highlighted programmes do not hug the screen edge. */
+    const val DEFAULT_EDGE_MARGIN_MIN = 5
+
+    private val dayFormatters = ConcurrentHashMap<Locale, Pair<DateTimeFormatter, DateTimeFormatter>>()
+
     fun windowStart(now: Long) = now - now % HALF_HOUR
+
+    /**
+     * Date-aware top-left EPG header label for the visible timeline's starting timestamp [windowStartMs]
+     * relative to [nowMs] in [zone] and [locale]:
+     * - Current day: [todayLabel] ("Today")
+     * - Following day: [tomorrowLabel] ("Tomorrow")
+     * - Previous day: [yesterdayLabel] ("Yesterday")
+     * - Other dates within seven days (2..6 days away in either direction): full weekday name (e.g. "Thursday")
+     * - Dates seven or more days away: full weekday and abbreviated date (e.g. "Tuesday 12 Jan")
+     */
+    fun dayLabel(
+        windowStartMs: Long,
+        nowMs: Long,
+        todayLabel: String,
+        tomorrowLabel: String,
+        yesterdayLabel: String,
+        zone: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = com.matflixtv.app.ui.namesLocale,
+    ): String {
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val target = Instant.ofEpochMilli(windowStartMs).atZone(zone).toLocalDate()
+        val dayDiff = ChronoUnit.DAYS.between(today, target)
+        return when {
+            dayDiff == 0L -> todayLabel
+            dayDiff == 1L -> tomorrowLabel
+            dayDiff == -1L -> yesterdayLabel
+            else -> {
+                val (weekdayFmt, weekdayDateFmt) = dayFormatters.computeIfAbsent(locale) {
+                    DateTimeFormatter.ofPattern("EEEE", it) to DateTimeFormatter.ofPattern("EEEE d MMM", it)
+                }
+                val raw = if (abs(dayDiff) < 7L) weekdayFmt.format(target) else weekdayDateFmt.format(target)
+                raw.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(locale) else ch.toString() }
+            }
+        }
+    }
+
+    /**
+     * Actual visible timeline duration (in whole minutes) inside a grid of measured pixel width [availableWidthPx],
+     * accounting for the [channelColPx] column, [dpPerMinPx] horizontal scale, and theme [styleWindowMin].
+     */
+    fun visibleWindowMinutes(
+        styleWindowMin: Int,
+        availableWidthPx: Float,
+        channelColPx: Float,
+        dpPerMinPx: Float,
+    ): Int {
+        val safeStyle = styleWindowMin.coerceAtLeast(30)
+        if (availableWidthPx <= 0f || dpPerMinPx <= 0f) return safeStyle
+        val programmeAreaPx = availableWidthPx - channelColPx.coerceAtLeast(0f)
+        if (programmeAreaPx <= 0f) return 30
+        val fitMin = floor((programmeAreaPx / dpPerMinPx).toDouble()).toInt()
+        return minOf(safeStyle, fitMin).coerceAtLeast(30)
+    }
 
     fun span(start: Long, stop: Long, from: Long, to: Long): Span? {
         val s = maxOf(start, from)
@@ -60,15 +127,18 @@ object Timeline {
     }
 
     /**
-     * Computes the guide's half-hour [timeShift] needed to keep the programme starting at [to] visible within a
-     * [windowMin]-minute viewport anchored at [base] (`windowStart(now)`).
+     * Computes the guide's half-hour [timeShift] needed to keep the highlighted programme (`[to, progStop)`)
+     * fully visible within a [windowMin]-minute viewport anchored at [base] (`windowStart(now)`).
      *
-     * - Returns `0` when [to] is `null` (current time).
+     * - Returns `0` when [to] is `null` (Return to Now).
      * - When [alignStart] is true (explicit day jump), aligns the viewport start to [to].
-     * - When [to] falls before the visible window, scrolls backwards only enough to reveal [to] at the left edge.
-     * - When [to] falls past the visible window (or is narrowly clipped at the right edge), scrolls forwards only
-     *   enough to reveal [to] (at least up to `min(progStop, to + 30m)`) without jumping ahead to current time.
-     * - Otherwise keeps [currentShift] unchanged so in-page navigation does not shift the timeline.
+     * - For programmes equal to or longer than the visible timeline, aligns their start with the left-hand side
+     *   of the programme grid so the title remains readable and as much of the programme as possible is shown.
+     * - When [to] falls before the visible window, scrolls backwards to align the programme start into view.
+     * - When [progStop] extends past the visible right edge (minus a small [marginMin] visual breathing margin),
+     *   scrolls forwards minimally to bring the full programme into view without ever clipping [to] off the left edge
+     *   or jumping ahead to current time during historical browsing.
+     * - Otherwise keeps [currentShift] unchanged so in-page navigation does not shift the timeline unnecessarily.
      */
     fun shiftForCursor(
         to: Long?,
@@ -77,19 +147,23 @@ object Timeline {
         windowMin: Int,
         progStop: Long? = null,
         alignStart: Boolean = false,
+        marginMin: Int = DEFAULT_EDGE_MARGIN_MIN,
     ): Int {
         if (to == null) return 0
-        if (alignStart) return Math.floorDiv(to - base, HALF_HOUR).toInt()
+        val startShift = Math.floorDiv(to - base, HALF_HOUR).toInt()
+        if (alignStart) return startShift
         val windowMs = windowMin.coerceAtLeast(30) * MIN
+        val stop = progStop?.takeIf { it > to } ?: (to + HALF_HOUR)
+        val duration = stop - to
+        if (duration >= windowMs) return startShift
         val ws = base + currentShift * HALF_HOUR
         val we = ws + windowMs
-        if (to < ws) return Math.floorDiv(to - base, HALF_HOUR).toInt()
-        val targetEnd = if (progStop != null && progStop > to) minOf(progStop, to + HALF_HOUR) else to + HALF_HOUR
-        if (to >= we || (targetEnd > we && we - to < HALF_HOUR)) {
-            val minWs = targetEnd - windowMs
+        if (to < ws) return startShift
+        val rightMargin = minOf(marginMin.coerceAtLeast(0) * MIN, (windowMs - duration).coerceAtLeast(0L))
+        if (stop > we - rightMargin) {
+            val minWs = stop + rightMargin - windowMs
             val neededShift = Math.floorDiv(minWs - base + HALF_HOUR - 1, HALF_HOUR).toInt()
-            val maxShift = Math.floorDiv(to - base, HALF_HOUR).toInt()
-            return minOf(neededShift, maxShift)
+            return minOf(neededShift, startShift)
         }
         return currentShift
     }

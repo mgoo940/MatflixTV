@@ -534,6 +534,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
                 leavePast()
             } else if (to != cursor.value) {
                 val stop = progs.firstOrNull { it.start == to }?.stop
+                    ?: progs.firstOrNull { it.start <= to && to < it.stop }?.stop
                 showCursor(to, windowMin, progStop = stop)
             } else {
                 return false // at the archive limit
@@ -542,7 +543,10 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
         }
         val to = Timeline.stepCursor(progs, cursor.value, now, dir)
         if (to == cursor.value) return false
-        val stop = to?.let { t -> progs.firstOrNull { it.start == t }?.stop }
+        val stop = to?.let { t ->
+            progs.firstOrNull { it.start == t }?.stop
+                ?: progs.firstOrNull { it.start <= t && t < it.stop }?.stop
+        }
         return showCursor(to, windowMin, progStop = stop)
     }
 

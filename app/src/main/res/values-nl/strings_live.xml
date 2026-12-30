@@ -119,6 +119,8 @@
     <string name="live_tab_series">Series</string>
     <string name="live_tab_settings">Instellingen</string>
     <string name="live_today">Vandaag</string>
+    <string name="live_tomorrow">Morgen</string>
+    <string name="live_yesterday">Gisteren</string>
     <string name="live_tv_guide">TV-gids</string>
     <string name="live_uncategorised">Zonder categorie</string>
     <string name="live_updating_guide">"  Gids bijwerken…"</string>

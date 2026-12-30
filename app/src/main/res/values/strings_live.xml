@@ -138,6 +138,8 @@
     <string name="live_tab_series">Series</string>
     <string name="live_tab_settings">Settings</string>
     <string name="live_today">Today</string>
+    <string name="live_tomorrow">Tomorrow</string>
+    <string name="live_yesterday">Yesterday</string>
     <string name="live_tv_guide">TV Guide</string>
     <string name="live_uncategorised">Uncategorised</string>
     <string name="live_updating_guide">"  Updating guide…"</string>

@@ -119,6 +119,8 @@
     <string name="live_tab_series">Seriale</string>
     <string name="live_tab_settings">Setări</string>
     <string name="live_today">Astăzi</string>
+    <string name="live_tomorrow">Mâine</string>
+    <string name="live_yesterday">Ieri</string>
     <string name="live_tv_guide">Ghid TV</string>
     <string name="live_uncategorised">Fără categorie</string>
     <string name="live_updating_guide">"  Se actualizează ghidul…"</string>

@@ -119,6 +119,8 @@
     <string name="live_tab_series">Serier</string>
     <string name="live_tab_settings">Inställningar</string>
     <string name="live_today">Idag</string>
+    <string name="live_tomorrow">Imorgon</string>
+    <string name="live_yesterday">Igår</string>
     <string name="live_tv_guide">TV-guide</string>
     <string name="live_uncategorised">Okategoriserade</string>
     <string name="live_updating_guide">"  Uppdaterar guiden…"</string>

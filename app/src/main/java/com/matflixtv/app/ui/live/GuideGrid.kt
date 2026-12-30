@@ -229,11 +229,18 @@ fun GuideGrid(
     val strip by vm.strip.collectAsState()
     val marks by vm.marks.collectAsState()
     val recordingOnChannel by vm.liveRecordingChannels.collectAsState()
+    val todayLabel = stringResource(R.string.live_today)
+    val tomorrowLabel = stringResource(R.string.live_tomorrow)
+    val yesterdayLabel = stringResource(R.string.live_yesterday)
+    val dayLabelText = remember(windowStart, now, todayLabel, tomorrowLabel, yesterdayLabel) {
+        Timeline.dayLabel(windowStart, now, todayLabel, tomorrowLabel, yesterdayLabel)
+    }
     GuideLines { Column(modifier) {
         Row(Modifier.height(25.dp).drawBehind { drawRect(Color(0x33FFFFFF), Offset(0f, size.height - 1.dp.toPx()), Size(size.width, 1.dp.toPx())) },
             verticalAlignment = Alignment.Bottom) {
-            Text(if (windowStart - now > 12 * 3600_000) stringResource(R.string.live_later) else if (past && com.matflixtv.app.ui.dayDate(windowStart) != com.matflixtv.app.ui.dayDate(now)) com.matflixtv.app.ui.dayDate(windowStart) else stringResource(R.string.live_today), fontSize = 13.sp * epg, fontWeight = FontWeight.SemiBold,
-                color = style.headerColor ?: Color.White, modifier = Modifier.width(style.channelCol).padding(bottom = 5.dp))
+            Text(dayLabelText, fontSize = 13.sp * epg, fontWeight = FontWeight.SemiBold,
+                color = style.headerColor ?: Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.width(style.channelCol).padding(end = 6.dp, bottom = 5.dp))
             for (i in 0 until style.windowMin / 30) {
                 Text(clockTime(windowStart + i * LiveViewModel.HALF_HOUR), fontSize = 11.sp * epg, color = style.headerColor ?: LocalTheme.current.colors.muted,
                     fontWeight = if (style.headerColor != null) FontWeight.Bold else null, softWrap = false, // the last label runs off the screen
@@ -249,6 +256,16 @@ fun GuideGrid(
                     val gap = style.gap.roundToPx()
                     val row = guideRowPx(area, rows, gap)
                     Triple(grid.copy(rowHeight = row.toDp()).forGuide(multiLine, epg), (row * rows + gap * (rows - 1)).toDp(), wholeRowScroll(row + gap))
+                }
+            }
+            val visibleWindowMin = remember(style.windowMin, constraints.maxWidth, style.channelCol, style.dpPerMin, density) {
+                with(density) {
+                    Timeline.visibleWindowMinutes(
+                        styleWindowMin = style.windowMin,
+                        availableWidthPx = constraints.maxWidth.toFloat(),
+                        channelColPx = style.channelCol.toPx(),
+                        dpPerMinPx = style.dpPerMin.toPx(),
+                    )
                 }
             }
             CompositionLocalProvider(LocalBringIntoViewSpec provides (scrollSpec ?: LocalBringIntoViewSpec.current)) {
@@ -274,7 +291,7 @@ fun GuideGrid(
                                     state.railOpen = false
                                 }
                                 if (vm.numberKey(e, false)) return@onPreviewKeyEvent true
-                                if (e.key == Key.DirectionLeft) return@onPreviewKeyEvent leftKey(e, leftHold, ch, programmes[ch.id].orEmpty(), style.windowMin, vm, { state.focusIndex = i; (onHoldLeft ?: onLeftAtStart)() }) { state.focusIndex = i; onLeftAtStart() }
+                                if (e.key == Key.DirectionLeft) return@onPreviewKeyEvent leftKey(e, leftHold, ch, programmes[ch.id].orEmpty(), visibleWindowMin, vm, { state.focusIndex = i; (onHoldLeft ?: onLeftAtStart)() }) { state.focusIndex = i; onLeftAtStart() }
                                 if (e.key == Key.DirectionRight) {
                                     return@onPreviewKeyEvent rightKey(
                                         e = e,
@@ -282,7 +299,7 @@ fun GuideGrid(
                                         rowIndex = i,
                                         ch = ch,
                                         progs = programmes[ch.id].orEmpty(),
-                                        windowMin = style.windowMin,
+                                        windowMin = visibleWindowMin,
                                         vm = vm,
                                         onJumpTop = {
                                             state.focusIndex = 0
@@ -318,12 +335,12 @@ fun GuideGrid(
                                 if (state.railOpen || merging != null) return@onSwipe
                                 state.focusIndex = i; vm.focused.value = ch
                                 val progs = programmes[ch.id].orEmpty()
-                                if (dx < 0) vm.moveCursor(progs, 1, style.windowMin, ch.effectiveArchiveDays)
-                                else if (!vm.moveCursor(progs, -1, style.windowMin, ch.effectiveArchiveDays)) {
-                                    if (ch.hasCatchUp && !vm.inPast.value) vm.enterPast(ch, style.windowMin) else onLeftAtStart()
+                                if (dx < 0) vm.moveCursor(progs, 1, visibleWindowMin, ch.effectiveArchiveDays)
+                                else if (!vm.moveCursor(progs, -1, visibleWindowMin, ch.effectiveArchiveDays)) {
+                                    if (ch.hasCatchUp && !vm.inPast.value) vm.enterPast(ch, visibleWindowMin) else onLeftAtStart()
                                 }
                             })
-                            .onLongOk { state.focusIndex = i; state.menu = if (past && ch.hasCatchUp) GuideMenu.PickDay(ch, style.windowMin) else GuideMenu.Channel(ch) },
+                            .onLongOk { state.focusIndex = i; state.menu = if (past && ch.hasCatchUp) GuideMenu.PickDay(ch, visibleWindowMin) else GuideMenu.Channel(ch) },
                         onFocused = {
                             val pending = vm.startupChannelId.value
                             if (pending != null && ch.id != pending) return@GuideRow

@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +39,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -122,6 +124,8 @@ internal fun UpdateModalFrame(
             alpha = 0.97f,
         )
     }
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
     Dialog(
         onDismissRequest = { if (dismissOnBack) onDismiss() },
         properties = DialogProperties(
@@ -133,7 +137,15 @@ internal fun UpdateModalFrame(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(UpdModalScrim),
+                .background(UpdModalScrim)
+                .onPreviewKeyEvent { event ->
+                    handleModalScrollKey(
+                        event = event,
+                        scrollState = scrollState,
+                        scope = scope,
+                        consumeHorizontal = false,
+                    )
+                },
             contentAlignment = Alignment.Center,
         ) {
             val modalMaxHeight = (maxHeight * 0.80f).coerceAtLeast(340.dp)
@@ -158,6 +170,7 @@ internal fun UpdateModalFrame(
                     Text(
                         text = title,
                         fontSize = 18.sp,
+                        lineHeight = 22.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                     )
@@ -175,8 +188,9 @@ internal fun UpdateModalFrame(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 22.dp, vertical = 12.dp),
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 22.dp, vertical = 12.dp)
+                        .testTag("update_modal_scroll_body"),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     content = content,
                 )
@@ -185,10 +199,25 @@ internal fun UpdateModalFrame(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 22.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
-                    content = footer,
-                )
+                ) {
+                    if (scrollState.maxValue > 0) {
+                        Text(
+                            text = stringResource(R.string.whats_new_scroll_hint),
+                            fontSize = 11.sp,
+                            color = theme.muted,
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .testTag("update_modal_scroll_hint"),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                        content = footer,
+                    )
+                }
             }
         }
     }
@@ -239,6 +268,7 @@ internal fun UpdateModalButton(
             Text(
                 text = label,
                 fontSize = 13.sp,
+                lineHeight = 16.sp,
                 fontWeight = if (primary) FontWeight.Bold else FontWeight.SemiBold,
                 color = fg,
                 maxLines = 1,
@@ -263,7 +293,7 @@ internal fun UpdateAvailableModal(
             if (runCatching { primaryFocus.requestFocus() }.isSuccess) break
         }
     }
-    val sizeText = formatUpdateSizeMb(update.apkSizeBytes) ?: stringResource(R.string.stremio_info_unavailable)
+    val sizeText = formatUpdateSizeMb(update.apkSizeBytes)
     val (permLabel, permColor, permBg) = when (permissionStatus) {
         InstallPermissionStatus.GRANTED -> Triple(stringResource(R.string.upd_perm_granted), SubGreen, SubGreenTint)
         InstallPermissionStatus.DENIED -> Triple(stringResource(R.string.upd_perm_required), SubAmber, SubAmberTint)
@@ -308,11 +338,20 @@ internal fun UpdateAvailableModal(
                 UpdMetaCell(stringResource(R.string.upd_available_version), update.version, Modifier.weight(1f), Color.White)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                UpdMetaCell(stringResource(R.string.upd_download_size), sizeText, Modifier.weight(1f))
+                if (sizeText != null) {
+                    UpdMetaCell(
+                        label = stringResource(R.string.upd_download_size),
+                        value = sizeText,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("update_download_size_cell"),
+                    )
+                }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         stringResource(R.string.upd_install_permission),
                         fontSize = 11.sp,
+                        lineHeight = 14.sp,
                         color = LocalTheme.current.colors.muted,
                     )
                     Row(
@@ -326,41 +365,41 @@ internal fun UpdateAvailableModal(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(permColor))
-                        Text(permLabel, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = permColor)
+                        Text(
+                            permLabel,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = permColor,
+                        )
                     }
                 }
             }
         }
 
-        update.releaseSummary?.takeIf { it.isNotBlank() }?.let { summary ->
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.upd_summary_heading),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                )
-                Text(
-                    text = summary,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = UpdModalBody,
-                )
-            }
-        }
-
-        Text(
-            text = stringResource(R.string.upd_retention_note),
-            fontSize = 12.sp,
-            lineHeight = 16.sp,
-            color = UpdModalSubtle,
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .background(Color(0x14FFFFFF))
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .testTag("update_retention_note"),
-        )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.upd_retention_note),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = UpdModalBody,
+                modifier = Modifier.testTag("update_retention_note"),
+            )
+            Text(
+                text = stringResource(R.string.upd_whats_new_after_note),
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = UpdModalSubtle,
+                modifier = Modifier.testTag("update_whats_new_after_note"),
+            )
+        }
     }
 }
 
@@ -715,6 +754,7 @@ private fun UpdMetaCell(
         Text(
             text = label,
             fontSize = 11.sp,
+            lineHeight = 14.sp,
             color = LocalTheme.current.colors.muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -722,6 +762,7 @@ private fun UpdMetaCell(
         Text(
             text = value,
             fontSize = 14.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.SemiBold,
             color = valueColor,
             maxLines = 1,

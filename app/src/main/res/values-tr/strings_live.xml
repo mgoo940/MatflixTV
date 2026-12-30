@@ -119,6 +119,8 @@
     <string name="live_tab_series">Diziler</string>
     <string name="live_tab_settings">Ayarlar</string>
     <string name="live_today">Bugün</string>
+    <string name="live_tomorrow">Yarın</string>
+    <string name="live_yesterday">Dün</string>
     <string name="live_tv_guide">TV rehberi</string>
     <string name="live_uncategorised">Kategorisiz</string>
     <string name="live_updating_guide">"  Rehber güncelleniyor…"</string>

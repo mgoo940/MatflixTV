@@ -119,6 +119,8 @@
     <string name="live_tab_series">Σειρές</string>
     <string name="live_tab_settings">Ρυθμίσεις</string>
     <string name="live_today">Σήμερα</string>
+    <string name="live_tomorrow">Αύριο</string>
+    <string name="live_yesterday">Χθες</string>
     <string name="live_tv_guide">Οδηγός TV</string>
     <string name="live_uncategorised">Χωρίς κατηγορία</string>
     <string name="live_updating_guide">"  Ενημέρωση οδηγού…"</string>

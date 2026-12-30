@@ -36,19 +36,21 @@ class HistoricalEpgNavigationTest {
         var shift = Timeline.shiftForCursor(cursor, currentShift = 0, base = base, windowMin = windowMin, alignStart = true)
         assertEquals(-16, shift) // 8 hours back = -16 half-hours
 
-        // Step right within the first visible page (-8h -> -7h): window must stay put (in-page navigation).
+        // Step right onto -7h..-6h: ends flush against -6h right edge, so scrolls by 1 half-hour (-16 -> -15)
+        // to give visual breathing room while keeping the timeline firmly in the past.
         val step1 = Timeline.stepPast(progs, cursor!!, now, dir = 1, limit = base - 24 * hour)
         assertEquals(base - 7 * hour, step1)
         shift = Timeline.shiftForCursor(step1, shift, base, windowMin, progStop = base - 6 * hour)
-        assertEquals(-16, shift) // Still in [-8h .. -6h]
+        assertEquals(-15, shift) // [-7.5h .. -5.5h] shows -7h..-6h completely with margin
         cursor = step1
 
-        // Step right onto the next timeline page (-7h -> -6h): must scroll forward minimally, NOT jump to 0 (now).
+        // Step right onto the next programme (-6h..-5h): scrolls forwards enough to bring the entire 1h show
+        // into view, and must NEVER jump to 0 (now).
         val step2 = Timeline.stepPast(progs, cursor!!, now, dir = 1, limit = base - 24 * hour)
         assertEquals(base - 6 * hour, step2)
         shift = Timeline.shiftForCursor(step2, shift, base, windowMin, progStop = base - 5 * hour)
         assertTrue("Shift must remain historical (< 0), got $shift", shift < 0)
-        assertEquals(-15, shift) // Window moves minimally from [-8h..-6h] to [-7.5h..-5.5h] to reveal -6h..-5.5h
+        assertEquals(-13, shift) // [-6.5h .. -4.5h] brings the full -6h..-5h programme into view with margin
         cursor = step2
 
         // Continue stepping forward across multiple consecutive historical pages all the way to -1h.
@@ -58,13 +60,15 @@ class HistoricalEpgNavigationTest {
             val next = Timeline.stepPast(progs, cursor!!, now, dir = 1, limit = base - 24 * hour)
             assertEquals(base + expectedOffset * hour, next)
             val prevShift = shift
-            shift = Timeline.shiftForCursor(next, shift, base, windowMin, progStop = base + (expectedOffset + 1) * hour)
+            val nextStop = base + (expectedOffset + 1) * hour
+            shift = Timeline.shiftForCursor(next, shift, base, windowMin, progStop = nextStop)
             assertTrue("Shift must advance monotonically ($prevShift -> $shift)", shift >= prevShift)
             assertTrue("Historical step $expectedOffset must never jump to now (shift=0), got $shift", shift < 0)
-            // Verify the newly focused programme starts inside the visible viewport [ws, we).
+            // Verify the entire newly focused programme fits inside the visible viewport [ws, we].
             val ws = base + shift * halfHour
             val we = ws + windowMin * min
-            assertTrue("Cursor must be visible in viewport [$ws, $we)", next!! in ws until we)
+            assertTrue("Programme start must be visible in viewport [$ws, $we)", next!! >= ws && next < we)
+            assertTrue("Programme end must be visible in viewport [$ws, $we]", nextStop <= we)
             visited += next
             shifts += shift
             cursor = next
@@ -170,15 +174,15 @@ class HistoricalEpgNavigationTest {
                 progStop = base - 4 * hour,
             ),
         )
-        // Programme starting at -3h ending at -2.5h is still comfortably visible (30 min inside viewport).
+        // Programme starting at -3.5h ending at -3h fits completely inside [-5h .. -2.5h] with right margin.
         assertEquals(
             initialShift,
             Timeline.shiftForCursor(
-                to = base - 3 * hour,
+                to = base - 3 * hour - halfHour,
                 currentShift = initialShift,
                 base = base,
                 windowMin = windowMin,
-                progStop = base - 2 * hour - halfHour,
+                progStop = base - 3 * hour,
             ),
         )
     }

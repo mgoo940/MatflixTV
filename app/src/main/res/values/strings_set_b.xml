@@ -698,8 +698,8 @@
     <string name="upd_perm_granted">Granted</string>
     <string name="upd_perm_required">Required</string>
     <string name="upd_perm_unknown">Check on device</string>
-    <string name="upd_summary_heading">What\'s in this update</string>
-    <string name="upd_retention_note">Your playlists, favourites, settings and viewing history will be retained when updating Matflix TV.</string>
+    <string name="upd_retention_note">A new version of Matflix TV is available. Your playlists, favourites and settings will be retained.</string>
+    <string name="upd_whats_new_after_note">You\'ll be able to see what\'s new after installing the update.</string>
     <string name="upd_remind_later">Remind Me Later</string>
     <string name="upd_perm_title">Installation permission required</string>
     <string name="upd_perm_body">Before Matflix TV can install updates automatically, please enable \"Install unknown apps\" for Matflix TV in your Fire TV device settings:\n\nSettings → My Fire TV → Developer Options → Install unknown apps → Matflix TV → ON\n\nOnce enabled, return to Matflix TV and select \"Check Again\".</string>

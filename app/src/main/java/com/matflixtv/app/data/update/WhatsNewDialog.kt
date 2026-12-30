@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +61,7 @@ import com.matflixtv.app.ui.AppLogo
 import com.matflixtv.app.ui.FocusBox
 import com.matflixtv.app.ui.Screen
 import com.matflixtv.app.ui.theme.LocalTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 private val ModalScrimColor = Color(0xBD040814)
@@ -111,6 +113,41 @@ internal fun canShowWhatsNewDialog(
         is Screen.Detail,
         is Screen.SportsMatch,
         -> false
+    }
+}
+
+/** Vertical scroll distance in pixels for TV D-pad and page navigation keys inside scrollable modal dialogs. */
+internal fun modalScrollKeyStep(key: Key): Float? = when (key) {
+    Key.DirectionDown -> 140f
+    Key.PageDown -> 280f
+    Key.DirectionUp -> -140f
+    Key.PageUp -> -280f
+    else -> null
+}
+
+/**
+ * Shared D-pad vertical scrolling key handler for modal dialogs whose body may exceed the viewport height.
+ *
+ * Smoothly scrolls [scrollState] on Up/Down/PageUp/PageDown while keeping focus anchored on the dialog's
+ * footer controls. Pass [consumeHorizontal] = true for single-button dialogs (such as [WhatsNewDialog])
+ * and false for multi-button dialogs so Left/Right continue moving between footer buttons.
+ */
+internal fun handleModalScrollKey(
+    event: androidx.compose.ui.input.key.KeyEvent,
+    scrollState: ScrollState,
+    scope: CoroutineScope,
+    consumeHorizontal: Boolean = false,
+): Boolean {
+    val step = modalScrollKeyStep(event.key)
+    return when {
+        step != null -> {
+            if (event.type == KeyEventType.KeyDown && scrollState.maxValue > 0) {
+                scope.launch { scrollState.animateScrollBy(step) }
+            }
+            true
+        }
+        consumeHorizontal && (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) -> true
+        else -> false
     }
 }
 
@@ -170,23 +207,12 @@ fun WhatsNewDialog(
     }
 
     val handleScrollKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { event ->
-        val step = when (event.key) {
-            Key.DirectionDown -> 140f
-            Key.PageDown -> 280f
-            Key.DirectionUp -> -140f
-            Key.PageUp -> -280f
-            else -> null
-        }
-        when {
-            step != null -> {
-                if (event.type == KeyEventType.KeyDown && scrollState.maxValue > 0) {
-                    scope.launch { scrollState.animateScrollBy(step) }
-                }
-                true
-            }
-            event.key == Key.DirectionLeft || event.key == Key.DirectionRight -> true
-            else -> false
-        }
+        handleModalScrollKey(
+            event = event,
+            scrollState = scrollState,
+            scope = scope,
+            consumeHorizontal = true,
+        )
     }
 
     Dialog(

@@ -135,6 +135,8 @@
     <string name="live_tab_series">シリーズ</string>
     <string name="live_tab_settings">設定</string>
     <string name="live_today">今日</string>
+    <string name="live_tomorrow">明日</string>
+    <string name="live_yesterday">昨日</string>
     <string name="live_tv_guide">番組表</string>
     <string name="live_uncategorised">未分類</string>
     <string name="live_updating_guide">"  番組表を更新中…"</string>

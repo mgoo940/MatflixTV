@@ -119,6 +119,8 @@
     <string name="live_tab_series">Seriale</string>
     <string name="live_tab_settings">Ustawienia</string>
     <string name="live_today">Dziś</string>
+    <string name="live_tomorrow">Jutro</string>
+    <string name="live_yesterday">Wczoraj</string>
     <string name="live_tv_guide">Przewodnik TV</string>
     <string name="live_uncategorised">Bez kategorii</string>
     <string name="live_updating_guide">"  Aktualizowanie przewodnika…"</string>

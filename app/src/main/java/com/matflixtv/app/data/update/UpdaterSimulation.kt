@@ -64,9 +64,7 @@ internal class UpdaterSimulationController(
         apkUrl = "",
         tag = "v1.4.0-simulation",
         apkSizeBytes = SIMULATED_UPDATE_BYTES,
-        releaseSummary = "[TEST SIMULATION — NOT A REAL UPDATE]\n" +
-            "• Verifies central Update Available, Download Progress, Verification, Permission, Handover and Error dialogs.\n" +
-            "• No files are downloaded, no APK is installed, and no app settings or updater state are modified.",
+        releaseSummary = null,
     )
 
     private val _flowState = MutableStateFlow<UpdateFlowState>(UpdateFlowState.Idle)

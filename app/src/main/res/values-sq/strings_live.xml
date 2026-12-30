@@ -119,6 +119,8 @@
     <string name="live_tab_series">Seriale</string>
     <string name="live_tab_settings">Cilësimet</string>
     <string name="live_today">Sot</string>
+    <string name="live_tomorrow">Nesër</string>
+    <string name="live_yesterday">Dje</string>
     <string name="live_tv_guide">Programi TV</string>
     <string name="live_uncategorised">Pa kategori</string>
     <string name="live_updating_guide">"  Po përditësohet programi…"</string>
