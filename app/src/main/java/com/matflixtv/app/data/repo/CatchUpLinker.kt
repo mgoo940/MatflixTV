@@ -149,6 +149,9 @@ object CatchUpMatcher {
     private val MULTI_WORD_REGION_PATTERNS = MULTI_WORD_REGIONS.map { (phrase, canonical) ->
         Regex("\\b" + Regex.escape(phrase) + "\\b") to canonical
     }
+    private val ANY_MULTI_WORD_REGION_RX = Regex(
+        "\\b(?:" + MULTI_WORD_REGIONS.joinToString("|") { Regex.escape(it.first) } + ")\\b",
+    )
 
     private val SINGLE_WORD_REGIONS = mapOf(
         "scotland" to "scotland",
@@ -461,15 +464,17 @@ object CatchUpMatcher {
         val isWhitelistedBrand = BRAND_DIRECTION_WHITELIST.any { rejoined.contains(it) }
         var withoutRegion = rejoined
         if (!isWhitelistedBrand) {
-            for ((rx, canonical) in MULTI_WORD_REGION_PATTERNS) {
-                if (rx.containsMatchIn(withoutRegion)) {
-                    region = canonical
-                    withoutRegion = rx.replace(withoutRegion, " ").trim()
-                    break
+            if (' ' in withoutRegion && ANY_MULTI_WORD_REGION_RX.containsMatchIn(withoutRegion)) {
+                for ((rx, canonical) in MULTI_WORD_REGION_PATTERNS) {
+                    if (rx.containsMatchIn(withoutRegion)) {
+                        region = canonical
+                        withoutRegion = rx.replace(withoutRegion, " ").trim()
+                        break
+                    }
                 }
             }
             if (region == null) {
-                val remTokens = withoutRegion.split(' ').filter { it.isNotEmpty() }
+                val remTokens = tokens
                 // Only treat a single-word region as a regional tag if there is a base channel name alongside it.
                 if (remTokens.size >= 2) {
                     val foundIdx = remTokens.indexOfLast { it in SINGLE_WORD_REGIONS }
@@ -481,13 +486,11 @@ object CatchUpMatcher {
             }
         }
 
-        val rawBeforeWordFold = withoutRegion.split(' ').filter { it.isNotEmpty() }.joinToString(" ").trim()
+        val finalTokens = if (withoutRegion === rejoined) tokens else withoutRegion.split(' ').filter { it.isNotEmpty() }
+        val rawBeforeWordFold = finalTokens.joinToString(" ").trim()
 
         // Canonicalise spoken small numbers (BBC One -> bbc 1, ITV Two -> itv 2) while keeping digits distinct.
-        val canonicalTokens = withoutRegion.split(' ').filter { it.isNotEmpty() }.map { tok ->
-            WORD_NUMBER_MAP[tok] ?: tok
-        }
-        val preAliasKey = canonicalTokens.joinToString(" ").trim()
+        val preAliasKey = finalTokens.joinToString(" ") { tok -> WORD_NUMBER_MAP[tok] ?: tok }.trim()
 
         // Apply curated UK channel aliases BEFORE extracting numerical identities.
         var usedAmbiguousAlias = false
@@ -506,7 +509,11 @@ object CatchUpMatcher {
         }
 
         val baseKey = aliasedKey.ifEmpty { fallbackBaseKey(c.name) }
-        val numbers = NUMBER_TOKEN_RX.findAll(baseKey).map { it.groupValues[1] }.toList()
+        val numbers = if (baseKey.any(Char::isDigit)) {
+            NUMBER_TOKEN_RX.findAll(baseKey).map { it.groupValues[1] }.toList()
+        } else {
+            emptyList()
+        }
         val isUkSkyTv = isUkSkyTvCategory(c.categoryName)
         val explicitException = detectExplicitUkSkyException(
             isUkSkyTv = isUkSkyTv,
@@ -605,7 +612,8 @@ object CatchUpMatcher {
         categoryName: String?,
         categoryCountry: String?,
     ): PopularChannelIdentity {
-        val normalized = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC)
+        val isAscii = name.all { it.code < 128 }
+        val normalized = if (isAscii) name else java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC)
         val quality = when {
             QUALITY_4K_RX.containsMatchIn(normalized) -> "uhd"
             QUALITY_FHD_RX.containsMatchIn(normalized) || QUALITY_HD_RX.containsMatchIn(normalized) -> "hd"

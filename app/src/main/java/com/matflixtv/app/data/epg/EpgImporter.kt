@@ -48,10 +48,11 @@ class EpgImporter(
     /** Given a source's playlist, which of the guide's channels (id → name) may be shown ([EpgMatcher.wanted]); null = all. */
     private val wanted: (suspend (Long) -> (List<Pair<String, String>>) -> Set<String>)? = null,
 ) {
-    private val sink: (List<ProgrammeEntity>) -> Unit = programmeSink ?: { db.programmeDao().insertAllBlocking(it) }
+    private val sink: (List<ProgrammeEntity>) -> Unit = programmeSink?.let { custom -> { batch -> custom(ArrayList(batch)) } }
+        ?: { db.programmeDao().insertAllBlocking(it) }
 
     /** Returns the number of programmes stored. */
-    suspend fun import(source: EpgSourceEntity, daysToKeep: Int, pastDays: Int, batchSize: Int = 2000, /** Keep catch-up channels' programmes as far back as their archive goes (#75). */ catchUp: Boolean = false,
+    suspend fun import(source: EpgSourceEntity, daysToKeep: Int, pastDays: Int, batchSize: Int = 4000, /** Keep catch-up channels' programmes as far back as their archive goes (#75). */ catchUp: Boolean = false,
                /** Called once the file is downloaded, before it is read and saved (#162's progress). */ onSaving: suspend () -> Unit = {}): Int =
         withContext(GuideWork) {
             val t = now()
@@ -79,7 +80,9 @@ class EpgImporter(
                 // The generation from the database: a caller's copy of the source may be older than the last import.
                 val shown = db.epgDao().source(source.id)?.gen ?: return@withContext 0
                 val archive = if (!catchUp) emptyMap() else db.epgDao().archiveDays(source.id).associate { it.id to t - minOf(it.days, MAX_ARCHIVE_DAYS) * DAY }
-                importFile(source, shown, file, from, to, t, batchSize, archive, wanted?.invoke(source.providerId))
+                // Preserve programmes for channels already matched to this source (automatic, manual, borrowed, or supplementary fill).
+                val preservedXmltvIds = db.epgDao().linkedXmltvIdsForSource(source.id).toHashSet()
+                importFile(source, shown, file, from, to, t, batchSize, archive, wanted?.invoke(source.providerId), preservedXmltvIds)
             } finally {
                 file.delete()
             }
@@ -91,7 +94,8 @@ class EpgImporter(
      * never wait behind a whole import, and the guide never shows a half-imported source.
      */
     private fun importFile(source: EpgSourceEntity, shown: Int, file: File, from: Long, to: Long, t: Long, batchSize: Int, archiveFrom: Map<String, Long>,
-                           wanted: ((List<Pair<String, String>>) -> Set<String>)? = null): Int =
+                           wanted: ((List<Pair<String, String>>) -> Set<String>)? = null,
+                           preservedXmltvIds: Set<String> = emptySet()): Int =
         maybeGunzip(file.inputStream()).use { body ->
             val started = System.currentTimeMillis()
             val gen = shown + 1
@@ -103,6 +107,7 @@ class EpgImporter(
             var keep: Set<String>? = null
             val genres = HashMap<String, IntArray>() // per channel, its programmes by Genre
             val known = HashMap<List<String>, com.matflixtv.app.data.repo.Genre?>() // a guide repeats a few hundred sets of categories
+            val channelKeys = HashMap<String, String>(512)
             val skipped = parser.parse(
                 body,
                 onChannel = { c ->
@@ -110,28 +115,48 @@ class EpgImporter(
                     // channel but the first), so it is stored whole, as before 1.3.
                     if (keep != null && keep !== ALL) { keep = ALL; Log.i(TAG, "${logUrl(source.url)}: channels and programmes interleaved, keeping all") }
                     // A channel with no display-name is still matchable by id.
-                    c.displayNames.distinct().ifEmpty { listOf(c.id) }.forEach { n ->
+                    val names = c.displayNames
+                    if (names.isEmpty()) {
+                        channels += EpgChannelEntity(source.id, c.id, c.id, simpleNormalise(c.id), c.icon)
+                    } else if (names.size == 1) {
+                        val n = names[0]
                         channels += EpgChannelEntity(source.id, c.id, n, simpleNormalise(n), c.icon)
+                    } else {
+                        names.distinct().forEach { n ->
+                            channels += EpgChannelEntity(source.id, c.id, n, simpleNormalise(n), c.icon)
+                        }
                     }
                 },
                 onProgramme = { p ->
                     if (p.stop > latest) latest = p.stop
-                    // At the first programme every channel has been read (XMLTV lists them first): only those a shown channel may use.
-                    if (keep == null && wanted != null && channels.isNotEmpty()) keep = wanted(channels.map { it.xmltvId to it.displayName })
-                        .also { Log.i(TAG, "${logUrl(source.url)}: ${it.size} of ${channels.distinctBy { c -> c.xmltvId }.size} channels may be shown") }
+                    // At the first programme every channel has been read (XMLTV lists them first): only those a shown channel may use,
+                    // plus any channels already linked to this source (automatic, manual, borrowed, or fill).
+                    if (keep == null && wanted != null && channels.isNotEmpty()) {
+                        val computed = wanted(channels.map { it.xmltvId to it.displayName })
+                        keep = if (preservedXmltvIds.isEmpty()) {
+                            computed
+                        } else {
+                            HashSet<String>(computed.size + preservedXmltvIds.size).apply {
+                                addAll(computed)
+                                addAll(preservedXmltvIds)
+                            }
+                        }
+                        Log.i(TAG, "${logUrl(source.url)}: ${keep!!.size} of ${channels.distinctBy { c -> c.xmltvId }.size} channels may be shown")
+                    }
                     if ((keep === ALL || keep?.contains(p.channelId) != false) && p.stop >= minOf(from, archiveFrom[p.channelId] ?: from) && p.start <= to) {
                         if (p.categories.isNotEmpty()) known.getOrPut(p.categories) { com.matflixtv.app.data.repo.programmeGenre(p.categories) }
                             ?.let { genres.getOrPut(p.channelId) { IntArray(com.matflixtv.app.data.repo.Genre.entries.size) }[it.ordinal]++ }
+                        val chKey = channelKeys.getOrPut(p.channelId) { ProgrammeEntity.key(source.id, p.channelId) }
                         batch += ProgrammeEntity(
-                            sourceId = source.id, epgChannelKey = ProgrammeEntity.key(source.id, p.channelId),
+                            sourceId = source.id, epgChannelKey = chKey,
                             start = p.start, stop = p.stop, title = p.title, desc = p.desc,
                             episodeNum = p.episodeNum, icon = p.icon, gen = gen, ageRating = p.ageRating,
                         )
-                        if (batch.size >= batchSize) { sink(ArrayList(batch)); stored += batch.size; batch.clear() }
+                        if (batch.size >= batchSize) { sink(batch); stored += batch.size; batch.clear() }
                     }
                 },
             )
-            if (batch.isNotEmpty()) { sink(ArrayList(batch)); stored += batch.size }
+            if (batch.isNotEmpty()) { sink(batch); stored += batch.size; batch.clear() }
             db.runInTransaction {
                 db.epgDao().deleteChannelsBlocking(source.id)
                 channels.map { c -> genres[c.xmltvId]?.let { c.copy(genre = com.matflixtv.app.data.repo.mainGenre(it)?.name) } ?: c }.chunked(batchSize).forEach { db.epgDao().insertChannelsBlocking(it) }

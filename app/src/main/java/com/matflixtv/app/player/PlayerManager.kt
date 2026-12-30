@@ -50,6 +50,10 @@ import kotlinx.coroutines.flow.StateFlow
 internal fun delayedPositionUs(positionUs: Long, delayMs: Int): Long =
     if (positionUs == androidx.media3.exoplayer.audio.AudioSink.CURRENT_POSITION_NOT_SET) positionUs else positionUs + delayMs * 1000L
 
+/** VOD/catch-up paused before screensaver or backgrounding must remain paused when returning to foreground. */
+internal fun shouldStayPausedOnResume(vod: Boolean, playWhenReadyBeforeBackground: Boolean): Boolean =
+    vod && !playWhenReadyBeforeBackground
+
 /**
  * Live preview loading state keyed by playback [generation] so delayed loading overlays in
  * Home and TV Guide preview windows clear instantaneously on first video frame, audio-only radio
@@ -745,7 +749,8 @@ class PlayerManager(private val context: Context) {
     fun play(url: String, userAgent: String?, login: Login? = null, vod: Boolean = false, drm: Drm? = null, startMs: Long = 0,
              fallbackUrl: String? = null, parallel: Boolean = false, lengthMs: Long = 0,
              subtitles: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(), channelAudioDelayMs: Int? = null,
-             catchUpRewind: CatchUpRewindConfig? = null, disableLocalTimeshift: Boolean = false) {
+             catchUpRewind: CatchUpRewindConfig? = null, disableLocalTimeshift: Boolean = false,
+             autoPlay: Boolean = true, restoreTracks: TrackSelectionParameters? = null) {
         sideSubs = subtitles
         channelDelayMs = channelAudioDelayMs
         fallback = fallbackUrl
@@ -762,7 +767,7 @@ class PlayerManager(private val context: Context) {
             if (url == this.url && !vod) shiftChanged = true
         }
         this.catchUpRewind = nextCatchUp
-        play(url, userAgent, login, vod, drm, guarded = true, startMs)
+        play(url, userAgent, login, vod, drm, guarded = true, startMs, autoPlay = autoPlay, restoreTracks = restoreTracks)
     }
     private var fallback: String? = null
     /** #47: a media server's external subtitle files for the title passed to [play]. */
@@ -785,11 +790,12 @@ class PlayerManager(private val context: Context) {
      *  gets a retry that plays without asking again. */
     var guard: ((retry: () -> Unit) -> Boolean)? = null
 
-    private fun play(url: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, guarded: Boolean, startMs: Long = 0) {
+    private fun play(url: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, guarded: Boolean, startMs: Long = 0,
+                     autoPlay: Boolean = true, restoreTracks: TrackSelectionParameters? = null) {
         val urlChanged = url != this.url
-        if (!urlChanged && player.playbackState != Player.STATE_IDLE && !shiftChanged && !catchUpActive) { player.playWhenReady = true; return }
+        if (!urlChanged && player.playbackState != Player.STATE_IDLE && !shiftChanged && !catchUpActive) { player.playWhenReady = autoPlay; return }
         shiftChanged = false
-        if (guarded && guard?.invoke { play(url, userAgent, login, vod, drm, guarded = false, startMs) } == true) return
+        if (guarded && guard?.invoke { play(url, userAgent, login, vod, drm, guarded = false, startMs, autoPlay = autoPlay, restoreTracks = restoreTracks) } == true) return
         loadGen++
         live4kNotified = false
         _timeshiftLowStorage.value = false
@@ -819,7 +825,7 @@ class PlayerManager(private val context: Context) {
             videoRecovery.resetForNewStream()
             videoDecoderName = null
         }
-        userPickedAudioTrack = false
+        userPickedAudioTrack = restoreTracks?.overrides?.values?.any { it.type == C.TRACK_TYPE_AUDIO } == true
         adFallbackApplied = false
         adAudioClock.reset()
         firstFrameRendered = false
@@ -831,12 +837,16 @@ class PlayerManager(private val context: Context) {
             player.clearMediaItems()
         }
         applyDecoder() // a new stream: a pending decoder change takes effect now, before playWhenReady is set on it
-        player.playWhenReady = true
+        player.playWhenReady = autoPlay
         this.vod = vod
-        if (player.trackSelectionParameters.overrides.values.any { it.type == C.TRACK_TYPE_AUDIO }) {
-            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+        if (restoreTracks != null) {
+            player.trackSelectionParameters = restoreTracks
+        } else {
+            if (player.trackSelectionParameters.overrides.values.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+            }
+            applySubtitles(player) // a new title follows the setting again, not the last title's subtitles-button choice
         }
-        applySubtitles(player) // a new title follows the setting again, not the last title's subtitles-button choice
         this.url = url
         this.userAgent = userAgent
         this.login = login
@@ -1845,7 +1855,13 @@ class PlayerManager(private val context: Context) {
     private var serverRecording: Pair<String, Map<String, String>>? = null
 
     /** A recording: a file here, on the SMB share, or (with [headers]) a Dispatcharr server's http(s) file. */
-    fun playRecording(location: String, startMs: Long, headers: Map<String, String> = emptyMap()) {
+    fun playRecording(
+        location: String,
+        startMs: Long,
+        headers: Map<String, String> = emptyMap(),
+        autoPlay: Boolean = true,
+        restoreTracks: TrackSelectionParameters? = null,
+    ) {
         loadGen++
         _previewLoadState.value = PreviewLoadState(generation = loadGen, url = null, active = false)
         _timeshiftLowStorage.value = false
@@ -1855,9 +1871,13 @@ class PlayerManager(private val context: Context) {
         resolving?.cancel()
         retries = 0; waiting = false
         applyDecoder()
-        player.playWhenReady = true
+        player.playWhenReady = autoPlay
         this.vod = true
-        applySubtitles(player)
+        if (restoreTracks != null) {
+            player.trackSelectionParameters = restoreTracks
+        } else {
+            applySubtitles(player)
+        }
         this.url = location
         this.userAgent = null
         this.login = null
@@ -1880,11 +1900,37 @@ class PlayerManager(private val context: Context) {
         if (startMs > 0) player.seekTo(startMs)
     }
 
-    private fun reload(u: String, userAgent: String?, login: Login?, vod: Boolean, drm: Drm?, positionMs: Long?, disableLocalTimeshift: Boolean = false) {
+    private fun reload(
+        u: String,
+        userAgent: String?,
+        login: Login?,
+        vod: Boolean,
+        drm: Drm?,
+        positionMs: Long?,
+        disableLocalTimeshift: Boolean = false,
+        autoPlay: Boolean = true,
+        restoreTracks: TrackSelectionParameters? = null,
+        fallbackUrl: String? = null,
+        parallel: Boolean = false,
+        lengthMs: Long = 0,
+        subtitles: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(),
+        channelAudioDelayMs: Int? = null,
+    ) {
         val server = serverRecording?.takeIf { it.first == u }
-        if (server != null) playRecording(u, positionMs ?: 0, server.second)
-        else if (com.matflixtv.app.recording.isRecordingLocation(u)) playRecording(u, positionMs ?: 0)
-        else play(u, userAgent, login, vod, drm, startMs = positionMs ?: 0, disableLocalTimeshift = disableLocalTimeshift)
+        if (server != null) playRecording(u, positionMs ?: 0, server.second, autoPlay = autoPlay, restoreTracks = restoreTracks)
+        else if (com.matflixtv.app.recording.isRecordingLocation(u)) playRecording(u, positionMs ?: 0, autoPlay = autoPlay, restoreTracks = restoreTracks)
+        else play(
+            u, userAgent, login, vod, drm,
+            startMs = positionMs ?: 0,
+            fallbackUrl = fallbackUrl,
+            parallel = parallel,
+            lengthMs = lengthMs,
+            subtitles = subtitles,
+            channelAudioDelayMs = channelAudioDelayMs,
+            disableLocalTimeshift = disableLocalTimeshift,
+            autoPlay = autoPlay,
+            restoreTracks = restoreTracks,
+        )
     }
 
     private var layoutSurface: android.view.View? = null
@@ -1950,27 +1996,97 @@ class PlayerManager(private val context: Context) {
     /** The stream playing now, or the one [toForeground] will resume. */
     val currentUrl: String? get() = url ?: resume?.url
 
-    private data class Resume(val url: String, val userAgent: String?, val login: Login?, val positionMs: Long?, val vod: Boolean, val drm: Drm?, val catchUpRewind: CatchUpRewindConfig? = null, val disableLocalTimeshift: Boolean = false)
+    /** True while a seekable non-live stream (movie, series episode, recording, or historical catch-up) is loaded. */
+    val isVodPlaying: Boolean get() = url != null && vod
+
+    private data class Resume(
+        val url: String,
+        val userAgent: String?,
+        val login: Login?,
+        val positionMs: Long?,
+        val vod: Boolean,
+        val drm: Drm?,
+        val catchUpRewind: CatchUpRewindConfig? = null,
+        val disableLocalTimeshift: Boolean = false,
+        val playWhenReady: Boolean = true,
+        val trackSelection: TrackSelectionParameters? = null,
+        val fallbackUrl: String? = null,
+        val parallel: Boolean = false,
+        val lengthMs: Long = 0,
+        val subtitles: List<com.matflixtv.app.data.source.SideSubtitle> = emptyList(),
+        val channelAudioDelayMs: Int? = null,
+    )
     private var login: Login? = null
     private var drm: Drm? = null
     private var resume: Resume? = null
 
-    /** Releases the provider connection (accounts allow only 1–2) when the app leaves the screen. */
+    /** Releases the provider connection (accounts allow only 1–2) when the app leaves the screen or screensaver activates. */
     fun toBackground() {
         val u = url ?: return
-        val vodPos = this.vod && player.isCurrentMediaItemSeekable && player.duration != C.TIME_UNSET
-        resume = Resume(u, userAgent, login, if (vodPos) player.currentPosition else null, this.vod, drm, catchUpRewind, localTimeshiftDisabled)
+        val vodPos = if (this.vod) {
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            if (pos > 0L || (player.isCurrentMediaItemSeekable && player.duration != C.TIME_UNSET)) pos else null
+        } else null
+        val wasPlayWhenReady = if (this.vod) player.playWhenReady else true
+        val savedTracks = if (this.vod) player.trackSelectionParameters else null
+        resume = Resume(
+            url = u,
+            userAgent = userAgent,
+            login = login,
+            positionMs = vodPos,
+            vod = this.vod,
+            drm = drm,
+            catchUpRewind = catchUpRewind,
+            disableLocalTimeshift = localTimeshiftDisabled,
+            playWhenReady = wasPlayWhenReady,
+            trackSelection = savedTracks,
+            fallbackUrl = fallback,
+            parallel = parallel,
+            lengthMs = clipMs,
+            subtitles = sideSubs,
+            channelAudioDelayMs = channelDelayMs,
+        )
         stop()
     }
 
-    /** Live restarts at the live edge; VOD continues where it was. */
+    /** Live restarts at the live edge; VOD restores its exact position, tracks, and paused/playing state (never auto-resuming if paused before screensaver). */
     fun toForeground() {
         val r = resume ?: return
         resume = null
         if (r.catchUpRewind != null && !r.vod) {
             play(r.url, r.userAgent, r.login, vod = false, drm = r.drm, catchUpRewind = r.catchUpRewind, disableLocalTimeshift = r.disableLocalTimeshift)
         } else {
-            reload(r.url, r.userAgent, r.login, r.vod, r.drm, r.positionMs, disableLocalTimeshift = r.disableLocalTimeshift)
+            val autoPlay = !shouldStayPausedOnResume(r.vod, r.playWhenReady)
+            reload(
+                u = r.url,
+                userAgent = r.userAgent,
+                login = r.login,
+                vod = r.vod,
+                drm = r.drm,
+                positionMs = r.positionMs,
+                disableLocalTimeshift = r.disableLocalTimeshift,
+                autoPlay = autoPlay,
+                restoreTracks = r.trackSelection,
+                fallbackUrl = r.fallbackUrl,
+                parallel = r.parallel,
+                lengthMs = r.lengthMs,
+                subtitles = r.subtitles,
+                channelAudioDelayMs = r.channelAudioDelayMs,
+            )
+            if (!autoPlay) {
+                showPausedControls()
+            }
+        }
+    }
+
+    private fun showPausedControls() {
+        val attached = view ?: return
+        if (!attached.useController) return
+        attached.post {
+            if (view === attached && !player.playWhenReady) {
+                attached.showController()
+                attached.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_play_pause)?.requestFocus()
+            }
         }
     }
 

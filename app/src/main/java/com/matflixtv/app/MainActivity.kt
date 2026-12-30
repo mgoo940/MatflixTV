@@ -391,6 +391,7 @@ class MainActivity : ComponentActivity() {
                             true
                         }
                         com.matflixtv.app.data.settings.RemoteAction.HOME -> {
+                            app.stopNonLiveForHome()
                             popToRoot()
                             if (themeId == ThemeId.CELESTIAL_Q) {
                                 live.qHome = true
@@ -577,11 +578,44 @@ class MainActivity : ComponentActivity() {
                     val nowPlayingFromHome: (com.matflixtv.app.data.db.ChannelEntity) -> Unit = { ch -> openFullScreenFromHome(ch, preserveExistingCategory = true) }
                     // #65: a tile's channel full screen, as from search: Back lands on it in its own category. The paused stream isn't played again.
                     val MultiWatchHost = @androidx.compose.runtime.Composable {
-                        val multi by app.multi.collectAsState()
-                        com.matflixtv.app.ui.MultiWatchScreen(multi, live, settings.multiPip, onPip = app::setMultiPip, frame = settings.multiFrame, onFrame = app::setMultiFrame, onMain = app::makeMultiMain, onFull = { ch -> app.leaveMulti(); searchChannel(ch) }, onRemove = app::removeFromMulti, onAdd = { app.multiPickerOpen = true }, tilePlayer = { id -> app.tilePlayer(id, live::tilePlayer) },
-                            pickerOpen = app.multiPickerOpen, onPicker = { open -> app.multiPickerOpen = open; if (!open && multi.isEmpty()) app.back() },
-                            onToggle = { ch -> if (multi.any { it.id == ch.id }) app.removeFromMulti(ch) else app.addToMulti(ch) },
-                            onLeave = { close -> if (close) app.multi.value = emptyList(); app.back() })
+                        val multi by app.multiTiles.collectAsState()
+                        com.matflixtv.app.ui.MultiWatchScreen(
+                            tiles = multi,
+                            live = live,
+                            vod = vod,
+                            pip = settings.multiPip,
+                            onPip = app::setMultiPip,
+                            frame = settings.multiFrame,
+                            onFrame = app::setMultiFrame,
+                            onMain = app::makeMultiMain,
+                            onFull = { tile, posMs ->
+                                app.leaveMulti()
+                                when (tile) {
+                                    is com.matflixtv.app.ui.MultiTile.Live -> searchChannel(tile.channel)
+                                    is com.matflixtv.app.ui.MultiTile.Vod -> {
+                                        live.clearHomeStartupPreview()
+                                        live.player.stop()
+                                        vod.play(
+                                            url = tile.streamUrl,
+                                            item = tile.item,
+                                            episode = tile.episode?.remoteId.orEmpty(),
+                                            startMs = posMs,
+                                            sourceProviderId = tile.sourceProviderId,
+                                            sourceItem = tile.sourceItem,
+                                        )
+                                        app.playFullScreen(tile.displayTitle, live = false)
+                                    }
+                                }
+                            },
+                            onRemove = app::removeFromMulti,
+                            onAdd = { app.multiPickerOpen = true },
+                            tilePlayer = { key -> app.tilePlayer(key, live::tilePlayer) },
+                            onRegisterTileFlush = app::registerTileFlush,
+                            pickerOpen = app.multiPickerOpen,
+                            onPicker = { open -> app.multiPickerOpen = open; if (!open && multi.isEmpty()) app.back() },
+                            onToggle = { tile -> if (multi.any { it.tileKey == tile.tileKey }) app.removeFromMulti(tile) else app.addToMulti(tile) },
+                            onLeave = { close -> if (close) app.multiTiles.value = emptyList(); app.back() },
+                        )
                     }
                     val screens = @androidx.compose.runtime.Composable { card: XcubeCard? ->
                     CompositionLocalProvider(com.matflixtv.app.ui.live.LocalHoldPreview provides (leaving != null)) { when (top) {
@@ -634,10 +668,11 @@ class MainActivity : ComponentActivity() {
                             }
                             // The live preview's last picture showed until the movie loaded (Celestial Q keeps the preview playing).
                             else { live.clearHomeStartupPreview(); live.player.stop(); vod.play(url, top.item, episode, startMs, sourceProviderId = sourceProviderId, sourceItem = sourceItem); app.playFullScreen(title, live = false) }
-                        }, onOpen = app::open, onBeforePlayTrailer = { live.clearHomeStartupPreview(); live.player.releaseVideoResourcesForExternalPlayer() }, onReconnectStremio = { providerId ->
+                        }, onOpen = app::open, onOpenPerson = app::openPerson, onBeforePlayTrailer = { live.clearHomeStartupPreview(); live.player.releaseVideoResourcesForExternalPlayer() }, onReconnectStremio = { providerId ->
                             settingsVm.stremioReconnectProviderId = providerId
                             app.openSettings(com.matflixtv.app.ui.settings.SettingsGroup.PLAYLISTS)
                         })
+                        is Screen.Person -> com.matflixtv.app.ui.vod.VodPersonScreen(vod, top.person, onOpen = app::open)
                         Screen.MultiWatch -> MultiWatchHost()
                         is Screen.Player -> Unit // drawn over the screens, below
                         // A theme without a Home page, picked while on it, goes to Live.
@@ -683,6 +718,7 @@ class MainActivity : ComponentActivity() {
                         // Read every time, never inside a ?.let: a state read only once a film's url is known shifted Compose's slots (crash on a film's start).
                         val playingUrl = app.player.playingUrl.collectAsState().value
                         val intro = vod.intro.collectAsState().value
+                        val recap = vod.recap.collectAsState().value
                         val creditsStart = vod.creditsStart.collectAsState().value
                         val autoNext = vod.autoplayNext.collectAsState().value
                         val transitioningNext = vod.transitioningNext.collectAsState().value
@@ -692,6 +728,7 @@ class MainActivity : ComponentActivity() {
                         PlayerScreen(app.player, p.title, live.takeIf { p.live }, onGuide = { app.back() }, matchFrameRate = settings.matchFrameRate, showClock = settings.playerClock == com.matflixtv.app.data.settings.PlayerClock.ALL ||
                             settings.playerClock == com.matflixtv.app.data.settings.PlayerClock.LIVE && p.live, aspect = settings.videoAspect,
                             intro = intro?.takeIf { !p.live && it.first == playingUrl }?.second,
+                            recap = recap?.takeIf { !p.live && it.first == playingUrl }?.second,
                             next = playingUrl?.takeIf { !p.live }?.let { url ->
                                 val auto = autoNext
                                 if (after == null) null else com.matflixtv.app.ui.NextUp(

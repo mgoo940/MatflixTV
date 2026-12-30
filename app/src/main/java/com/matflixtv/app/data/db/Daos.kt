@@ -354,8 +354,13 @@ abstract class ChannelDao {
 abstract class MovieDao {
     /** Automatic library: the titles of [providerIds] in shown, unlocked categories, newest first. */
     @Query("""SELECT m.id, m.providerId, m.name, m.year, m.addedAt FROM movie m JOIN category c ON c.id = m.categoryId
-              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0 ORDER BY m.addedAt DESC""")
+              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0 ORDER BY m.addedAt DESC, m.id DESC""")
     abstract suspend fun titles(providerIds: List<Long>): List<TitleRow>
+    /** Paginated automatic library read to avoid loading huge VOD catalogues into memory at once. */
+    @Query("""SELECT m.id, m.providerId, m.name, m.year, m.addedAt FROM movie m JOIN category c ON c.id = m.categoryId
+              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0
+              ORDER BY m.addedAt DESC, m.id DESC LIMIT :limit OFFSET :offset""")
+    abstract suspend fun titlesPage(providerIds: List<Long>, limit: Int, offset: Int): List<TitleRow>
     @Update(entity = MovieEntity::class) abstract suspend fun updateFromProvider(list: List<MovieFromProvider>)
     @Query("SELECT COUNT(*) FROM movie WHERE providerId = :providerId")
     abstract suspend fun countForProvider(providerId: Long): Int
@@ -408,8 +413,13 @@ abstract class MovieDao {
 abstract class SeriesDao {
     /** Automatic library: the titles of [providerIds] in shown, unlocked categories, newest first. */
     @Query("""SELECT m.id, m.providerId, m.name, m.year, m.addedAt FROM series m JOIN category c ON c.id = m.categoryId
-              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0 ORDER BY m.addedAt DESC""")
+              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0 ORDER BY m.addedAt DESC, m.id DESC""")
     abstract suspend fun titles(providerIds: List<Long>): List<TitleRow>
+    /** Paginated automatic library read to avoid loading huge series catalogues into memory at once. */
+    @Query("""SELECT m.id, m.providerId, m.name, m.year, m.addedAt FROM series m JOIN category c ON c.id = m.categoryId
+              WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0
+              ORDER BY m.addedAt DESC, m.id DESC LIMIT :limit OFFSET :offset""")
+    abstract suspend fun titlesPage(providerIds: List<Long>, limit: Int, offset: Int): List<TitleRow>
     @Update(entity = SeriesEntity::class) abstract suspend fun updateFromProvider(list: List<SeriesFromProvider>)
     @Query("SELECT COUNT(*) FROM series WHERE providerId = :providerId")
     abstract suspend fun countForProvider(providerId: Long): Int
@@ -569,8 +579,24 @@ interface EpgDao {
     // Offsets are in it so a changed source offset re-reads the guide without a refresh.
     @Query("SELECT coalesce((SELECT max(lastFetched) FROM epg_source), 0) + (SELECT count(*) FROM epg_link) + (SELECT coalesce(sum(offsetMinutes), 0) FROM epg_source)")
     fun observeGuideVersion(): Flow<Long>
+    /** Previously matched xmltvIds (auto, manual, borrowed, or supplementary fill) for shown or manually-linked channels on [sourceId]. */
+    @Query("""SELECT DISTINCT l.xmltvId FROM epg_link l
+              JOIN channel ch ON ch.id = l.channelId
+              LEFT JOIN category c ON c.id = ch.categoryId
+              WHERE l.sourceId = :sourceId AND l.xmltvId != ''
+                AND (l.manual = 1 OR (ch.hidden = 0 AND (c.id IS NULL OR c.hidden = 0)))
+              UNION
+              SELECT DISTINCT l.fillXmltvId FROM epg_link l
+              JOIN channel ch ON ch.id = l.channelId
+              LEFT JOIN category c ON c.id = ch.categoryId
+              WHERE l.fillSourceId = :sourceId AND l.fillXmltvId IS NOT NULL AND l.fillXmltvId != ''
+                AND (l.manual = 1 OR (ch.hidden = 0 AND (c.id IS NULL OR c.hidden = 0)))""")
+    suspend fun linkedXmltvIdsForSource(sourceId: Long): List<String>
+
     @Query("DELETE FROM epg_link WHERE manual = 0 AND channelId IN (SELECT id FROM channel WHERE providerId = :providerId)")
     suspend fun deleteAutoLinks(providerId: Long)
+    @Query("DELETE FROM epg_link WHERE manual = 0 AND channelId IN (:channelIds)")
+    suspend fun deleteAutoLinksByChannelIds(channelIds: List<Long>)
     @Query("DELETE FROM epg_link WHERE manual = 0") suspend fun deleteAllAutoLinks()
     @Query("DELETE FROM epg_channel") suspend fun deleteAllChannels()
     @Query("UPDATE epg_source SET lastStatus = :status WHERE id = :id") suspend fun setStatus(id: Long, status: String?)
@@ -796,4 +822,53 @@ abstract class CatchUpLinkDao {
         deleteForProvider(providerId)
         if (links.isNotEmpty()) upsertAll(links)
     }
+}
+
+@Dao
+abstract class CatchUpProgressDao {
+    @Query(
+        """SELECT * FROM catchup_progress
+           WHERE providerId = :providerId AND completed = 0 AND dismissedAt IS NULL
+           ORDER BY updatedAt DESC LIMIT 30""",
+    )
+    abstract fun observeActive(providerId: Long): Flow<List<CatchUpProgressEntity>>
+
+    @Query(
+        """SELECT * FROM catchup_progress
+           WHERE providerId = :providerId AND channelId = :channelId AND programmeStart = :programmeStart""",
+    )
+    abstract suspend fun get(providerId: Long, channelId: Long, programmeStart: Long): CatchUpProgressEntity?
+
+    @Upsert
+    abstract suspend fun upsert(row: CatchUpProgressEntity)
+
+    @Query(
+        """UPDATE catchup_progress SET dismissedAt = :dismissedAt
+           WHERE providerId = :providerId AND channelId = :channelId AND programmeStart = :programmeStart""",
+    )
+    abstract suspend fun dismiss(providerId: Long, channelId: Long, programmeStart: Long, dismissedAt: Long)
+
+    @Query("DELETE FROM catchup_progress WHERE programmeStop < :beforeStopMs")
+    abstract suspend fun deleteExpired(beforeStopMs: Long)
+
+    @Query("DELETE FROM catchup_progress")
+    abstract suspend fun deleteAll()
+}
+
+@Dao
+abstract class DeletedRecordingDao {
+    @Query("SELECT fileKey FROM deleted_recording")
+    abstract suspend fun allKeys(): List<String>
+
+    @Query("SELECT fileKey FROM deleted_recording")
+    abstract fun observeKeys(): Flow<List<String>>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM deleted_recording WHERE fileKey = :fileKey)")
+    abstract suspend fun contains(fileKey: String): Boolean
+
+    @Upsert
+    abstract suspend fun upsert(row: DeletedRecordingEntity)
+
+    @Query("DELETE FROM deleted_recording WHERE fileKey = :fileKey")
+    abstract suspend fun delete(fileKey: String)
 }

@@ -29,31 +29,46 @@ private val NUMBER_WORDS = listOf("one", "two", "three", "four", "five", "six", 
 /** "+1" timeshift channels: tv-logos names them "-plus" (channel-4-plus-uk.png). */
 private val PLUS_ONE = Regex("""\+[\s\p{Z}]*1(?![0-9])""")
 
+private fun isPureAscii(s: String): Boolean {
+    for (i in 0 until s.length) if (s[i].code >= 128) return false
+    return true
+}
+
 /** Number words as digits, token by token ("bbc-two" → "bbc-2"): tv-logos spells numbers, providers mostly don't. */
-fun digitsKey(key: String): String = key.split('-').joinToString("-") { NUMBER_WORDS[it] ?: it }
+fun digitsKey(key: String): String {
+    if ('-' !in key) return NUMBER_WORDS[key] ?: key
+    return key.split('-').joinToString("-") { NUMBER_WORDS[it] ?: it }
+}
 
 /** The logo key without separators: "BBC Two HD", "UK: BBC 2 HEVC" → "bbc2"; "ITV1" = "ITV 1". */
 fun compactKey(name: String, dropCountry: Boolean = true): String? = logoKey(name, dropCountry)?.key?.replace("-", "")?.takeIf { it.isNotEmpty() }
 
 /** [dropCountry] false for guide-side names: "Comedy Central US" must not become a key a UK channel can match. */
 fun logoKey(name: String, dropCountry: Boolean = true): LogoKey? {
-    var s = Normalizer.normalize(name, Normalizer.Form.NFKC).replace(SYMBOLS, " ")
-    for (r in listOf(BuiltinRule.COUNTRY_PREFIX, BuiltinRule.BRACKETS, BuiltinRule.VIP)) s = NameNormaliser.applyBuiltin(r, s)
+    val ascii = isPureAscii(name)
+    var s = if (ascii) name else Normalizer.normalize(name, Normalizer.Form.NFKC).replace(SYMBOLS, " ")
+    s = NameNormaliser.applyBuiltin(BuiltinRule.COUNTRY_PREFIX, s)
+    s = NameNormaliser.applyBuiltin(BuiltinRule.BRACKETS, s)
+    s = NameNormaliser.applyBuiltin(BuiltinRule.VIP, s)
     var quality: String? = null
     fun dropTail() = TAIL.find(s)?.let { m ->
-        val tokens = m.value.split(TOKEN_SPLIT).map { it.uppercase() }
-        quality = quality ?: when {
-            tokens.any { it == "UHD" || it == "4K" || it in UHD_LINES } -> "uhd"
-            tokens.any { it == "HD" || it == "FHD" || it in HD_LINES } -> "hd"
-            else -> null
+        val tokens = m.value.split(TOKEN_SPLIT)
+        if (quality == null) {
+            for (rawTok in tokens) {
+                val tok = rawTok.uppercase()
+                if (tok == "UHD" || tok == "4K" || tok in UHD_LINES) { quality = "uhd"; break }
+                if (tok == "HD" || tok == "FHD" || tok in HD_LINES) { quality = "hd" }
+            }
         }
         s = s.substring(0, m.range.first)
     }
     dropTail()
     if (dropCountry) COUNTRY_TAIL.find(s)?.let { s = s.substring(0, it.range.first); dropTail() } // "… UK HD" and "… HD UK"
     // "&" as "and": tv-logos spells it out ("sky-cinema-sci-fi-and-horror"), playlists mostly don't (#24).
-    val key = digitsKey(Normalizer.normalize(s.replace(PLUS_ONE, " plus ").replace("&", " and "), Normalizer.Form.NFD).replace(MARKS, "").lowercase()
-        .replace(NON_WORD, "-").trim('-'))
+    if ('+' in s) s = s.replace(PLUS_ONE, " plus ")
+    if ('&' in s) s = s.replace("&", " and ")
+    val stripped = if (ascii) s.lowercase() else Normalizer.normalize(s, Normalizer.Form.NFD).replace(MARKS, "").lowercase()
+    val key = digitsKey(stripped.replace(NON_WORD, "-").trim('-'))
     return if (key.isEmpty()) null else LogoKey(key, quality)
 }
 

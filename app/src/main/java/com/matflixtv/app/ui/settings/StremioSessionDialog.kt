@@ -89,6 +89,7 @@ internal fun shouldShowStremioSessionPrompt(
         is Screen.Settings,
         is Screen.Player,
         is Screen.SportsMatch,
+        is Screen.Person,
         Screen.MultiWatch,
         -> false
     }

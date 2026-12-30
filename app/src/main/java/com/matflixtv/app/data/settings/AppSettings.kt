@@ -131,6 +131,7 @@ val HOME_ROWS = listOf(
     "favourites" to R.string.home_row_favourites,
     "movies" to R.string.home_row_movies,
     "series" to R.string.home_row_series,
+    "catchup" to R.string.home_row_catchup,
     "recent" to R.string.home_row_recent,
     "sport" to R.string.home_row_sport,
     "soon" to R.string.home_row_soon,
@@ -138,11 +139,23 @@ val HOME_ROWS = listOf(
     "multiview" to R.string.home_row_multiview,
 )
 
-/** Home's content rows top to bottom: the saved order ([AppSettings.homeOrder]), unknown keys dropped and any missing row added at the end. */
+/** Home's content rows top to bottom: the saved order ([AppSettings.homeOrder]), unknown keys dropped and any missing row added cleanly. */
 fun homeRowOrder(saved: List<String>): List<String> {
-    // Matflix TV default order: 1. On now (favourites + TV Guide tile), 2. Continue watching (movies, series), 3. Recent channels, 4. Remaining rows.
-    val all = listOf("favourites", "movies", "series", "recent", "sport", "soon", "tonight")
-    return saved.filter { it in all }.distinct() + all.filter { it !in saved }
+    // Matflix TV default order: 1. On now (favourites + TV Guide tile), 2. Continue watching (movies, series, catch-up), 3. Recent channels, 4. Remaining rows.
+    val all = listOf("favourites", "movies", "series", "catchup", "recent", "sport", "soon", "tonight")
+    if (saved.isEmpty()) return all
+    val filtered = saved.filter { it in all }.distinct().toMutableList()
+    if ("catchup" !in filtered) {
+        val afterSeries = filtered.indexOf("series")
+        val afterMovies = filtered.indexOf("movies")
+        val insertAt = when {
+            afterSeries >= 0 -> afterSeries + 1
+            afterMovies >= 0 -> afterMovies + 1
+            else -> filtered.indexOf("recent").takeIf { it >= 0 } ?: filtered.size
+        }
+        filtered.add(insertAt, "catchup")
+    }
+    return filtered + all.filter { it !in filtered }
 }
 
 /** [key] moved to [to], swapping with the row that was there. */
@@ -347,6 +360,8 @@ data class AppSettings(
     /** Add-ons › TMDB: scores on the movie/series page, with the user's own key (encrypted, not backed up). */
     val tmdbOn: Boolean = false,
     val tmdbKey: String = "",
+    /** Add-ons › IntroDB: optional Skip Intro / Skip Recap timestamps for series episodes (off by default). */
+    val introDbEnabled: Boolean = false,
     /** Live full screen: Left/Right zaps (Left = previous) instead of Up/Down. */
     val zapLeftRight: Boolean = false,
     /** Arrow actions full screen (#21), as [encodeDpadKeys] writes them; "" = every arrow DEFAULT. */

@@ -73,6 +73,27 @@ data class RailCategory(val category: CategoryEntity, val count: Int)
 /** Where the guide list was scrolled when it was left, so coming back from full screen doesn't move it. */
 data class GuidePos(val channelId: Long?, val index: Int, val offset: Int)
 
+/** Resolved Continue Watching · Catch-up item backed by a persisted [com.matflixtv.app.data.db.CatchUpProgressEntity]. */
+data class CatchUpContinueItem(
+    val progress: com.matflixtv.app.data.db.CatchUpProgressEntity,
+    val channel: ChannelEntity,
+    val donor: ChannelEntity,
+    val programme: GuideProgramme,
+)
+
+/** True when a catch-up programme still falls inside the donor channel's rolling archive window. */
+internal fun isCatchUpWithinArchive(
+    programmeStart: Long,
+    programmeStop: Long,
+    archiveDays: Int,
+    nowMs: Long,
+): Boolean {
+    if (archiveDays <= 0 || programmeStop <= programmeStart) return false
+    val archiveCutoff = nowMs - archiveDays * 86_400_000L
+    return programmeStart >= archiveCutoff && programmeStart <= nowMs
+}
+
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveViewModel(app: Application) : AndroidViewModel(app) {
     private val c = (app as IptvApp).container
@@ -628,6 +649,72 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
     /** Title for the full-screen player a catch-up programme opens in (movie controls: it can be paused and seeked). */
     val openCatchUp = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
 
+    /**
+     * Resolved Continue Watching · Catch-up items for the active playlist.
+     * Supports native catch-up, cross-category auto-linked catch-up, regional aliases, and merged channels
+     * without duplicates, while filtering out completed, dismissed, or archive-expired programmes.
+     */
+    val catchUpContinueWatching: StateFlow<List<CatchUpContinueItem>> = combine(
+        providerId.flatMapLatest { pid -> c.db.catchUpProgressDao().observeActive(pid) },
+        settings.map { it.catchUpOn to it.autoLinkCatchUp }.distinctUntilChanged(),
+        now,
+    ) { rows, (catchUpEnabled, _), nowMs -> Triple(rows, catchUpEnabled, nowMs) }
+        .mapLatest { (rows, catchUpEnabled, nowMs) ->
+            if (!catchUpEnabled || rows.isEmpty()) return@mapLatest emptyList()
+            val out = ArrayList<CatchUpContinueItem>(rows.size)
+            val seenChannelStart = HashSet<Pair<Long, Long>>()
+            val seenTitleStart = HashSet<Pair<String, Long>>()
+            for (row in rows) {
+                if (row.completed || row.dismissedAt != null) continue
+                val rawChannel = c.db.channelDao().get(row.channelId) ?: continue
+                // Normalize merged channel variants onto their visible head channel to prevent duplicates.
+                val channel = rawChannel.mergedInto?.let { headId -> c.db.channelDao().get(headId) } ?: rawChannel
+                if (channel.hidden) continue
+                val donor = resolveCatchUpDonor(channel)
+                    ?: c.db.channelDao().get(row.donorChannelId)?.takeIf { (it.archiveDays ?: 0) > 0 }
+                    ?: continue
+                val archiveDays = donor.archiveDays?.takeIf { it > 0 } ?: continue
+                if (!isCatchUpWithinArchive(row.programmeStart, row.programmeStop, archiveDays, nowMs)) continue
+                val normTitle = row.title.trim().lowercase()
+                if (!seenChannelStart.add(channel.id to row.programmeStart)) continue
+                if (normTitle.isNotEmpty() && !seenTitleStart.add(normTitle to row.programmeStart)) continue
+                val prog = com.matflixtv.app.data.repo.GuideProgramme(
+                    start = row.programmeStart,
+                    stop = row.programmeStop,
+                    title = row.title,
+                    desc = row.description,
+                    icon = row.programmeIcon,
+                    episodeNum = null,
+                )
+                out += CatchUpContinueItem(
+                    progress = row,
+                    channel = channel,
+                    donor = donor,
+                    programme = prog,
+                )
+                if (out.size >= 20) break
+            }
+            out
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Resumes a Continue Watching · Catch-up item at its saved playback position. */
+    fun resumeCatchUpContinue(item: CatchUpContinueItem) {
+        playCatchUp(item.channel, item.programme, item.progress.positionMs)
+    }
+
+    /** Hides a catch-up entry from Continue Watching while retaining its saved resume position. */
+    fun dismissCatchUpContinue(item: CatchUpContinueItem) {
+        viewModelScope.launch {
+            c.db.catchUpProgressDao().dismiss(
+                providerId = item.progress.providerId,
+                channelId = item.progress.channelId,
+                programmeStart = item.progress.programmeStart,
+                dismissedAt = System.currentTimeMillis(),
+            )
+        }
+    }
+
     /** [startMs] = position in the programme. A programme still on air keeps its full length: the stream ends at now. */
     fun playCatchUp(ch: ChannelEntity, p: com.matflixtv.app.data.repo.GuideProgramme, startMs: Long = 0) {
         viewModelScope.launch {
@@ -637,10 +724,25 @@ class LiveViewModel(app: Application) : AndroidViewModel(app) {
             val prov = c.db.providerDao().get(donor.providerId) ?: return@launch
             val urls = c.catchUpLinks(prov, donor, p.start, p.stop)
             if (urls.isEmpty()) return@launch
+            val canonicalChannel = ch.mergedInto?.let { c.db.channelDao().get(it) } ?: ch
             previewed.value = null
             // vod: seekable, and not the live .ts reconnect path or the live stall watchdog.
             player.play(urls[0], prov.userAgent, prov.login(), vod = true, startMs = startMs, fallbackUrl = urls.getOrNull(1), lengthMs = p.stop - p.start,
                 channelAudioDelayMs = channelAudioDelay(ch))
+            c.watchProgress.startCatchUp(
+                providerId = canonicalChannel.providerId,
+                channelId = canonicalChannel.id,
+                donorChannelId = donor.id,
+                programmeStart = p.start,
+                programmeStop = p.stop,
+                title = p.title,
+                description = p.desc,
+                channelName = canonicalChannel.displayName(strip.value),
+                channelLogo = canonicalChannel.logo,
+                programmeIcon = p.icon,
+                url = urls[0],
+                fallbackUrl = urls.getOrNull(1),
+            )
             openCatchUp.tryEmit("${ch.displayName(strip.value)} · ${p.title}")
         }
     }

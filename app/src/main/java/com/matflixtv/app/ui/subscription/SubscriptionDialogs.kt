@@ -89,6 +89,7 @@ fun isSubscriptionPromptAllowedScreen(top: Screen): Boolean = when (top) {
     is Screen.Setup,
     is Screen.Settings,
     is Screen.Detail,
+    is Screen.Person,
     is Screen.Player,
     is Screen.SportsMatch,
     Screen.MultiWatch,

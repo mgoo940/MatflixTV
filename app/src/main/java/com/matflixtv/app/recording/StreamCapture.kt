@@ -38,6 +38,27 @@ sealed interface CaptureEnd {
     data class NoLink(val message: String?) : CaptureEnd
 }
 
+/** HTTP status codes that represent transient upstream/network errors worth retrying. */
+fun isTransientHttpCode(code: Int?): Boolean =
+    code == null || code == 408 || code == 429 || code in 500..599
+
+/** HTTP status codes that represent permanent rejection/missing streams (do not spin retrying). */
+fun isPermanentHttpCode(code: Int): Boolean =
+    code == 401 || code == 403 || code == 404 || code == 410
+
+/** True when [end] is a transient network/upstream failure eligible for bounded retry. */
+fun isTransientRecordingFailure(end: CaptureEnd): Boolean = when (end) {
+    CaptureEnd.StreamLost -> true
+    is CaptureEnd.Refused -> isTransientHttpCode(end.code)
+    is CaptureEnd.NoLink -> true
+    CaptureEnd.Finished,
+    CaptureEnd.StorageFull,
+    is CaptureEnd.WriteError,
+    is CaptureEnd.Unsupported,
+    CaptureEnd.Unsupported4k,
+    CaptureEnd.CantResume -> false
+}
+
 /**
  * Saves a live stream as received: MPEG-TS bodies are copied, HLS media playlists are polled and their segments appended
  * in order. No remux. Never logs the URL or headers (they can hold the login).
@@ -49,6 +70,7 @@ class StreamCapture(
     private val retryForMs: Long = 60_000,
 ) {
     private class Ended(val end: CaptureEnd) : Exception()
+    private class TransientHttpError(val code: Int) : IOException("HTTP $code")
 
     /** [wholeFile]: a recording of the past (catch-up): the end of the stream is the end, and a drop reconnects from the byte it
      *  reached (an HTTP range) instead of the live edge. [from]: bytes already saved by an earlier run (resuming). */
@@ -65,6 +87,7 @@ class StreamCapture(
             val seq = Seq() // outlives a failed poll, so segments already written are not appended again
             var failingSince: Long? = null
             var backoff = 1_000L
+            var initialAttempts = 0
             try {
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -75,7 +98,15 @@ class StreamCapture(
                         if (playlist == null) {
                             val at = from + w.total
                             val parsed = fetch(req, req.url.toHttpUrl(), range = if (wholeFile && at > 0) at else null) { r ->
-                                if (!r.isSuccessful) throw if (w.total == 0L && from == 0L) Ended(CaptureEnd.Refused(r.code)) else IOException("HTTP ${r.code}")
+                                if (!r.isSuccessful) {
+                                    if (w.total == 0L && from == 0L) {
+                                        if (isTransientHttpCode(r.code)) throw TransientHttpError(r.code)
+                                        throw Ended(CaptureEnd.Refused(r.code))
+                                    } else {
+                                        if (isPermanentHttpCode(r.code)) throw Ended(CaptureEnd.StreamLost)
+                                        throw IOException("HTTP ${r.code}")
+                                    }
+                                }
                                 // Asked to go on from a byte but sent from the start: appending would repeat the programme.
                                 if (wholeFile && at > 0 && r.code != 206) throw Ended(CaptureEnd.CantResume)
                                 val body = r.body!!.source()
@@ -86,7 +117,7 @@ class StreamCapture(
                                     copy(body.inputStream(), w, deadline)
                                     if (wholeFile) throw Ended(if (w.total == 0L && from == 0L) CaptureEnd.Refused(null) else CaptureEnd.Finished)
                                     if (clock() < deadline()) {
-                                        if (w.total == 0L) throw Ended(CaptureEnd.Refused(null))
+                                        if (w.total == 0L) throw IOException("stream closed before data")
                                         throw IOException("stream closed")
                                     }
                                     null
@@ -111,9 +142,19 @@ class StreamCapture(
                             appendMedia(media, req, w, seq, deadline, wholeFile)
                             if (clock() < deadline()) sleep((media.targetSec * 500L).coerceIn(1_000, 6_000))
                         }
-                        if (w.total > before) { failingSince = null; backoff = 1_000 }
+                        if (w.total > before) { failingSince = null; backoff = 1_000; initialAttempts = 0 }
                     } catch (e: IOException) {
-                        if (w.total == 0L && from == 0L) return@withContext CaptureEnd.Refused(null)
+                        if (w.total == 0L && from == 0L) {
+                            initialAttempts++
+                            val code = (e as? TransientHttpError)?.code
+                            if (initialAttempts >= INITIAL_MAX_ATTEMPTS || clock() >= deadline()) {
+                                return@withContext CaptureEnd.Refused(code)
+                            }
+                            val wait = INITIAL_BACKOFFS[(initialAttempts - 1).coerceIn(0, INITIAL_BACKOFFS.lastIndex)]
+                            Log.i(TAG, "initial stream connect failed (attempt $initialAttempts/$INITIAL_MAX_ATTEMPTS), retrying in ${wait}ms: ${e.message}")
+                            sleep(wait)
+                            continue
+                        }
                         hls = null // the media/token URL may have expired: retry from the original URL
                         val since = failingSince ?: clock().also { failingSince = it }
                         if (clock() - since >= retryForMs) return@withContext CaptureEnd.StreamLost
@@ -215,6 +256,8 @@ internal class CaptureWriter(private val out: OutputStream, private val freeByte
 }
 
 private const val TAG = "MatflixRecord"
+private const val INITIAL_MAX_ATTEMPTS = 3
+private val INITIAL_BACKOFFS = longArrayOf(2_000L, 5_000L, 10_000L)
 private const val MIB = 1L shl 20
 private const val SPACE_CHECK = 32 * MIB
 private const val MIN_FREE = 64 * MIB

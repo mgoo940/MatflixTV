@@ -113,9 +113,11 @@ class ServerRecorder(private val db: AppDatabase, private val apiFor: (ProviderE
         val uuidOf = try { (ids[p.id] ?: api.channelIds().also { ids[p.id] = it }).entries.associate { it.value.id to it.key } } catch (e: IOException) { emptyMap() }
         val channels = db.channelDao().byProvider(p.id).associateBy { it.streamUrl.trimEnd('/').substringAfterLast('/') }
         val byId = mine.associateBy { it.serverId }
+        val deletedKeys = db.deletedRecordingDao().allKeys().toHashSet()
         val t = now()
         val kept = HashSet<Int>()
         for (s in listed) {
+            if (recordingServerKey(p.id, s.id) in deletedKeys) continue
             val (status, reason) = serverStatus(s.status, s.end, t) ?: continue
             kept += s.id
             val old = byId[s.id]
@@ -150,6 +152,14 @@ class ServerRecorder(private val db: AppDatabase, private val apiFor: (ProviderE
         if (p != null) try { apiFor(p)?.delete(sid) } catch (e: DispatcharrHttp) {
             if (e.code != 404) throw ServerRecordError(if (e.code == 401) R.string.dis_key_refused else if (e.code == 403) R.string.dis_no_recordings else R.string.dis_unreachable)
         } catch (e: IOException) { throw ServerRecordError(R.string.dis_unreachable) }
+        db.deletedRecordingDao().upsert(
+            com.matflixtv.app.data.db.DeletedRecordingEntity(
+                fileKey = recordingServerKey(r.providerId, sid),
+                title = r.title,
+                channelId = r.channelId,
+                deletedAt = now(),
+            ),
+        )
         dao.delete(r.id)
     }
 }

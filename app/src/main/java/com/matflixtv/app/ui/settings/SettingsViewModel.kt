@@ -149,6 +149,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             c.db.recentDao().deleteAll()
             c.db.progressDao().deleteAll()
+            c.db.catchUpProgressDao().deleteAll()
             c.continueWatchingDismissals.clearAll()
         }
     }

@@ -815,6 +815,7 @@ fun VodDetailScreen(
     item: VodItem,
     onPlay: (url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?, sourceItem: VodItem?) -> Unit,
     onOpen: (VodItem) -> Unit,
+    onOpenPerson: (com.matflixtv.app.data.addons.TmdbPerson) -> Unit = {},
     onBeforePlayTrailer: () -> Unit = {},
     onReconnectStremio: ((Long) -> Unit)? = null,
 ) {
@@ -824,8 +825,12 @@ fun VodDetailScreen(
     val favs by vm.favourites.collectAsState()
     val rows by vm.progress.collectAsState()
     val resolvedIds by vm.resolvedIds.collectAsState()
+    val creditsMap by vm.credits.collectAsState()
+    val recsMap by vm.recommendations.collectAsState()
     val effectiveId = resolvedIds[item.detailKey] ?: item.id
     val d = details[item.detailKey]
+    val people = creditsMap[item.detailKey]?.people.orEmpty()
+    val tmdbRecs = recsMap[item.detailKey].orEmpty()
     val shownTitle = item.displayTitle()
     val context = androidx.compose.ui.platform.LocalContext.current
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
@@ -837,6 +842,7 @@ fun VodDetailScreen(
         vm.dismissStremioPlaybackError()
         vm.loadDetail(item)
         vm.loadTmdb(item)
+        vm.loadExtras(item)
         withFrameNanos { }
         runCatching { play.requestFocus() }
     }
@@ -979,44 +985,87 @@ fun VodDetailScreen(
             markBetterPostersFailure = detailBackdrop == null && detailPoster != null && detailPoster != item.poster,
         )
         if (item.kind == Kind.MOVIE) {
-            Column(Modifier.padding(start = 50.dp, top = 55.dp, end = 50.dp)) {
-                Hero(item, d, Modifier.width(430.dp), resolution = resolution, tmdb = tmdb)
-                listOfNotNull(d?.director?.let { stringResource(R.string.vod_director, it) }, d?.cast?.let { stringResource(R.string.vod_cast, it) }).takeIf { it.isNotEmpty() }?.let {
-                    Text(it.joinToString("  ·  "), fontSize = 10.5.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(430.dp).padding(top = 9.dp))
-                }
-                androidx.compose.foundation.layout.FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 16.dp),
-                ) {
-                    val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
-                    val at = resumeAt(row)
-                    PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
-                        onFromStart = if (at > 0) ({ item.streamUrl?.let { startPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { startPlay(it, shownTitle, "", at, null, item) } }
-                    if (hasUnifiedMovieSources || stremio) {
-                        Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
-                    }
-                    trailer?.let { target ->
-                        Btn(
-                            stringResource(R.string.vod_btn_watch_trailer),
-                            Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
+            val categoryFallback by produceState(emptyList<VodItem>(), item.kind, item.categoryId) {
+                value = item.categoryId?.let { catId -> vm.inCategory(item.kind, catId).filter { it.id != item.id } }.orEmpty()
+            }
+            val moreLikeThis = tmdbRecs.ifEmpty { categoryFallback }
+            LazyColumn(
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 55.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(26.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                item(key = "movie_hero") {
+                    Column(Modifier.padding(horizontal = 50.dp)) {
+                        Hero(item, d, Modifier.width(430.dp), resolution = resolution, tmdb = tmdb)
+                        listOfNotNull(d?.director?.let { stringResource(R.string.vod_director, it) }, d?.cast?.let { stringResource(R.string.vod_cast, it) }).takeIf { it.isNotEmpty() }?.let {
+                            Text(it.joinToString("  ·  "), fontSize = 10.5.sp, color = LocalTheme.current.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(430.dp).padding(top = 9.dp))
+                        }
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 16.dp),
                         ) {
-                            onBeforePlayTrailer()
-                            activeTrailer = target
+                            val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
+                            val at = resumeAt(row)
+                            PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
+                                onFromStart = if (at > 0) ({ item.streamUrl?.let { startPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { startPlay(it, shownTitle, "", at, null, item) } }
+                            if (hasUnifiedMovieSources || stremio) {
+                                Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
+                            }
+                            trailer?.let { target ->
+                                Btn(
+                                    stringResource(R.string.vod_btn_watch_trailer),
+                                    Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
+                                ) {
+                                    onBeforePlayTrailer()
+                                    activeTrailer = target
+                                }
+                            }
+                            Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
+                            Btn(stringResource(if (row?.completed == true) R.string.vod_btn_watched else R.string.vod_btn_mark_watched)) { vm.setWatched(item, row?.completed != true) }
                         }
                     }
-                    Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
-                    Btn(stringResource(if (row?.completed == true) R.string.vod_btn_watched else R.string.vod_btn_mark_watched)) { vm.setWatched(item, row?.completed != true) }
                 }
-            }
-            item.categoryId?.let { catId ->
-                val more by produceState(emptyList<VodItem>(), item.kind, catId) { value = vm.inCategory(item.kind, catId).filter { it.id != item.id } }
-                // Bottom-anchored inside the TV-safe area; padding leaves room for the focused poster's scale and outline.
-                Column(Modifier.align(Alignment.BottomStart).padding(start = 50.dp, bottom = 20.dp)) {
-                    Text(stringResource(R.string.vod_more_like_this), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White, modifier = Modifier.padding(bottom = 2.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(11.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, end = 50.dp, top = 6.dp, bottom = 6.dp),
-                        modifier = Modifier.offset(x = (-8).dp)) {
-                        items(more, key = { it.id }) { m -> Poster(m, onFocused = {}, onClick = { onOpen(m) }) }
+                if (people.isNotEmpty()) {
+                    item(key = "cast_and_crew") {
+                        Column {
+                            Text(
+                                stringResource(R.string.vod_cast_and_crew),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(start = 50.dp, bottom = 6.dp),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                items(people, key = { it.id }) { person ->
+                                    PersonCreditCard(person = person, onClick = { onOpenPerson(person) })
+                                }
+                            }
+                        }
+                    }
+                }
+                if (moreLikeThis.isNotEmpty()) {
+                    item(key = "more_like_this") {
+                        Column {
+                            Text(
+                                stringResource(R.string.vod_more_like_this),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(start = 50.dp, bottom = 4.dp),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                items(moreLikeThis, key = { "${it.kind}:${it.providerId}:${it.id}" }) { m ->
+                                    Poster(m, onFocused = {}, onClick = { onOpen(m) })
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1037,96 +1086,149 @@ fun VodDetailScreen(
                 val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number) ?: return null
                 return epSrc.iptvChoices.firstOrNull()?.sourceItem ?: epSrc.stremioChoice?.sourceItem
             }
-            Column(Modifier.padding(start = 50.dp, top = 55.dp, end = 50.dp)) {
-                Hero(item, d, Modifier.width(430.dp), extra = seasons.size.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.vod_seasons, it, it) }, resolution = resolution, tmdb = tmdb)
-                androidx.compose.foundation.layout.FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 16.dp),
-                ) {
-                    val ne = next?.episode
-                    val ntitle = ne?.let { episodeTitle(it) }
-                    val neStart = if (ne != null && next.resume) next.startMs else 0L
-                    PlayButtons(when {
-                        ne == null -> stringResource(R.string.vod_btn_play)
-                        next.resume -> stringResource(R.string.vod_btn_resume_episode, ne.season, ne.number)
-                        else -> stringResource(R.string.vod_btn_play_episode, ne.season, ne.number)
-                    }, play, onFromStart = if (ne != null && next.resume) ({
-                        val src = defaultEpisodeSourceItem(ne)
-                        startPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, src?.providerId, src ?: item)
-                    }) else null) {
-                        if (ne != null) {
-                            val src = defaultEpisodeSourceItem(ne)
-                            startPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
-                        }
-                    }
-                    if (canChooseActiveSource && activeSourceEp != null) {
-                        Btn(
-                            stringResource(R.string.vod_btn_choose_source_episode, activeSourceEp.season, activeSourceEp.number),
-                            Modifier.testTag("vod_choose_source_btn"),
+            LazyColumn(
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 55.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                item(key = "series_hero") {
+                    Column(Modifier.padding(horizontal = 50.dp)) {
+                        Hero(item, d, Modifier.width(430.dp), extra = seasons.size.takeIf { it > 0 }?.let { androidx.compose.ui.res.pluralStringResource(R.plurals.vod_seasons, it, it) }, resolution = resolution, tmdb = tmdb)
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 16.dp),
                         ) {
-                            chooseEpisodeSource(activeSourceEp, episodeTitle(activeSourceEp), resumeAt(activeSourceRow))
-                        }
-                    }
-                    trailer?.let { target ->
-                        Btn(
-                            stringResource(R.string.vod_btn_watch_trailer),
-                            Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
-                        ) {
-                            onBeforePlayTrailer()
-                            activeTrailer = target
-                        }
-                    }
-                    Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
-                    if (ne != null) Btn(stringResource(R.string.vod_btn_mark_episode_watched, ne.number)) { vm.setWatched(item, true, ne.remoteId) }
-                }
-            }
-            Column(Modifier.padding(start = 50.dp, top = 300.dp)) {
-                if (d == null) Text(stringResource(R.string.vod_loading_episodes), fontSize = 12.sp, color = LocalTheme.current.colors.muted)
-                // Scrolls (#73): in a plain Row the chips past the edge were squeezed to a sliver, whose tall wrapped text pushed the episodes off the screen.
-                val seasonState = androidx.compose.foundation.lazy.rememberLazyListState()
-                val selFocus = remember { FocusRequester() }
-                // Up from an episode and Down from Play land on the season shown, not the nearest chip (focusing one picks it).
-                LaunchedEffect(seasons, season == null, next?.episode?.season) { if (season == null && sel != null) seasonState.scrollToItem(seasons.indexOf(sel).coerceAtLeast(0)) }
-                LazyRow(state = seasonState, horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 50.dp),
-                    modifier = Modifier.padding(bottom = 13.dp).focusProperties { enter = { selFocus } }.focusGroup()) {
-                    items(seasons, key = { it }) { s ->
-                        FocusBox(onClick = { season = s }, onFocused = { season = s }, modifier = (if (s == sel) Modifier.focusRequester(selFocus) else Modifier).testTag("vod_season_tab_$s")) { f ->
-                            Text(stringResource(R.string.vod_season_tab, s), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1,
-                                color = if (s == sel) Color.Black else LocalTheme.current.colors.muted,
-                                modifier = Modifier.border(1.5.dp, if (f) Color.White else Color.Transparent, RoundedCornerShape(17.dp)).padding(2.dp)
-                                    .clip(RoundedCornerShape(15.dp)).background(if (s == sel) Color.White else Color(0x14FFFFFF))
-                                    .padding(horizontal = 13.dp, vertical = 5.dp))
-                        }
-                    }
-                }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(13.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 50.dp)) {
-                    items(eps.filter { it.season == sel }, key = { "${it.season}:${it.number}:${it.remoteId}" }) { ep ->
-                        val r = seriesRows.find { it.episode == ep.remoteId }
-                        FocusBox(onClick = {
-                            focusedEpisode = ep
-                            val src = defaultEpisodeSourceItem(ep)
-                            startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
-                        },
-                            onFocused = { focusedEpisode = ep },
-                            modifier = Modifier.width(216.dp).testTag("vod_episode_card_${ep.season}_${ep.number}").onLongOk { focusedEpisode = ep; menuFor = ep }) { f ->
-                            Column {
-                                Box(
-                                    Modifier.graphicsLayer { val s = if (f) 1.06f else 1f; scaleX = s; scaleY = s }
-                                        .border(2.dp, if (f) Color.White else Color.Transparent, RoundedCornerShape(8.dp)).padding(3.dp)
-                                        .size(210.dp, 118.dp).clip(RoundedCornerShape(6.dp)).background(LocalTheme.current.colors.vodCard),
-                                ) {
-                                    (ep.thumb ?: d?.backdrop)?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
-                                    Chip(stringResource(R.string.vod_episode_short, ep.number), Modifier.align(Alignment.BottomStart))
-                                    ep.durationSecs?.takeIf { it > 0 }?.let { Chip(duration(it * 1000L), Modifier.align(Alignment.BottomEnd)) }
-                                    if (r != null && !r.completed && r.durationMs > 0) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(Color(0x66FFFFFF))) {
-                                        Box(Modifier.fillMaxHeight().fillMaxWidth((r.positionMs.toFloat() / r.durationMs).coerceIn(0f, 1f)).background(LocalTheme.current.colors.accent))
-                                    }
-                                    if (r?.completed == true) Chip("✓", Modifier.align(Alignment.TopEnd))
+                            val ne = next?.episode
+                            val ntitle = ne?.let { episodeTitle(it) }
+                            val neStart = if (ne != null && next.resume) next.startMs else 0L
+                            PlayButtons(when {
+                                ne == null -> stringResource(R.string.vod_btn_play)
+                                next.resume -> stringResource(R.string.vod_btn_resume_episode, ne.season, ne.number)
+                                else -> stringResource(R.string.vod_btn_play_episode, ne.season, ne.number)
+                            }, play, onFromStart = if (ne != null && next.resume) ({
+                                val src = defaultEpisodeSourceItem(ne)
+                                startPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, src?.providerId, src ?: item)
+                            }) else null) {
+                                if (ne != null) {
+                                    val src = defaultEpisodeSourceItem(ne)
+                                    startPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
                                 }
-                                Text(ep.title, fontSize = 12.sp * com.matflixtv.app.ui.LocalVodTitleScale.current, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp, bottom = 3.dp))
-                                ep.plot?.let { Text(it, fontSize = 9.5.sp, lineHeight = 13.sp, color = LocalTheme.current.colors.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            }
+                            if (canChooseActiveSource && activeSourceEp != null) {
+                                Btn(
+                                    stringResource(R.string.vod_btn_choose_source_episode, activeSourceEp.season, activeSourceEp.number),
+                                    Modifier.testTag("vod_choose_source_btn"),
+                                ) {
+                                    chooseEpisodeSource(activeSourceEp, episodeTitle(activeSourceEp), resumeAt(activeSourceRow))
+                                }
+                            }
+                            trailer?.let { target ->
+                                Btn(
+                                    stringResource(R.string.vod_btn_watch_trailer),
+                                    Modifier.focusRequester(trailerBtnFocus).testTag("vod_watch_trailer_btn"),
+                                ) {
+                                    onBeforePlayTrailer()
+                                    activeTrailer = target
+                                }
+                            }
+                            Btn(stringResource(if (fav) R.string.vod_btn_favourited else R.string.vod_btn_favourite)) { vm.toggleFavourite(item) }
+                            if (ne != null) Btn(stringResource(R.string.vod_btn_mark_episode_watched, ne.number)) { vm.setWatched(item, true, ne.remoteId) }
+                        }
+                    }
+                }
+                item(key = "series_episodes") {
+                    Column {
+                        if (d == null) Text(stringResource(R.string.vod_loading_episodes), fontSize = 12.sp, color = LocalTheme.current.colors.muted, modifier = Modifier.padding(start = 50.dp))
+                        // Scrolls (#73): in a plain Row the chips past the edge were squeezed to a sliver, whose tall wrapped text pushed the episodes off the screen.
+                        val seasonState = androidx.compose.foundation.lazy.rememberLazyListState()
+                        val selFocus = remember { FocusRequester() }
+                        // Up from an episode and Down from Play land on the season shown, not the nearest chip (focusing one picks it).
+                        LaunchedEffect(seasons, season == null, next?.episode?.season) { if (season == null && sel != null) seasonState.scrollToItem(seasons.indexOf(sel).coerceAtLeast(0)) }
+                        LazyRow(state = seasonState, horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 2.dp, bottom = 2.dp),
+                            modifier = Modifier.padding(bottom = 7.dp).focusProperties { enter = { selFocus } }.focusGroup()) {
+                            items(seasons, key = { it }) { s ->
+                                FocusBox(onClick = { season = s }, onFocused = { season = s }, modifier = (if (s == sel) Modifier.focusRequester(selFocus) else Modifier).testTag("vod_season_tab_$s")) { f ->
+                                    Text(stringResource(R.string.vod_season_tab, s), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+                                        color = if (s == sel) Color.Black else LocalTheme.current.colors.muted,
+                                        modifier = Modifier.border(1.5.dp, if (f) Color.White else Color.Transparent, RoundedCornerShape(17.dp)).padding(2.dp)
+                                            .clip(RoundedCornerShape(15.dp)).background(if (s == sel) Color.White else Color(0x14FFFFFF))
+                                            .padding(horizontal = 13.dp, vertical = 5.dp))
+                                }
+                            }
+                        }
+                        // Keep 50dp horizontal and 6dp vertical contentPadding so the 1.06x focused episode outline is never clipped at the viewport edge (720p/1080p).
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(13.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 6.dp, bottom = 6.dp)) {
+                            items(eps.filter { it.season == sel }, key = { "${it.season}:${it.number}:${it.remoteId}" }) { ep ->
+                                val r = seriesRows.find { it.episode == ep.remoteId }
+                                FocusBox(onClick = {
+                                    focusedEpisode = ep
+                                    val src = defaultEpisodeSourceItem(ep)
+                                    startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
+                                },
+                                    onFocused = { focusedEpisode = ep },
+                                    modifier = Modifier.width(216.dp).testTag("vod_episode_card_${ep.season}_${ep.number}").onLongOk { focusedEpisode = ep; menuFor = ep }) { f ->
+                                    Column {
+                                        Box(
+                                            Modifier.graphicsLayer { val s = if (f) 1.06f else 1f; scaleX = s; scaleY = s }
+                                                .border(2.dp, if (f) Color.White else Color.Transparent, RoundedCornerShape(8.dp)).padding(3.dp)
+                                                .size(210.dp, 118.dp).clip(RoundedCornerShape(6.dp)).background(LocalTheme.current.colors.vodCard),
+                                        ) {
+                                            (ep.thumb ?: d?.backdrop)?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                                            Chip(stringResource(R.string.vod_episode_short, ep.number), Modifier.align(Alignment.BottomStart))
+                                            ep.durationSecs?.takeIf { it > 0 }?.let { Chip(duration(it * 1000L), Modifier.align(Alignment.BottomEnd)) }
+                                            if (r != null && !r.completed && r.durationMs > 0) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(Color(0x66FFFFFF))) {
+                                                Box(Modifier.fillMaxHeight().fillMaxWidth((r.positionMs.toFloat() / r.durationMs).coerceIn(0f, 1f)).background(LocalTheme.current.colors.accent))
+                                            }
+                                            if (r?.completed == true) Chip("✓", Modifier.align(Alignment.TopEnd))
+                                        }
+                                        Text(ep.title, fontSize = 12.sp * com.matflixtv.app.ui.LocalVodTitleScale.current, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp, bottom = 3.dp))
+                                        ep.plot?.let { Text(it, fontSize = 9.5.sp, lineHeight = 13.sp, color = LocalTheme.current.colors.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (people.isNotEmpty()) {
+                    item(key = "series_cast_and_crew") {
+                        Column {
+                            Text(
+                                stringResource(R.string.vod_cast_and_crew),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(start = 50.dp, bottom = 6.dp),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                items(people, key = { it.id }) { person ->
+                                    PersonCreditCard(person = person, onClick = { onOpenPerson(person) })
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tmdbRecs.isNotEmpty()) {
+                    item(key = "series_more_like_this") {
+                        Column {
+                            Text(
+                                stringResource(R.string.vod_more_like_this),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(start = 50.dp, bottom = 4.dp),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                items(tmdbRecs, key = { "${it.kind}:${it.providerId}:${it.id}" }) { m ->
+                                    Poster(m, onFocused = {}, onClick = { onOpen(m) })
+                                }
                             }
                         }
                     }

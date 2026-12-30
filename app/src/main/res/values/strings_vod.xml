@@ -196,6 +196,7 @@
     <string name="vod_rec_store_smb">the network share</string>
     <string name="vod_rec_delete_q">Delete %1$s?</string>
     <string name="vod_rec_delete">Delete</string>
+    <string name="vod_rec_delete_failed">Couldn\'t delete %1$s: %2$s</string>
     <string name="vod_rec_play">Play</string>
     <string name="vod_rec_cancel_recording">Cancel Recording</string>
     <string name="vod_rec_none_guide">No recordings yet. Hold OK on a channel in the guide to record it.</string>
@@ -303,4 +304,12 @@
     <string name="vod_stremio_err_source_failed">The selected playback source could not be played. Try another source or retry.</string>
     <string name="vod_stremio_action_retry">Retry</string>
     <string name="vod_stremio_action_other_source">Choose Another Source</string>
+    <string name="vod_cast_and_crew">Cast &amp; Crew</string>
+    <string name="vod_role_director">Director</string>
+    <string name="vod_role_producer">Producer</string>
+    <string name="vod_person_starring">Starring</string>
+    <string name="vod_person_directed_produced">Directed &amp; Produced</string>
+    <string name="vod_person_loading">Loading filmography…</string>
+    <string name="vod_person_no_matches">No available titles in your playlists for this person</string>
+    <string name="vod_skip_recap">Skip Recap</string>
 </resources>

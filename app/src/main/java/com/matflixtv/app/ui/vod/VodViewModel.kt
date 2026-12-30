@@ -226,6 +226,14 @@ data class StremioPlaybackError(
     val hasOtherSources: Boolean = false,
 )
 
+/** Loaded or loading filmography for a selected actor, director, or producer, matched against playable playlists. */
+data class PersonFilmographyState(
+    val person: com.matflixtv.app.data.addons.TmdbPerson,
+    val loading: Boolean = true,
+    val starring: List<VodItem> = emptyList(),
+    val directedProduced: List<VodItem> = emptyList(),
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private val c = (app as IptvApp).container
@@ -353,22 +361,37 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private data class Auto(val kind: Kind? = null, val genres: Map<Int, List<Long>> = emptyMap(), val trending: List<Long> = emptyList())
     /** The index only once it is for this tab's kind: just after a tab switch it can still be the other tab's. */
     private fun autoFor(k: Kind) = auto.value.takeIf { it.kind == k } ?: Auto()
-    private val autoSeen = java.util.concurrent.ConcurrentHashMap<Triple<Long?, Kind, List<Boolean>>, Auto>()
+    /** Bounded LRU cache (max 8 entries) to prevent unbounded memory growth across provider/setting switches. */
+    private val autoSeen = object : java.util.LinkedHashMap<Triple<Long?, Kind, List<Boolean>>, Auto>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<Long?, Kind, List<Boolean>>, Auto>?): Boolean = size > 8
+    }
     private val auto: StateFlow<Auto> = combine(providerId, kind, c.settings.settings.map { listOf(it.vodAutoLibrary, it.vodAutoLibraryAll, it.vodTrending, it.tmdbKey.isNotBlank()) }.distinctUntilChanged(),
         // While the library fills, at most once a minute.
         c.autoLibrary.version.sample(60_000).onStart { emit(0) }, c.autoLibrary.trending) { p, k, s, _, tr -> Triple(p, k, s) to tr }
         .transformLatest { (pks, tr) -> val (p, k, s) = pks; val (library, all, trending, hasKey) = s
             if (!hasKey || !(library || trending)) { emit(Auto()); return@transformLatest }
             // Building the index takes seconds on a slow box: the tab's last one shows at once, the fresh one follows.
-            autoSeen[pks]?.let { emit(it) }
+            synchronized(autoSeen) { autoSeen[pks] }?.let { emit(it) }
             emit(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 val ids = c.providerRepository.inUse(p, k) // Trending always looks in every playlist in use
+                if (ids.isEmpty()) return@withContext Auto(k)
                 val series = k == Kind.SERIES
-                val rows = if (series) c.db.seriesDao().titles(ids) else c.db.movieDao().titles(ids)
-                val genres = if (library) genreIndex(if (all) rows else rows.filter { it.providerId == p }, c.db.tmdbTitleDao().all().associateBy { it.key }, series) else emptyMap()
-                Auto(k, genres, if (trending) trendingIds(rows, tr[k].orEmpty(), series) else emptyList()).also { autoSeen[pks] = it }
+                val cache = if (library) c.db.tmdbTitleDao().all().associateBy { it.key } else emptyMap()
+                val (genres, trend) = buildAutoCategoriesPaged(
+                    series = series,
+                    library = library,
+                    allPlaylists = all,
+                    activeProviderId = p,
+                    cache = cache,
+                    trendingKeys = if (trending) tr[k].orEmpty() else emptyList(),
+                    readPage = { limit, offset ->
+                        if (series) c.db.seriesDao().titlesPage(ids, limit, offset)
+                        else c.db.movieDao().titlesPage(ids, limit, offset)
+                    },
+                )
+                Auto(k, genres, trend).also { built -> synchronized(autoSeen) { autoSeen[pks] = built } }
             })
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, Auto())
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(10_000), Auto())
 
     // Fills the TMDB cache in the background (does nothing without a key, or with both switches off, or while a run goes).
     init { viewModelScope.launch { val s = c.settings.settings.first(); c.autoLibrary.start(c.background, s.tmdbKey, s.vodAutoLibrary, s.vodTrending) } }
@@ -853,6 +876,268 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Cast, directors & producers keyed by item detailKey (bounded LRU). */
+    val credits = MutableStateFlow<Map<Pair<Kind, Long>, com.matflixtv.app.data.addons.TmdbCredits>>(emptyMap())
+    /** TMDB "More Like This" recommendations matched to playable library items, keyed by detailKey (bounded LRU). */
+    val recommendations = MutableStateFlow<Map<Pair<Kind, Long>, List<VodItem>>>(emptyMap())
+    /** Active Person Filmography screen state. */
+    val personState = MutableStateFlow<PersonFilmographyState?>(null)
+
+    private val extrasLock = Any()
+    private val tmdbIdCache = object : LinkedHashMap<Pair<Kind, Long>, Long?>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, Long?>?): Boolean = size > EXTRAS_CACHE_LIMIT
+    }
+    private val externalImdbCache = object : LinkedHashMap<Long, String?>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, String?>?): Boolean = size > EXTRAS_CACHE_LIMIT
+    }
+    private val creditsCache = object : LinkedHashMap<Pair<Kind, Long>, com.matflixtv.app.data.addons.TmdbCredits>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, com.matflixtv.app.data.addons.TmdbCredits>?): Boolean = size > EXTRAS_CACHE_LIMIT
+    }
+    private val recommendationsCache = object : LinkedHashMap<Pair<Kind, Long>, List<VodItem>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, List<VodItem>>?): Boolean = size > EXTRAS_CACHE_LIMIT
+    }
+    private var extrasJob: kotlinx.coroutines.Job? = null
+    private var personJob: kotlinx.coroutines.Job? = null
+
+    private suspend fun resolveTmdbId(tmdbKey: String, item: VodItem): Long? {
+        if (tmdbKey.isBlank()) return null
+        val key = item.detailKey
+        synchronized(extrasLock) {
+            if (tmdbIdCache.containsKey(key)) return tmdbIdCache[key]
+        }
+        val isSeries = item.kind == Kind.SERIES
+        var found: Long? = null
+        // 1) Local TMDB score cache may already have the TMDB ID.
+        com.matflixtv.app.data.addons.tmdbKey(isSeries, item.name, item.year)?.let { dbKey ->
+            found = runCatching { c.db.tmdbDao().get(dbKey)?.tmdbId }.getOrNull()
+        }
+        // 2) IMDb ID from remoteId or unified sources.
+        if (found == null) {
+            val imdb = extractImdbFromItem(item, selectedSourceItem = null, episode = "")
+            if (imdb != null) {
+                found = runCatching { c.tmdbClient.findTmdbIdByImdb(tmdbKey, isSeries, imdb) }.getOrNull()
+            }
+        }
+        // 3) Conservative TMDB title+year lookup.
+        if (found == null) {
+            val clean = com.matflixtv.app.data.source.subtitleQuery(item.name)
+            if (clean.isNotBlank()) {
+                found = runCatching { c.tmdbClient.searchTmdbId(tmdbKey, isSeries, clean, item.year) }.getOrNull()
+            }
+        }
+        synchronized(extrasLock) { tmdbIdCache[key] = found }
+        return found
+    }
+
+    private fun extractImdbFromItem(item: VodItem, selectedSourceItem: VodItem?, episode: String): String? {
+        com.matflixtv.app.data.addons.IntroDbClient.normalizeImdbId(selectedSourceItem?.remoteId)?.let { return it }
+        com.matflixtv.app.data.addons.IntroDbClient.normalizeImdbId(item.remoteId)?.let { return it }
+        com.matflixtv.app.data.addons.IntroDbClient.normalizeImdbId(episode)?.let { return it }
+        unifiedGroupFor(item)?.allSources?.forEach { src ->
+            com.matflixtv.app.data.addons.IntroDbClient.normalizeImdbId(src.item.remoteId)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun resolveEpisodeImdbId(
+        item: VodItem,
+        selectedSourceItem: VodItem?,
+        episode: String,
+        tmdbKey: String,
+    ): String? {
+        extractImdbFromItem(item, selectedSourceItem, episode)?.let { return it }
+        if (tmdbKey.isBlank()) return null
+        val tmdbId = resolveTmdbId(tmdbKey, item) ?: return null
+        synchronized(extrasLock) {
+            if (externalImdbCache.containsKey(tmdbId)) return externalImdbCache[tmdbId]
+        }
+        val fetched = runCatching { c.tmdbClient.externalImdbId(tmdbKey, series = true, tmdbId = tmdbId) }.getOrNull()
+        synchronized(extrasLock) { externalImdbCache[tmdbId] = fetched }
+        return fetched
+    }
+
+    /**
+     * Loads TMDB Cast & Crew and More Like This recommendations asynchronously for [item].
+     * Cancels any superseded detail-page lookup and fails gracefully when TMDB is off or unavailable.
+     */
+    fun loadExtras(item: VodItem) {
+        val key = item.detailKey
+        if (credits.value.containsKey(key) && recommendations.value.containsKey(key)) return
+        extrasJob?.cancel()
+        extrasJob = viewModelScope.launch {
+            val s = c.settings.settings.first()
+            if (s.tmdbKey.isBlank()) return@launch
+            val tmdbId = resolveTmdbId(s.tmdbKey, item) ?: return@launch
+            val isSeries = item.kind == Kind.SERIES
+            kotlinx.coroutines.coroutineScope {
+                val creditsDeferred = launch {
+                    if (credits.value.containsKey(key)) return@launch
+                    val fetched = runCatching { c.tmdbClient.credits(s.tmdbKey, isSeries, tmdbId) }.getOrNull() ?: return@launch
+                    synchronized(extrasLock) {
+                        creditsCache[key] = fetched
+                        credits.value = LinkedHashMap(creditsCache)
+                    }
+                }
+                val recsDeferred = launch {
+                    if (recommendations.value.containsKey(key)) return@launch
+                    val raw = runCatching { c.tmdbClient.recommendations(s.tmdbKey, isSeries, tmdbId) }.getOrDefault(emptyList())
+                    val matched = if (raw.isEmpty()) emptyList() else matchLibraryTitles(
+                        candidates = raw.map { Triple(it.series, it.title, it.year) },
+                        excludeKey = key,
+                        limit = 20,
+                    )
+                    synchronized(extrasLock) {
+                        recommendationsCache[key] = matched
+                        recommendations.value = LinkedHashMap(recommendationsCache)
+                    }
+                }
+                creditsDeferred.join()
+                recsDeferred.join()
+            }
+        }
+    }
+
+    /** Loads a person's combined acting and directing/producing filmography matched against enabled playable catalogues. */
+    fun loadPerson(person: com.matflixtv.app.data.addons.TmdbPerson) {
+        personJob?.cancel()
+        personState.value = PersonFilmographyState(person = person, loading = true)
+        personJob = viewModelScope.launch {
+            val s = c.settings.settings.first()
+            if (s.tmdbKey.isBlank()) {
+                personState.value = PersonFilmographyState(person = person, loading = false)
+                return@launch
+            }
+            val pc = runCatching { c.tmdbClient.personCredits(s.tmdbKey, person.id) }
+                .getOrElse { com.matflixtv.app.data.addons.TmdbPersonCredits(emptyList(), emptyList()) }
+            val starring = matchLibraryTitles(
+                candidates = pc.starring.map { Triple(it.series, it.title, it.year) },
+                limit = 24,
+            )
+            val crew = matchLibraryTitles(
+                candidates = pc.directedProduced.map { Triple(it.series, it.title, it.year) },
+                limit = 24,
+            )
+            personState.value = PersonFilmographyState(
+                person = person,
+                loading = false,
+                starring = starring,
+                directedProduced = crew,
+            )
+        }
+    }
+
+    /**
+     * Matches ordered TMDB `(isSeries, title, year)` candidates against enabled, visible, unlocked playlists.
+     * Prioritises IPTV / active providers over Stremio, preserves original playlist titles & artwork,
+     * deduplicates overlapping sources, and scans paginated slim rows to stay fast and memory-safe.
+     */
+    private suspend fun matchLibraryTitles(
+        candidates: List<Triple<Boolean, String, Int?>>,
+        excludeKey: Pair<Kind, Long>? = null,
+        limit: Int = 24,
+    ): List<VodItem> = withContext(Dispatchers.IO) {
+        if (candidates.isEmpty()) return@withContext emptyList()
+        val providers = providersById.value
+        val activeId = provider.value?.id
+
+        suspend fun orderedProviderIds(k: Kind): Pair<List<Long>, Map<Long, Int>> {
+            val inUseIds = inUse(k).toSet()
+            val ids = providers.values
+                .filter { (it.id == activeId || it.id in inUseIds) && it.loads(k) }
+                .sortedWith(
+                    compareBy<ProviderEntity>(
+                        { it.type == ProviderType.STREMIO }, // IPTV & media servers first, Stremio second
+                        { it.id != activeId }, // active playlist highest priority
+                        { it.id },
+                    ),
+                )
+                .map { it.id }
+            return ids to ids.withIndex().associate { (idx, id) -> id to idx }
+        }
+
+        suspend fun matchForKind(k: Kind, targets: List<Triple<Int, String, Int?>>): Map<Int, VodItem> {
+            if (targets.isEmpty()) return emptyMap()
+            val (pIds, priority) = orderedProviderIds(k)
+            if (pIds.isEmpty()) return emptyMap()
+            val isSeries = k == Kind.SERIES
+
+            // Index targets by normalized title -> list of (orderIndex, year)
+            val targetsByTitle = HashMap<String, MutableList<Pair<Int, Int?>>>(targets.size * 2)
+            for ((ord, title, year) in targets) {
+                val norm = com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(
+                    com.matflixtv.app.data.source.subtitleQuery(title).ifBlank { title },
+                )
+                if (norm.isNotEmpty()) {
+                    targetsByTitle.getOrPut(norm) { ArrayList(2) }.add(ord to year)
+                }
+            }
+            if (targetsByTitle.isEmpty()) return emptyMap()
+
+            // Track best (priority, exactYearMatch, rowId) per target orderIndex
+            val bestByOrder = HashMap<Int, Triple<Int, Boolean, Long>>()
+            val pageSize = 2_000
+            var offset = 0
+            while (true) {
+                coroutineContext.ensureActive()
+                val page = if (isSeries) c.db.seriesDao().titlesPage(pIds, pageSize, offset)
+                else c.db.movieDao().titlesPage(pIds, pageSize, offset)
+                if (page.isEmpty()) break
+                for (row in page) {
+                    if (excludeKey != null && excludeKey.first == k && excludeKey.second == row.id) continue
+                    val clean = com.matflixtv.app.data.source.subtitleQuery(row.name).ifBlank { row.name }
+                    val norm = com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(clean)
+                    val matchingTargets = targetsByTitle[norm] ?: continue
+                    val rowYear = row.year
+                    val rowPrio = priority[row.providerId] ?: Int.MAX_VALUE
+                    for ((ord, targetYear) in matchingTargets) {
+                        val yearOk = targetYear == null || rowYear == null || kotlin.math.abs(rowYear - targetYear) <= 1
+                        if (!yearOk) continue
+                        val exactYear = targetYear != null && rowYear == targetYear
+                        val prev = bestByOrder[ord]
+                        val better = prev == null ||
+                            rowPrio < prev.first ||
+                            (rowPrio == prev.first && exactYear && !prev.second)
+                        if (better) {
+                            bestByOrder[ord] = Triple(rowPrio, exactYear, row.id)
+                        }
+                    }
+                }
+                if (page.size < pageSize) break
+                offset += pageSize
+            }
+            if (bestByOrder.isEmpty()) return emptyMap()
+
+            val matchedIds = bestByOrder.values.map { it.third }.distinct()
+            val hydrated = items(k, matchedIds).associateBy { it.id }
+            val result = HashMap<Int, VodItem>(bestByOrder.size)
+            for ((ord, pick) in bestByOrder) {
+                hydrated[pick.third]?.let { result[ord] = it }
+            }
+            return result
+        }
+
+        val movieTargets = ArrayList<Triple<Int, String, Int?>>()
+        val seriesTargets = ArrayList<Triple<Int, String, Int?>>()
+        candidates.forEachIndexed { idx, (isSeries, title, year) ->
+            if (isSeries) seriesTargets += Triple(idx, title, year)
+            else movieTargets += Triple(idx, title, year)
+        }
+        val movieMatches = matchForKind(Kind.MOVIE, movieTargets)
+        val seriesMatches = matchForKind(Kind.SERIES, seriesTargets)
+
+        val seenKeys = HashSet<String>()
+        val ordered = ArrayList<VodItem>(minOf(limit, movieMatches.size + seriesMatches.size))
+        for (idx in candidates.indices) {
+            val item = movieMatches[idx] ?: seriesMatches[idx] ?: continue
+            val dedupKey = "${item.kind}|${com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(com.matflixtv.app.data.source.subtitleQuery(item.name).ifBlank { item.name })}|${item.year ?: ""}"
+            if (seenKeys.add(dedupKey)) {
+                ordered += item
+                if (ordered.size >= limit) break
+            }
+        }
+        ordered
+    }
+
     init {
         viewModelScope.launch { clearQueryOnScopeChange(searchScope, query) }
         // Leave a grid whose category vanished or belongs to a previously active provider.
@@ -1186,6 +1471,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private var learn: kotlinx.coroutines.Job? = null
     /** #71: the link playing and where its intro is. */
     val intro = MutableStateFlow<Pair<String, LongRange>?>(null)
+    /** Optional IntroDB recap skip range for the currently playing TV episode. */
+    val recap = MutableStateFlow<Pair<String, LongRange>?>(null)
     /** Genuine credits/outro start timestamp in ms for the currently playing episode (Plex/Jellyfin/Emby). */
     val creditsStart = MutableStateFlow<Pair<String, Long>?>(null)
     private var introJob: kotlinx.coroutines.Job? = null
@@ -1590,16 +1877,43 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         learn?.cancel()
         introJob?.cancel()
         intro.value = null
+        recap.value = null
         creditsStart.value = null
         val markerId = sourceEpisodeRemoteId.ifEmpty { episode }
-        if (p?.type?.mediaServer == true && item?.kind == Kind.SERIES && markerId.isNotEmpty()) introJob = viewModelScope.launch {
-            runCatching { source(p).episodeMarkers(markerId) }
-                .onFailure { Log.i("MatflixVod", "No episode markers: $it") }
-                .getOrNull()
-                ?.let { markers ->
-                    markers.intro?.let { intro.value = url to it }
-                    markers.creditsStartMs?.let { creditsStart.value = url to it }
+        if (item?.kind == Kind.SERIES && markerId.isNotEmpty()) introJob = viewModelScope.launch {
+            // 1) Native Plex/Jellyfin/Emby episode markers always take precedence.
+            var hasNativeIntro = false
+            if (p?.type?.mediaServer == true) {
+                runCatching { source(p).episodeMarkers(markerId) }
+                    .onFailure { Log.i("MatflixVod", "No episode markers: $it") }
+                    .getOrNull()
+                    ?.let { markers ->
+                        markers.intro?.let {
+                            intro.value = url to it
+                            hasNativeIntro = true
+                        }
+                        markers.creditsStartMs?.let { creditsStart.value = url to it }
+                    }
+            }
+            // 2) Optional IntroDB lookup (series episodes only; never movies, live TV, or credentials).
+            val s = c.settings.settings.first()
+            if (s.introDbEnabled) {
+                val ep = details.value[item.detailKey]?.episodes?.firstOrNull {
+                    it.remoteId == episode || it.remoteId == sourceEpisodeRemoteId
                 }
+                if (ep != null && ep.season > 0 && ep.number > 0) {
+                    val imdbId = resolveEpisodeImdbId(item, selectedSourceItem, markerId, s.tmdbKey)
+                    if (imdbId != null) {
+                        val segs = c.introDb.segments(imdbId, ep.season, ep.number)
+                        if (!hasNativeIntro && segs.intro != null) {
+                            intro.value = url to segs.intro
+                        }
+                        if (segs.recap != null) {
+                            recap.value = url to segs.recap
+                        }
+                    }
+                }
+            }
         }
         stayedOn = null
         transitionedFromUrl = null
@@ -1666,6 +1980,153 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // --- Multi-Watch VOD support (Movies & Series Episodes) ---
+
+    sealed interface TilePlayResult {
+        data object Started : TilePlayResult
+        data class Error(val message: String, val isStremio: Boolean = false) : TilePlayResult
+    }
+
+    /** Visible non-hidden categories of [k] for the Multi-Watch picker. */
+    suspend fun pickerCategories(k: Kind): List<CategoryEntity> = withContext(Dispatchers.IO) {
+        val pid = provider.value?.id ?: return@withContext emptyList()
+        c.db.categoryDao().observeAll(pid, k).first().filter { !it.hidden && !it.locked }
+    }
+
+    /** Movies or Series for the Multi-Watch picker: Continue Watching when [categoryId] is null, else category items. */
+    suspend fun pickerItems(k: Kind, categoryId: Long?, limit: Int = 80): List<VodItem> = withContext(Dispatchers.IO) {
+        if (categoryId == null) {
+            return@withContext continueWatchingOf(k).first().take(limit)
+        }
+        val sort = c.settings.settings.first().vodSort.name
+        if (k == Kind.MOVIE) {
+            c.db.movieDao().inCategory(categoryId, limit, sort).map { it.item() }
+        } else {
+            c.db.seriesDao().inCategory(categoryId, limit, sort).map { it.item() }
+        }
+    }
+
+    /** Episodes of [series] for the Multi-Watch picker, ordered by season and episode number. */
+    suspend fun pickerEpisodes(series: VodItem): List<Episode> = withContext(Dispatchers.IO) {
+        val cached = details.value[series.detailKey]?.episodes
+        if (!cached.isNullOrEmpty()) return@withContext cached.sortedWith(compareBy({ it.season }, { it.number }))
+        val p = providerOf(series) ?: return@withContext emptyList()
+        val fetched = runCatching { source(p).seriesDetail(series.remoteId) }.getOrNull()
+        fetched?.episodes.orEmpty().sortedWith(compareBy({ it.season }, { it.number }))
+    }
+
+    /** Saved resume position for [item] (and optional [episodeRemoteId]) when launching a Multi-Watch tile. */
+    suspend fun resumePositionFor(item: VodItem, episodeRemoteId: String = ""): Long = withContext(Dispatchers.IO) {
+        val rows = c.db.progressDao().observeShown(item.providerId).first()
+            .filter { it.kind == item.kind && it.itemId == item.id }
+        val row = if (item.kind == Kind.SERIES && episodeRemoteId.isNotEmpty()) {
+            rows.firstOrNull { it.episode == episodeRemoteId }
+        } else {
+            rows.firstOrNull()
+        }
+        com.matflixtv.app.player.resumeAt(row)
+    }
+
+    /**
+     * Plays a VOD [tile] (Movie or Series Episode) inside its dedicated Multi-Watch [pm].
+     * Enforces parental controls, disables local timeshift, and strictly isolates Stremio resolution/auth
+     * failures to this tile only so independent IPTV or live tiles are never interrupted.
+     */
+    suspend fun playInTile(pm: com.matflixtv.app.player.PlayerManager, tile: com.matflixtv.app.ui.MultiTile.Vod): TilePlayResult {
+        val settingsNow = c.settings.settings.first()
+        val effectiveSourceItem = tile.sourceItem ?: tile.item
+        val locked = evaluateVodParentalLock(
+            settings = settingsNow,
+            primaryItem = tile.item,
+            selectedSourceItem = effectiveSourceItem,
+            isCategoryLocked = { catId -> c.db.categoryDao().get(catId)?.parentalLock == true },
+        )
+        if (locked) {
+            val unlockKey = "v${tile.item.kind}${tile.item.id}:p${tile.sourceProviderId ?: tile.item.providerId}"
+            if (!c.parental.allow(true, unlockKey, Long.MAX_VALUE, ask = true)) {
+                return TilePlayResult.Error(app.getString(R.string.multi_locked))
+            }
+        }
+        val isStremioUrl = tile.isStremio
+        val p = (tile.sourceProviderId ?: effectiveSourceItem.providerId).let { c.db.providerDao().get(it) }
+            ?: (if (isStremioUrl) resolveStremioProviderFor(tile.item) else null)
+            ?: providerOf(tile.item)
+        val realUrl = if (isStremioUrl) {
+            val stremioSrc = p?.let { source(it) as? com.matflixtv.app.data.source.StremioSource }
+            val result = try {
+                stremioSrc?.streamsResult(tile.streamUrl)
+                    ?: com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS,
+                    )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                com.matflixtv.app.data.source.StremioStreamResult.Failure(
+                    com.matflixtv.app.data.source.StremioStreamFailureReason.SOURCE_PLAYBACK_FAILED,
+                )
+            }
+            when (result) {
+                is com.matflixtv.app.data.source.StremioStreamResult.Success -> {
+                    val first = result.streams.firstOrNull()?.second
+                    if (first.isNullOrBlank()) {
+                        return TilePlayResult.Error(app.getString(R.string.vod_stremio_err_no_streams_title), isStremio = true)
+                    }
+                    first
+                }
+                is com.matflixtv.app.data.source.StremioStreamResult.Failure -> {
+                    val msgRes = when (result.reason) {
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.SESSION_EXPIRED -> R.string.vod_stremio_err_session_expired_title
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.AUTH_UNAVAILABLE -> R.string.vod_stremio_err_auth_unavailable_title
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.ADDON_TIMEOUT -> R.string.vod_stremio_err_addon_timeout_title
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.ADDON_UNAVAILABLE -> R.string.vod_stremio_err_addon_unavailable_title
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.NO_PLAYABLE_STREAMS -> R.string.vod_stremio_err_no_streams_title
+                        com.matflixtv.app.data.source.StremioStreamFailureReason.SOURCE_PLAYBACK_FAILED -> R.string.vod_stremio_err_source_failed_title
+                    }
+                    return TilePlayResult.Error(app.getString(msgRes), isStremio = true)
+                }
+            }
+        } else {
+            tile.streamUrl
+        }
+        val persisted = ensurePersisted(tile.item)
+        val resumeMs = if (tile.startMs > 0L) tile.startMs else resumePositionFor(persisted, tile.episode?.remoteId.orEmpty())
+        pm.play(
+            url = realUrl,
+            userAgent = p?.userAgent,
+            login = p?.login(),
+            vod = true,
+            startMs = resumeMs,
+            disableLocalTimeshift = true,
+        )
+        return TilePlayResult.Started
+    }
+
+    /**
+     * Saves watch progress for a Multi-Watch VOD tile independently without touching main WatchProgress
+     * or any other tile's progress. Must be invoked on the Main thread (reads ExoPlayer position).
+     */
+    fun saveTileProgress(tile: com.matflixtv.app.ui.MultiTile.Vod, pm: com.matflixtv.app.player.PlayerManager) {
+        if (pm.playingUrl.value == null) return
+        val p = pm.player
+        val pos = p.currentPosition.coerceAtLeast(0L)
+        val dur = p.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
+        val done = p.playbackState == androidx.media3.common.Player.STATE_ENDED || com.matflixtv.app.player.isWatched(pos, dur)
+        if (!done && pos < com.matflixtv.app.player.MIN_PROGRESS_MS) return
+        val row = ProgressEntity(
+            providerId = tile.item.providerId,
+            kind = tile.item.kind,
+            itemId = tile.item.id,
+            positionMs = if (done) 0L else pos,
+            durationMs = dur,
+            updatedAt = System.currentTimeMillis(),
+            completed = done,
+            episode = tile.episode?.remoteId.orEmpty(),
+        )
+        c.background.launch {
+            c.db.progressDao().upsert(row)
+        }
+    }
+
     companion object {
         const val ROW_LIMIT = 30
         const val GRID_LIMIT = 600
@@ -1677,6 +2138,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         const val TRENDING_ID = -4L
         /** Automatic library: genre g is the pseudo-category GENRE_BASE - g. */
         const val GENRE_BASE = -100L
+        private const val EXTRAS_CACHE_LIMIT = 48
     }
 }
 

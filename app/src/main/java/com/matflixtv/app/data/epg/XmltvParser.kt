@@ -21,20 +21,89 @@ data class XProgramme(
 )
 
 object XmltvTime {
-    private val FORMAT = Regex("""^\s*(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*(?:([+-])(\d{2}):?(\d{2}))?""")
+    private const val DAY_MS = 86_400_000L
+
+    // Single-entry thread-local cache for (year, month, day) -> epochDay: XMLTV feeds group programmes by day.
+    private val lastDate = ThreadLocal<LongArray>()
+
+    private fun digits2(s: String, i: Int): Int {
+        val d1 = s[i] - '0'
+        val d2 = s[i + 1] - '0'
+        if ((d1 or d2) < 0 || d1 > 9 || d2 > 9) return -1
+        return d1 * 10 + d2
+    }
+
+    private fun digits4(s: String, i: Int): Int {
+        val hi = digits2(s, i)
+        val lo = digits2(s, i + 2)
+        if (hi < 0 || lo < 0) return -1
+        return hi * 100 + lo
+    }
+
+    private fun epochDayOf(year: Int, month: Int, day: Int): Long {
+        val packed = (year.toLong() shl 16) or (month.toLong() shl 8) or day.toLong()
+        var slot = lastDate.get()
+        if (slot != null && slot[0] == packed) return slot[1]
+        val epochDay = java.time.LocalDate.of(year, month, day).toEpochDay()
+        if (slot == null) {
+            slot = LongArray(2)
+            lastDate.set(slot)
+        }
+        slot[0] = packed
+        slot[1] = epochDay
+        return epochDay
+    }
 
     /** `yyyyMMddHHmm[ss][ ±HHMM]` → epoch millis; a missing offset means UTC. */
     fun parse(s: String): Long? {
-        val m = FORMAT.find(s) ?: return null
-        val g = m.groupValues
-        return try {
-            val local = LocalDateTime.of(g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6].ifEmpty { "0" }.toInt())
-            val offset = if (g[7].isEmpty()) ZoneOffset.UTC else {
-                val sign = if (g[7] == "-") -1 else 1
-                ZoneOffset.ofHoursMinutes(sign * g[8].toInt(), sign * g[9].toInt())
+        val len = s.length
+        var i = 0
+        while (i < len && s[i] <= ' ') i++
+        if (i + 12 > len) return null
+
+        val year = digits4(s, i)
+        val month = digits2(s, i + 4)
+        val day = digits2(s, i + 6)
+        val hour = digits2(s, i + 8)
+        val minute = digits2(s, i + 10)
+        if (year < 0 || month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59) return null
+        i += 12
+
+        var second = 0
+        if (i + 2 <= len) {
+            val sec = digits2(s, i)
+            if (sec >= 0) {
+                if (sec > 59) return null
+                second = sec
+                i += 2
             }
-            local.toInstant(offset).toEpochMilli()
-        } catch (e: java.time.DateTimeException) {
+        }
+
+        while (i < len && s[i] <= ' ') i++
+        var offsetSeconds = 0
+        if (i < len && (s[i] == '+' || s[i] == '-')) {
+            val sign = if (s[i] == '-') -1 else 1
+            i++
+            if (i + 2 <= len) {
+                val offH = digits2(s, i)
+                var mIdx = i + 2
+                if (mIdx < len && s[mIdx] == ':') mIdx++
+                if (offH >= 0 && mIdx + 2 <= len) {
+                    val offM = digits2(s, mIdx)
+                    if (offM in 0..59 && offH <= 18 && (offH < 18 || offM == 0)) {
+                        offsetSeconds = sign * (offH * 3600 + offM * 60)
+                    } else if (offM >= 0) {
+                        return null
+                    }
+                }
+            }
+        }
+
+        return try {
+            val epochDay = epochDayOf(year, month, day)
+            val secsOfDay = hour * 3600L + minute * 60L + second - offsetSeconds
+            epochDay * DAY_MS + secsOfDay * 1000L
+        } catch (_: java.time.DateTimeException) {
             null
         }
     }
@@ -70,6 +139,29 @@ class XmltvParser {
 
     private companion object {
         const val RELAXED = "http://xmlpull.org/v1/doc/features.html#relaxed"
+
+        /** Fast-path title whitespace normaliser avoiding regex allocations on ordinary single-line titles. */
+        fun cleanTitle(raw: String): String {
+            var needsCollapse = false
+            var prevSpace = false
+            for (idx in 0 until raw.length) {
+                val c = raw[idx]
+                if (c == '\n' || c == '\r' || c == '\t') {
+                    needsCollapse = true
+                    break
+                }
+                if (c == ' ') {
+                    if (prevSpace) {
+                        needsCollapse = true
+                        break
+                    }
+                    prevSpace = true
+                } else {
+                    prevSpace = false
+                }
+            }
+            return if (needsCollapse) raw.replace(SPACES, " ").trim() else raw.trim()
+        }
     }
 
     private fun readChannel(p: XmlPullParser): XChannel? {
@@ -97,12 +189,17 @@ class XmltvParser {
         var onscreen: String? = null
         var icon: String? = null
         var age: Int? = null
-        var categories = emptyList<String>()
+        var categories: ArrayList<String>? = null
         children(p) { name ->
             when (name) {
                 "rating" -> children(p) { v -> if (v == "value") com.matflixtv.app.data.parental.ageOf(p.nextText()).let { a -> if (age == null) age = a } else skip(p) }
-                "category" -> p.nextText().trim().let { if (it.isNotEmpty()) categories = categories + it }
-                "title" -> p.nextText().replace(SPACES, " ").trim().let { if (title == null) title = it } // a line break in a title hides the rest in a one-line cell
+                "category" -> p.nextText().trim().let {
+                    if (it.isNotEmpty()) {
+                        val list = categories ?: ArrayList<String>(2).also { l -> categories = l }
+                        list.add(it)
+                    }
+                }
+                "title" -> cleanTitle(p.nextText()).let { if (title == null) title = it } // a line break in a title hides the rest in a one-line cell
                 "desc" -> p.nextText().trim().let { if (desc == null && it.isNotEmpty()) desc = it }
                 "sub-title" -> p.nextText().trim().let { if (subTitle == null && it.isNotEmpty()) subTitle = it }
                 "episode-num" -> {
@@ -116,7 +213,7 @@ class XmltvParser {
         }
         if (start == null || stop == null || channel.isNullOrEmpty()) return null
         // No desc: the sub-title stands in (some guides name a game's teams only there, e.g. "Galatasaray v Aston Villa").
-        return XProgramme(channel, start, stop, title.orEmpty(), desc ?: subTitle, onscreen ?: episode, icon, age, categories)
+        return XProgramme(channel, start, stop, title.orEmpty(), desc ?: subTitle, onscreen ?: episode, icon, age, categories ?: emptyList())
     }
 
     /** Calls [onChild] for each direct child start tag; [onChild] must consume the child up to its end tag. */

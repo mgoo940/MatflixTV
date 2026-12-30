@@ -73,3 +73,17 @@ interface RecordingDao {
 
 /** Saved from catch-up (#103): the programme had ended when the saving started. */
 val RecordingEntity.fromCatchUp get() = actualStart?.let { scheduledEnd <= it } == true
+
+/** Canonical tombstone key for a local/USB/SMB recording file path or URI. */
+fun recordingLocationKey(location: String): String = "loc:${location.trim()}"
+
+/** Canonical tombstone key for a Dispatcharr server recording mirror. */
+fun recordingServerKey(providerId: Long, serverId: Int): String = "server:$providerId:$serverId"
+
+/** Canonical tombstone key for [r], used to prevent deleted recordings from reappearing on rescan. */
+fun recordingDeletionKey(r: RecordingEntity): String? = when {
+    r.serverId != null -> recordingServerKey(r.providerId, r.serverId)
+    !r.location.isNullOrBlank() -> recordingLocationKey(r.location)
+    else -> null
+}
+

@@ -111,6 +111,7 @@ internal fun canShowWhatsNewDialog(
         is Screen.Player,
         is Screen.MultiWatch,
         is Screen.Detail,
+        is Screen.Person,
         is Screen.SportsMatch,
         -> false
     }

@@ -8,7 +8,7 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 
 @Database(
-    version = 36,
+    version = 37,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6), AutoMigration(from = 6, to = 7), AutoMigration(from = 7, to = 8), AutoMigration(from = 8, to = 9), AutoMigration(from = 9, to = 10), AutoMigration(from = 10, to = 11), AutoMigration(from = 11, to = 12), AutoMigration(from = 12, to = 13), AutoMigration(from = 13, to = 14), AutoMigration(from = 14, to = 15), AutoMigration(from = 15, to = 16), AutoMigration(from = 16, to = 17), AutoMigration(from = 17, to = 18), AutoMigration(from = 18, to = 19), AutoMigration(from = 19, to = 20, spec = AppDatabase.MergeSettingsGlobal::class), AutoMigration(from = 20, to = 21), AutoMigration(from = 21, to = 22), AutoMigration(from = 22, to = 23), AutoMigration(from = 23, to = 24, spec = AppDatabase.SortByColumn::class), AutoMigration(from = 24, to = 25), AutoMigration(from = 25, to = 26), AutoMigration(from = 26, to = 27), AutoMigration(from = 27, to = 28), AutoMigration(from = 28, to = 29), AutoMigration(from = 29, to = 30), AutoMigration(from = 30, to = 31), AutoMigration(from = 31, to = 32), AutoMigration(from = 32, to = 33), AutoMigration(from = 33, to = 34), AutoMigration(from = 34, to = 35)] /* 13 (a programme index) was never released: 11 -> 14 skips it, see MIGRATION_11_14 */, // 4: (providerId, categoryId) on movie/series for fast category counts
     entities = [
@@ -17,6 +17,7 @@ import androidx.room.TypeConverters
         ProgrammeEntity::class, EpgLinkEntity::class, NameRuleEntity::class, HideRuleEntity::class,
         FavouriteEntity::class, ProgressEntity::class, RecentChannelEntity::class, ReminderEntity::class,
         CustomGroupEntity::class, CustomGroupChannelEntity::class, CatchUpLinkEntity::class,
+        CatchUpProgressEntity::class, DeletedRecordingEntity::class,
         com.matflixtv.app.recording.RecordingEntity::class,
         com.matflixtv.app.recording.RecordRuleEntity::class, com.matflixtv.app.recording.RecordSeenEntity::class,
         com.matflixtv.app.data.addons.TmdbScoreEntity::class, com.matflixtv.app.data.addons.TmdbTitleEntity::class,
@@ -59,6 +60,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun recentDao(): RecentDao
     abstract fun reminderDao(): ReminderDao
     abstract fun catchUpLinkDao(): CatchUpLinkDao
+    abstract fun catchUpProgressDao(): CatchUpProgressDao
+    abstract fun deletedRecordingDao(): DeletedRecordingDao
     abstract fun recordingDao(): com.matflixtv.app.recording.RecordingDao
     abstract fun recordRuleDao(): com.matflixtv.app.recording.RecordRuleDao
     abstract fun tmdbDao(): com.matflixtv.app.data.addons.TmdbDao
@@ -67,7 +70,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "iptv.db")
-                .addMigrations(MIGRATION_11_14, MIGRATION_35_36)
+                .addMigrations(MIGRATION_11_14, MIGRATION_35_36, MIGRATION_36_37)
                 .build()
 
         /** 0.5.0 -> 0.5.1: only the playlist's contentOff. Room takes this longest step, so released installs never
@@ -95,6 +98,47 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_link_providerId` ON `catchup_link` (`providerId`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_link_donorChannelId` ON `catchup_link` (`donorChannelId`)")
+            }
+        }
+
+        /** 36 -> 37: adds `catchup_progress` (Continue Watching for catch-up) and `deleted_recording` (deletion tombstones). */
+        val MIGRATION_36_37 = object : androidx.room.migration.Migration(36, 37) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `catchup_progress` (
+                        `providerId` INTEGER NOT NULL,
+                        `channelId` INTEGER NOT NULL,
+                        `donorChannelId` INTEGER NOT NULL,
+                        `programmeStart` INTEGER NOT NULL,
+                        `programmeStop` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT,
+                        `channelName` TEXT NOT NULL,
+                        `channelLogo` TEXT,
+                        `programmeIcon` TEXT,
+                        `positionMs` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `completed` INTEGER NOT NULL,
+                        `dismissedAt` INTEGER,
+                        PRIMARY KEY(`providerId`, `channelId`, `programmeStart`),
+                        FOREIGN KEY(`providerId`) REFERENCES `provider`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`channelId`) REFERENCES `channel`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_progress_providerId` ON `catchup_progress` (`providerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_progress_channelId` ON `catchup_progress` (`channelId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_catchup_progress_updatedAt` ON `catchup_progress` (`updatedAt`)")
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `deleted_recording` (
+                        `fileKey` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `channelId` INTEGER,
+                        `deletedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`fileKey`)
+                    )""".trimIndent(),
+                )
             }
         }
     }

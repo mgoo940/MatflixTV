@@ -6,26 +6,26 @@ import org.junit.Test
 class HomeOrderTest {
     @Test fun defaultOrderMatchesMatflixLayout() =
         assertEquals(
-            listOf("favourites", "movies", "series", "recent", "sport", "soon", "tonight"),
+            listOf("favourites", "movies", "series", "catchup", "recent", "sport", "soon", "tonight"),
             homeRowOrder(emptyList()),
         )
 
     @Test fun savedOrderKeepsCustomOrderDropsUnknownAndAppendsMissingRows() =
         assertEquals(
-            listOf("recent", "movies", "favourites", "series", "sport", "soon", "tonight"),
+            listOf("recent", "movies", "catchup", "favourites", "series", "sport", "soon", "tonight"),
             homeRowOrder(listOf("recent", "gone", "movies")),
         )
 
     @Test fun moveSwapsWithTheRowAtThatPosition() {
         assertEquals(
-            listOf("recent", "movies", "series", "favourites", "sport", "soon", "tonight"),
+            listOf("recent", "movies", "series", "catchup", "favourites", "sport", "soon", "tonight"),
             moveHomeRow(emptyList(), "recent", 0),
         )
         assertEquals(homeRowOrder(emptyList()), moveHomeRow(emptyList(), "sport", 9))
     }
 
     @Test fun userCustomRowOrderingAndVisibilityArePreserved() {
-        val customOrder = listOf("sport", "recent", "favourites", "movies", "series", "soon", "tonight")
+        val customOrder = listOf("sport", "recent", "favourites", "movies", "series", "catchup", "soon", "tonight")
         val hidden = setOf("soon", "tonight")
         val s = AppSettings(homeOrder = customOrder, homeHidden = hidden)
         assertEquals(customOrder, homeRowOrder(s.homeOrder))

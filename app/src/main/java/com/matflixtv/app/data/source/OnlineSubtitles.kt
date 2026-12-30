@@ -26,9 +26,16 @@ enum class OnlineSubs { OFF, OPENSUBTITLES, SUBDL }
  * its "(2020)" year and anything after it (" HEVC"), and a last "(Original title)".
  */
 fun subtitleQuery(name: String): String {
-    var t = name.replace(YEAR_ON, "")
-    while (true) { val n = t.replace(TAGS, ""); if (n == t) break; t = n }
-    return t.replace(LAST_BRACKET, "").replace(QUALITY, "").trim()
+    var t = if ('(' in name || '[' in name) name.replace(YEAR_ON, "") else name
+    if (':' in t || '|' in t || '-' in t || '[' in t) {
+        while (true) {
+            val n = t.replace(TAGS, "")
+            if (n == t) break
+            t = n
+        }
+    }
+    if (')' in t) t = t.replace(LAST_BRACKET, "")
+    return t.replace(QUALITY, "").trim()
 }
 private val YEAR_ON = Regex("\\s*[(\\[](?:19|20)\\d{2}[)\\]].*$")
 // The separator needs a space after it, so "WALL-E" keeps its dash.

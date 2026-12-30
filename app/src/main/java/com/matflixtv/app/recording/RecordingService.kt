@@ -41,7 +41,7 @@ class RecordingService : Service() {
         notify(container.recordings.running.value.values.map { it.title })
         val id = intent?.getLongExtra(EXTRA_ID, -1L) ?: -1L
         when (intent?.action) {
-            ACTION_START -> if (id >= 0 && id !in jobs) start(id)
+            ACTION_START -> if (id >= 0 && jobs[id]?.isActive != true) start(id)
             ACTION_STOP -> jobs[id]?.cancel()
         }
         if (jobs.isEmpty()) finishIfIdle()

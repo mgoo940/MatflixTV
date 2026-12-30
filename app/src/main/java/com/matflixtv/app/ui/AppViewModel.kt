@@ -52,6 +52,7 @@ sealed interface Screen {
     data object Vod : Screen
     data object Search : Screen
     data class Detail(val item: VodItem) : Screen
+    data class Person(val person: com.matflixtv.app.data.addons.TmdbPerson) : Screen
     /** [recordingId]: a recording is playing; its position is saved on Back. [showBannerOnEntry]: show ZapBanner immediately when entering live full screen (e.g. from Home). */
     data class Player(val title: String, val live: Boolean, val recordingId: Long? = null, val showBannerOnEntry: Boolean = false) : Screen
     data object Recordings : Screen
@@ -292,6 +293,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun selectTab(t: Tab) {
         if (pickingMulti && t != Tab.LIVE) { pickingMulti = false; dropTiles() } // gave up adding: the hidden tiles stop
         if (t == Tab.SETTINGS) { push(Screen.Settings()); return }
+        if (t != Tab.LIVE) {
+            // Historical catch-up kept in the guide preview or active VOD must never linger invisibly on Home or other tabs.
+            if (isNonLivePlaybackActive()) {
+                player.stop()
+            }
+            keptCatchUp = null
+        }
         // The live preview shouldn't keep playing behind Movies/Series (Home shows it too); Celestial Q shows it in its left column on every page (Sky Q).
         if (t != Tab.LIVE && t != Tab.HOME && settings.value.theme != com.matflixtv.app.data.settings.ThemeId.CELESTIAL_Q) player.stop()
         tab.value = t
@@ -308,6 +316,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun provider(id: Long): ProviderEntity? = c.db.providerDao().get(id)
 
     fun open(item: VodItem) = push(Screen.Detail(item))
+    fun openPerson(person: com.matflixtv.app.data.addons.TmdbPerson) = push(Screen.Person(person))
 
     /** Gamestation: an XMB Settings item opens Settings on that group. */
     fun openSettings(group: com.matflixtv.app.ui.settings.SettingsGroup) = push(Screen.Settings(group))
@@ -330,39 +339,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         push(Screen.Player(r.title, live = false, recordingId = r.id))
     }
 
-    /** #65 Multi-Watch's channels, kept until the app closes so more can be added from the player menu or SportsHub. */
-    val multi = MutableStateFlow<List<com.matflixtv.app.data.db.ChannelEntity>>(emptyList())
+    /** #65 Multi-Watch's tiles (Live TV channels, Movies, or Series Episodes), kept until the app closes. */
+    val multiTiles = MutableStateFlow<List<MultiTile>>(emptyList())
 
-    /** #138 Multi-Watch tiles' players by channel: they outlive the screen while a channel is picked to add, so the others don't reconnect. */
-    private val tiles = HashMap<Long, com.matflixtv.app.player.PlayerManager>()
-    fun tilePlayer(id: Long, make: () -> com.matflixtv.app.player.PlayerManager) = tiles.getOrPut(id, make)
-    /** Releases the tile players of channels not in [keep]. */
-    fun dropTiles(keep: Set<Long> = emptySet()) { tiles.keys.filter { it !in keep }.forEach { tiles.remove(it)?.release() } }
+    /** #138 Multi-Watch tiles' players by tileKey: they outlive the screen while a tile is picked to add, so the others don't reconnect. */
+    private val tiles = HashMap<String, com.matflixtv.app.player.PlayerManager>()
+    private val tileFlushes = HashMap<String, () -> Unit>()
+
+    fun tilePlayer(key: String, make: () -> com.matflixtv.app.player.PlayerManager) = tiles.getOrPut(key, make)
+    fun registerTileFlush(key: String, flush: (() -> Unit)?) {
+        if (flush == null) tileFlushes.remove(key) else tileFlushes[key] = flush
+    }
+
+    /** Flushes any registered progress savers and releases tile players whose keys are not in [keep]. */
+    fun dropTiles(keep: Set<String> = emptySet()) {
+        tiles.keys.filter { it !in keep }.forEach { key ->
+            runCatching { tileFlushes.remove(key)?.invoke() }
+            tiles.remove(key)?.release()
+        }
+    }
     override fun onCleared() = dropTiles()
 
-    /** Adds [ch] (a fifth replaces the last) and opens Multi-Watch; the main player lets go of its stream until it closes. */
-    fun addToMulti(ch: com.matflixtv.app.data.db.ChannelEntity) {
-        multi.value = withMulti(multi.value, ch)
-        dropTiles(multi.value.mapTo(HashSet()) { it.id })
+    /** Adds [tile] (a fifth replaces the last) and opens Multi-Watch; the main player lets go of its stream until it closes. */
+    fun addToMulti(tile: MultiTile) {
+        multiTiles.value = withMultiTile(multiTiles.value, tile)
+        dropTiles(multiTiles.value.mapTo(HashSet()) { it.tileKey })
         if (stack.value.last() != Screen.MultiWatch) { player.toBackground(); push(Screen.MultiWatch) }
     }
 
-    fun removeFromMulti(ch: com.matflixtv.app.data.db.ChannelEntity) {
-        multi.value = multi.value.filter { it.id != ch.id }
-        dropTiles(multi.value.mapTo(HashSet()) { it.id })
-        if (multi.value.isEmpty() && stack.value.last() == Screen.MultiWatch && !multiPickerOpen) back() // the panel open: still choosing
+    /** Backwards-compatible overload for adding a Live TV channel to Multi-Watch. */
+    fun addToMulti(ch: com.matflixtv.app.data.db.ChannelEntity) = addToMulti(MultiTile.Live(ch))
+
+    fun removeFromMulti(tile: MultiTile) {
+        multiTiles.value = multiTiles.value.filter { it.tileKey != tile.tileKey }
+        dropTiles(multiTiles.value.mapTo(HashSet()) { it.tileKey })
+        if (multiTiles.value.isEmpty() && stack.value.last() == Screen.MultiWatch && !multiPickerOpen) back() // the panel open: still choosing
     }
 
-    /** #81: [ch] takes the main picture. */
-    fun makeMultiMain(ch: com.matflixtv.app.data.db.ChannelEntity) { multi.value = listOf(ch) + multi.value.filter { it.id != ch.id } }
+    fun removeFromMulti(ch: com.matflixtv.app.data.db.ChannelEntity) = removeFromMulti(MultiTile.Live(ch))
+
+    /** #81: [tile] takes the main picture. */
+    fun makeMultiMain(tile: MultiTile) { multiTiles.value = listOf(tile) + multiTiles.value.filter { it.tileKey != tile.tileKey } }
+
+    fun makeMultiMain(ch: com.matflixtv.app.data.db.ChannelEntity) = makeMultiMain(MultiTile.Live(ch))
 
     fun setMultiFrame(on: Boolean) { viewModelScope.launch { c.settings.update { it.copy(multiFrame = on) } } }
     fun setMultiPip(on: Boolean) { viewModelScope.launch { c.settings.update { it.copy(multiPip = on) } } }
 
-    /** 1.3: Multi-Watch's channel panel is open (Home's card, the "+ Add a channel" tile, a tile's Add channel). */
+    /** 1.3: Multi-Watch's channel/VOD panel is open (Home's card, the "+ Add" tile, a tile's Add menu item). */
     var multiPickerOpen by androidx.compose.runtime.mutableStateOf(false)
 
-    /** Home's Multi-Watch card: Multi-Watch with its channel panel open, even with no channel in it yet. */
+    /** Home's Multi-Watch card: Multi-Watch with its picker panel open, even with no tile in it yet. */
     fun openMultiWatch() {
         multiPickerOpen = true
         if (stack.value.last() != Screen.MultiWatch) { player.toBackground(); push(Screen.MultiWatch) }
@@ -391,12 +418,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelMultiPick(): Boolean {
         if (!pickingMulti) return false
         pickingMulti = false
-        if (multi.value.isEmpty()) return false
+        if (multiTiles.value.isEmpty()) return false
         player.toBackground(); push(Screen.MultiWatch)
         return true
     }
 
-    /** Leaves Multi-Watch without playing the stream it paused (a tile's channel goes full screen next). */
+    /** Leaves Multi-Watch without playing the stream it paused (a tile's channel or VOD goes full screen next). */
     fun leaveMulti() {
         if (stack.value.last() != Screen.MultiWatch) return
         multiPickerOpen = false
@@ -437,6 +464,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The kept catch-up, if the player is still on it. */
     fun catchUpInPreview(): Boolean = keptCatchUp?.second?.let { it == player.playingUrl.value } == true
+
+    /** True when historical catch-up, VOD, or a recording is playing (distinct from live TV preview). */
+    fun isNonLivePlaybackActive(): Boolean =
+        catchUpInPreview() || player.isVodPlaying || (stack.value.lastOrNull() as? Screen.Player)?.live == false
+
+    /** Stops historical catch-up / VOD playback and clears stale catch-up preview state when navigating to Home. */
+    fun stopNonLiveForHome() {
+        val nonLive = isNonLivePlaybackActive()
+        keptCatchUp = null
+        if (nonLive) player.stop()
+    }
 
     /** Back to the kept catch-up full screen (hold Back in the guide). */
     fun reopenCatchUp() { keptCatchUp?.takeIf { catchUpInPreview() }?.let { stack.value = stack.value + it.first } }

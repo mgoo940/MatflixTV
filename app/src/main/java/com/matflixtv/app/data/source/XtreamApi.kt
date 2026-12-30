@@ -212,5 +212,7 @@ internal fun firstUrl(e: JsonElement?): String? = when (e) {
 
 internal fun JsonElement?.asObjectOrNull(): JsonObject? = this as? JsonObject
 
+private val YEAR_REGEX = Regex("""^\s*(\d{4})""")
+
 /** Leading 4-digit year of "2019-04-01" / "2019". */
-internal fun yearOf(s: String?): Int? = s?.let { Regex("""^\s*(\d{4})""").find(it)?.groupValues?.get(1)?.toInt() }
+internal fun yearOf(s: String?): Int? = s?.let { YEAR_REGEX.find(it)?.groupValues?.get(1)?.toInt() }

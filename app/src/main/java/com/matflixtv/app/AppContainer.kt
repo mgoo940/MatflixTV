@@ -48,13 +48,18 @@ class AppContainer(context: Context) {
     }
     val json: Json = xtreamJson()
     val onlineSubtitles by lazy { com.matflixtv.app.data.source.OnlineSubtitles(http, appContext.cacheDir) }
+    val introDb by lazy { com.matflixtv.app.data.addons.IntroDbClient(http) }
     val tmdbClient by lazy { com.matflixtv.app.data.addons.TmdbClient(http) }
     val tmdb by lazy { com.matflixtv.app.data.addons.TmdbRatings(tmdbClient, db.tmdbDao(), titles = db.tmdbTitleDao()) }
     val autoLibrary by lazy {
         com.matflixtv.app.data.addons.AutoLibrary(tmdbClient, db.tmdbTitleDao(),
             rows = { k, ids -> if (k == com.matflixtv.app.data.model.Kind.MOVIE) db.movieDao().titles(ids) else db.seriesDao().titles(ids) },
             inUse = { k -> providerRepository.activeProviderId.first()?.let { providerRepository.inUse(it, k) } ?: emptyList() },
-            prefs = appContext.getSharedPreferences("auto_library", Context.MODE_PRIVATE))
+            prefs = appContext.getSharedPreferences("auto_library", Context.MODE_PRIVATE),
+            rowsPage = { k, ids, limit, offset ->
+                if (k == com.matflixtv.app.data.model.Kind.MOVIE) db.movieDao().titlesPage(ids, limit, offset)
+                else db.seriesDao().titlesPage(ids, limit, offset)
+            })
     }
     val prefs: DataStore<Preferences> by lazy {
         PreferenceDataStoreFactory.create { appContext.preferencesDataStoreFile("settings") }
@@ -477,7 +482,14 @@ class AppContainer(context: Context) {
     /** First access must be on the main thread. */
     val playerManager: PlayerManager by player
     /** First access on the main thread, like the player (first played movie or episode). */
-    val watchProgress by lazy { com.matflixtv.app.player.WatchProgress(playerManager, db.progressDao(), background) { providerRepository.reportProgress(it) } }
+    val watchProgress by lazy {
+        com.matflixtv.app.player.WatchProgress(
+            player = playerManager,
+            dao = db.progressDao(),
+            scope = background,
+            catchUpDao = db.catchUpProgressDao(),
+        ) { providerRepository.reportProgress(it) }
+    }
 
     /** Catch-up links for [start]–[stop] on [ch], best first (empty = none). M3U uses the channel's catchup-source; Xtream (or an M3U
      *  marked xc) asks in the server's time zone (the TV's when it doesn't say), on the panel's own clock. Its archive is indexed by its
@@ -576,11 +588,17 @@ class AppContainer(context: Context) {
         com.matflixtv.app.recording.RecStorage.SMB -> com.matflixtv.app.recording.SmbStore(smbSettings(s))
     }
 
-    /** Removes a recording's file wherever it is (box, USB drive or network share). */
+    /** Removes a recording's file wherever it is (box, USB drive or network share). Throws on failure. */
     suspend fun deleteRecordingFile(r: com.matflixtv.app.recording.RecordingEntity) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val loc = r.location ?: return@withContext
-        if (loc.startsWith("smb://")) com.matflixtv.app.recording.SmbStore(smbSettings(settings.settings.first())).delete(loc)
-        else { java.io.File(loc).delete(); java.io.File(com.matflixtv.app.recording.infoName(loc)).delete() }
+        if (loc.startsWith("smb://")) {
+            com.matflixtv.app.recording.SmbStore(smbSettings(settings.settings.first())).delete(loc)
+        } else {
+            val f = java.io.File(loc)
+            if (f.exists() && !f.delete()) throw java.io.IOException("Could not delete recording file")
+            val info = java.io.File(com.matflixtv.app.recording.infoName(loc))
+            if (info.exists()) info.delete()
+        }
     }
 
     fun smbSettings(s: com.matflixtv.app.data.settings.AppSettings) =

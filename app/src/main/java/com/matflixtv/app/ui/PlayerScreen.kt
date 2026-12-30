@@ -36,6 +36,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,6 +66,7 @@ internal const val ZAP_BANNER_TIMEOUT_MS = 4_000L
 fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = null, onGuide: () -> Unit = {}, matchFrameRate: Boolean = false, showClock: Boolean = false,
                  aspect: VideoAspect = VideoAspect.AUTO, onCategories: () -> Unit = onGuide, onSettings: () -> Unit = {},
                  /** Where the episode's intro is, in ms: Skip intro shows while inside it (#71). */ intro: LongRange? = null,
+                 /** Where the episode's recap is, in ms (IntroDB): Skip recap shows while inside it. */ recap: LongRange? = null,
                  /** The episode playing has one after it (#71): its button shows near the end. */ next: NextUp? = null,
                  /** 1.3 glass themes, movies and series: "2022 · Drama · ★ 7.7" for the info shown with the controls; null = none. */ glassInfo: String? = null,
                  /** Show [com.matflixtv.app.ui.live.ZapBanner] immediately when opening fullscreen live TV (e.g. from Home). */ showBannerOnEntry: Boolean = false,
@@ -96,6 +98,11 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
         else if (live) { withFrameNanos { }; runCatching { keys.requestFocus() } }
     }
 
+    var inRecap by remember { mutableStateOf(false) }
+    LaunchedEffect(recap) {
+        inRecap = false
+        if (recap != null) while (true) { inRecap = player.player.currentPosition.let { it >= recap.first && it < recap.last - 1_000 }; delay(500) }
+    }
     var inIntro by remember { mutableStateOf(false) }
     LaunchedEffect(intro) {
         inIntro = false
@@ -123,7 +130,14 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
     }
     val offerNext = next != null && nextShown && !stayed && error == null
     BackHandler(enabled = offerNext) { stayed = true; next?.onStay?.invoke() }
-    val skip = androidx.compose.runtime.rememberUpdatedState(if (inIntro && intro != null) ({ player.player.seekTo(intro.last); inIntro = false }) else if (offerNext) next!!.onPlay else null)
+    val skip = androidx.compose.runtime.rememberUpdatedState(
+        when {
+            inRecap && recap != null -> ({ player.player.seekTo(recap.last); inRecap = false })
+            inIntro && intro != null -> ({ player.player.seekTo(intro.last); inIntro = false })
+            offerNext -> next!!.onPlay
+            else -> null
+        },
+    )
 
     // Live pause (#79): the remote's media keys; without them, the overlay's buttons.
     val shifting = player.shifting.collectAsState().value && live
@@ -215,9 +229,30 @@ fun PlayerScreen(player: PlayerManager, title: String, liveVm: LiveViewModel? = 
             modifier = if (box == null) Modifier.fillMaxSize() else Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(box, matchHeightConstraintsFirst = true),
         )
         if (glassInfo != null && controlsShown) GlassVodInfo(player, title, glassInfo, showClock)
-        if (inIntro && intro != null) Text(androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.vod_skip_intro), fontSize = 15.sp, color = Color.Black,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 110.dp).background(Color.White, RoundedCornerShape(8.dp))
-                .onTouchTap { skip.value?.invoke() }.padding(horizontal = 18.dp, vertical = 9.dp))
+        if (inRecap && recap != null) Text(
+            androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.vod_skip_recap),
+            fontSize = 15.sp,
+            color = Color.Black,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 48.dp, bottom = 110.dp)
+                .testTag("vod_skip_recap_btn")
+                .background(Color.White, RoundedCornerShape(8.dp))
+                .onTouchTap { skip.value?.invoke() }
+                .padding(horizontal = 18.dp, vertical = 9.dp),
+        )
+        else if (inIntro && intro != null) Text(
+            androidx.compose.ui.res.stringResource(com.matflixtv.app.R.string.vod_skip_intro),
+            fontSize = 15.sp,
+            color = Color.Black,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 48.dp, bottom = 110.dp)
+                .testTag("vod_skip_intro_btn")
+                .background(Color.White, RoundedCornerShape(8.dp))
+                .onTouchTap { skip.value?.invoke() }
+                .padding(horizontal = 18.dp, vertical = 9.dp),
+        )
         // Play Next Episode prompt near bottom-right during end credits: sweeps when Auto-Play Next Episode is on,
         // or offers a clearly visible manual button when off. OK plays next; Back dismisses to watch credits.
         else if (offerNext) {

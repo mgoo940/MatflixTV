@@ -406,6 +406,43 @@ data class CatchUpLinkEntity(
     val updatedAt: Long,
 )
 
+/** Saved playback resume progress for historical catch-up programmes (Continue Watching · Catch-up). */
+@Entity(
+    tableName = "catchup_progress",
+    primaryKeys = ["providerId", "channelId", "programmeStart"],
+    foreignKeys = [
+        ForeignKey(entity = ProviderEntity::class, parentColumns = ["id"], childColumns = ["providerId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = ChannelEntity::class, parentColumns = ["id"], childColumns = ["channelId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("providerId"), Index("channelId"), Index("updatedAt")],
+)
+data class CatchUpProgressEntity(
+    val providerId: Long,
+    val channelId: Long,
+    val donorChannelId: Long,
+    val programmeStart: Long,
+    val programmeStop: Long,
+    val title: String,
+    val description: String? = null,
+    val channelName: String,
+    val channelLogo: String? = null,
+    val programmeIcon: String? = null,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAt: Long,
+    val completed: Boolean = false,
+    val dismissedAt: Long? = null,
+)
+
+/** Tombstone record ensuring user-deleted recordings do not reappear during storage, SMB, or server rescans. */
+@Entity(tableName = "deleted_recording")
+data class DeletedRecordingEntity(
+    @PrimaryKey val fileKey: String,
+    val title: String,
+    val channelId: Long? = null,
+    val deletedAt: Long,
+)
+
 /** The Xtream login, for filling the placeholders in saved links; null for M3U or a playlist without one. */
 fun ProviderEntity.login(): com.matflixtv.app.data.security.Login? =
     if (type == ProviderType.XTREAM && username != null && password != null) com.matflixtv.app.data.security.Login(username, password)

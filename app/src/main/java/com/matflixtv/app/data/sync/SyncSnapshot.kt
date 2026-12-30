@@ -26,4 +26,17 @@ fun encodeSnapshot(s: SyncSnapshot): String = syncJson.encodeToString(SyncSnapsh
 private val historyList = kotlinx.serialization.builtins.ListSerializer(SHistory.serializer())
 fun encodeHistory(h: List<SHistory>): String = syncJson.encodeToString(historyList, h)
 fun decodeHistory(s: String): List<SHistory> = syncJson.decodeFromString(historyList, s)
-fun decodeSnapshot(s: String): SyncSnapshot = syncJson.decodeFromString(SyncSnapshot.serializer(), s)
+fun decodeSnapshot(s: String): SyncSnapshot {
+    val tree = syncJson.parseToJsonElement(s).let { it as? kotlinx.serialization.json.JsonObject }
+        ?: return syncJson.decodeFromString(SyncSnapshot.serializer(), s)
+    val decoded = syncJson.decodeFromJsonElement(SyncSnapshot.serializer(), tree)
+    val settingsKeys = (tree["backup"] as? kotlinx.serialization.json.JsonObject)
+        ?.get("settings")
+        ?.let { it as? kotlinx.serialization.json.JsonObject }
+        ?.keys
+    return if (settingsKeys != null) {
+        decoded.copy(backup = decoded.backup.copy(settings = decoded.backup.settings.copy(presentKeys = settingsKeys)))
+    } else {
+        decoded
+    }
+}

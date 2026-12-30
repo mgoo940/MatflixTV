@@ -196,6 +196,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     private val onlineSubsKey = stringPreferencesKey("online_subs_key")
     private val tmdbOn = booleanPreferencesKey("tmdb_on")
     private val tmdbKey = stringPreferencesKey("tmdb_key")
+    private val introDbEnabled = booleanPreferencesKey("intro_db_enabled")
 
     val settings: Flow<AppSettings> = prefs.data.map { it.toSettings() }.distinctUntilChanged()
 
@@ -448,6 +449,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             onlineSubsKey = com.matflixtv.app.data.security.Secrets.decrypt(this[onlineSubsKey]) ?: "",
             tmdbOn = this[tmdbOn] ?: d.tmdbOn,
             tmdbKey = com.matflixtv.app.data.security.Secrets.decrypt(this[tmdbKey]) ?: "",
+            introDbEnabled = this[introDbEnabled] ?: d.introDbEnabled,
         ).clamped()
     }
 
@@ -606,6 +608,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         if (com.matflixtv.app.data.security.Secrets.decrypt(this[tmdbKey]).orEmpty() != s.tmdbKey) {
             this[tmdbKey] = com.matflixtv.app.data.security.Secrets.encrypt(s.tmdbKey).orEmpty()
         }
+        this[introDbEnabled] = s.introDbEnabled
     }
 
     companion object {

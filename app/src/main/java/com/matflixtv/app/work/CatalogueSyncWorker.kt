@@ -3,6 +3,7 @@ package com.matflixtv.app.work
 import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -15,8 +16,10 @@ import com.matflixtv.app.IptvApp
 import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.repo.xtreamAccountKey
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -64,10 +67,12 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
      * Promotes to foreground only after confirming sync work is due.
      * On Android 12+ background starts or restricted states, FGS promotion may be rejected by the OS;
      * we log and continue gracefully as a normal worker without crashing or swallowing cancellation.
+     * Returns true when the worker was promoted to foreground.
      */
-    private suspend fun promoteToForegroundSafely() {
-        try {
+    private suspend fun promoteToForegroundSafely(): Boolean {
+        return try {
             setForeground(getForegroundInfo())
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -77,6 +82,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             } else {
                 Log.w(TAG, "Foreground promotion failed for catalogue sync: ${e::class.simpleName}")
             }
+            false
         }
     }
 
@@ -114,67 +120,78 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             return Result.success()
         }
 
+        // Space back-to-back foreground catalogue jobs so WorkManager's previous SystemForegroundService
+        // has finished tearing down before we request a new foreground promotion (avoids FGS start races).
+        // Zero delay on cold first launch (lastForegroundEndedAtMs == 0).
+        awaitForegroundCooldownIfNeeded()
+
         // #196: promote to foreground only when real sync work is about to run, so long catalogues aren't cut off at 10 min.
-        promoteToForegroundSafely()
+        val promotedToForeground = promoteToForegroundSafely()
 
         var failed = false
         var iptvSynced = false
-        for (candidate in due) {
-            val p = candidate.provider
-            if (c.providerRepository.isSyncing(p.id)) {
-                Log.i(TAG, "Skipping background sync for provider ${p.id}: sync already in progress")
-                continue
-            }
-            val isStremio = p.type == com.matflixtv.app.data.db.ProviderType.STREMIO
-            if (isStremio && c.stremioSession.isInvalidated(p.id, p.password.orEmpty())) {
-                Log.i(TAG, "Skipping background sync for Stremio provider ${p.id}: session expired")
-                continue
-            }
-            val sessionHandle = if (isStremio) {
-                c.stremioSession.captureSession(p.id, p.password.orEmpty())
-            } else {
-                null
-            }
-            try {
-                val res = if (candidate.forceOnLaunch) {
-                    c.providerRepository.syncNow(p.id)
+        try {
+            for (candidate in due) {
+                val p = candidate.provider
+                if (c.providerRepository.isSyncing(p.id)) {
+                    Log.i(TAG, "Skipping background sync for provider ${p.id}: sync already in progress")
+                    continue
+                }
+                val isStremio = p.type == com.matflixtv.app.data.db.ProviderType.STREMIO
+                if (isStremio && c.stremioSession.isInvalidated(p.id, p.password.orEmpty())) {
+                    Log.i(TAG, "Skipping background sync for Stremio provider ${p.id}: session expired")
+                    continue
+                }
+                val sessionHandle = if (isStremio) {
+                    c.stremioSession.captureSession(p.id, p.password.orEmpty())
                 } else {
-                    c.providerRepository.syncIfStale(p.id, candidate.maxAge)
+                    null
                 }
-                if (res != null && !p.type.mediaServer) {
-                    c.epgMatcher.rematch(p.id)
-                    iptvSynced = true
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                if (isStremio) {
-                    val outcome = handleBackgroundStremioSyncError(
-                        provider = p,
-                        error = e,
-                        sessionManager = c.stremioSession,
-                        fallbackAllowed = s.allowStremioAddonFallback,
-                        expectedGeneration = sessionHandle?.generation,
-                        confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
-                    )
-                    when (outcome) {
-                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED ->
-                            Log.w(TAG, "Catalogue sync halted for Stremio provider ${p.id}: session confirmed expired")
-                        com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ->
-                            Log.i(TAG, "Catalogue sync error ignored for Stremio provider ${p.id}: superseded session")
-                        else -> {
-                            failed = true
-                            Log.w(TAG, "Catalogue sync failed for Stremio provider ${p.id} outcome=$outcome error=${e::class.simpleName}")
-                        }
+                try {
+                    val res = if (candidate.forceOnLaunch) {
+                        c.providerRepository.syncNow(p.id)
+                    } else {
+                        c.providerRepository.syncIfStale(p.id, candidate.maxAge)
                     }
-                } else {
-                    failed = true
-                    Log.w(TAG, "Catalogue sync failed for provider ${p.id} error=${e::class.simpleName}")
+                    if (res != null && !p.type.mediaServer) {
+                        c.epgMatcher.rematch(p.id)
+                        iptvSynced = true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (isStremio) {
+                        val outcome = handleBackgroundStremioSyncError(
+                            provider = p,
+                            error = e,
+                            sessionManager = c.stremioSession,
+                            fallbackAllowed = s.allowStremioAddonFallback,
+                            expectedGeneration = sessionHandle?.generation,
+                            confirmAuth = { key -> c.stremioAuth.userIdentity(key) },
+                        )
+                        when (outcome) {
+                            com.matflixtv.app.data.source.StremioAuthConfirmOutcome.CONFIRMED_EXPIRED ->
+                                Log.w(TAG, "Catalogue sync halted for Stremio provider ${p.id}: session confirmed expired")
+                            com.matflixtv.app.data.source.StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN ->
+                                Log.i(TAG, "Catalogue sync error ignored for Stremio provider ${p.id}: superseded session")
+                            else -> {
+                                failed = true
+                                Log.w(TAG, "Catalogue sync failed for Stremio provider ${p.id} outcome=$outcome error=${e::class.simpleName}")
+                            }
+                        }
+                    } else {
+                        failed = true
+                        Log.w(TAG, "Catalogue sync failed for provider ${p.id} error=${e::class.simpleName}")
+                    }
                 }
             }
-        }
-        if (iptvSynced && c.settings.settings.first().epgUpdateOnPlaylistChange) {
-            EpgRefreshWorker.runNow(applicationContext, automatic = true)
+            if (iptvSynced && c.settings.settings.first().epgUpdateOnPlaylistChange) {
+                EpgRefreshWorker.runNow(applicationContext, automatic = true)
+            }
+        } finally {
+            if (promotedToForeground) {
+                markForegroundEnded()
+            }
         }
         return when {
             !failed -> Result.success()
@@ -195,9 +212,39 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
         private const val MAX_RETRIES = 2
         private const val CHANNEL = "playlist-update"
         private const val NOTIFICATION_ID = 2 // RecordingService uses 1
+        internal const val FOREGROUND_COOLDOWN_MS = 1_500L
         private val running = kotlinx.coroutines.sync.Mutex()
+        private val lastForegroundEndedAtMs = AtomicLong(0L)
 
         internal fun isBusy(): Boolean = running.isLocked
+
+        internal fun remainingForegroundCooldownMs(
+            nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+            cooldownMs: Long = FOREGROUND_COOLDOWN_MS,
+        ): Long {
+            val ended = lastForegroundEndedAtMs.get()
+            if (ended <= 0L) return 0L
+            val elapsed = (nowElapsedMs - ended).coerceAtLeast(0L)
+            return (cooldownMs - elapsed).coerceAtLeast(0L)
+        }
+
+        internal suspend fun awaitForegroundCooldownIfNeeded(
+            nowElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+            cooldownMs: Long = FOREGROUND_COOLDOWN_MS,
+            sleep: suspend (Long) -> Unit = { delay(it) },
+        ): Long {
+            val waitMs = remainingForegroundCooldownMs(nowElapsedMs(), cooldownMs)
+            if (waitMs > 0L) sleep(waitMs)
+            return waitMs
+        }
+
+        internal fun markForegroundEnded(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+            lastForegroundEndedAtMs.set(nowElapsedMs.coerceAtLeast(1L))
+        }
+
+        internal fun resetForegroundCooldownForTests() {
+            lastForegroundEndedAtMs.set(0L)
+        }
 
         internal fun shouldForceMediaServerSyncOnLaunch(
             isMediaServer: Boolean,

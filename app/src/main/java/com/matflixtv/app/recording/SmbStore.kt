@@ -127,7 +127,7 @@ class SmbStore(private val s: SmbSettings) : RecordingStore {
         val (server, share, path) = parseSmbLocation(location) ?: return
         connectShare(s, server, share).use {
             val ts = path.replace('/', '\\')
-            it.share.rm(ts)
+            if (it.share.fileExists(ts)) it.share.rm(ts)
             runCatching { if (it.share.fileExists(infoName(ts))) it.share.rm(infoName(ts)) }
         }
     }

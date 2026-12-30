@@ -734,4 +734,6 @@
     <string name="recovery_warning_body">Matflix TV detected an incomplete playlist maintenance record from a previous update. Your existing playlists and saved settings have been preserved safely.\n\nAutomatic cleanup has been paused to protect your data. Please review Settings → Playlists or contact Matflix TV Support if you see duplicate playlists or missing items.\n\nYou can continue using Matflix TV normally.</string>
     <string name="recovery_warning_continue">Continue</string>
     <string name="recovery_warning_settings_summary">An incomplete playlist maintenance record could not be read. Automatic cleanup is paused to protect your playlists and settings. Contact Matflix TV Support or use Send Logs if you notice duplicate playlists.</string>
+    <string name="set_b_introdb">Skip Intro &amp; Recap (IntroDB)</string>
+    <string name="set_b_introdb_expl">Shows Skip Intro and Skip Recap buttons on TV episodes using IntroDB. Sends only the show\'s IMDb ID, season and episode number to api.introdb.app</string>
 </resources>

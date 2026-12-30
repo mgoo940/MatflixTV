@@ -283,72 +283,240 @@ data class BSettings(
     val lastChannelOnStartMode: String? = null,
     val posterSource: String? = null,
     val liveRewindSource: String? = null,
+    // Matflix-specific settings preserved across backups and LAN sync:
+    val allowStremioAddonFallback: Boolean = DEFAULTS.allowStremioAddonFallback,
+    val autoLinkCatchUp: Boolean = DEFAULTS.autoLinkCatchUp,
+    val nextEpisodeThresholdSec: Int = DEFAULTS.nextEpisodeThresholdSec,
+    val timeshiftMinutes: Int = DEFAULTS.timeshiftMinutes,
+    val audioDelayMs: Int = DEFAULTS.audioDelayMs,
+    val channelAudioDelays: String = DEFAULTS.channelAudioDelays,
+    val bufferSeconds: Int = DEFAULTS.bufferSeconds,
+    val tmdbOn: Boolean = DEFAULTS.tmdbOn,
+    val introDbEnabled: Boolean = DEFAULTS.introDbEnabled,
+    /**
+     * Exact JSON keys present inside the "settings" object when decoded via [decodeBackup] or [decodeSnapshot].
+     * Null for in-memory [BSettings] instances (all fields treated as explicitly provided).
+     * Allows older backups/sync payloads that omit newer Matflix fields to preserve the current device's values
+     * without ever confusing an absent field with an explicitly stored false/0/empty/default value.
+     */
+    @kotlinx.serialization.Transient
+    val presentKeys: Set<String>? = null,
 ) {
-    fun toAppSettings(lastLiveChannelId: Long?): AppSettings {
+    /** Compatibility overload for callers without an existing [AppSettings] snapshot. */
+    fun toAppSettings(lastLiveChannelId: Long?): AppSettings =
+        toAppSettings(AppSettings(lastLiveChannelId = lastLiveChannelId))
+
+    /**
+     * Applies only keys present in [presentKeys] (or all keys when [presentKeys] is null) onto [current],
+     * preserving existing device settings for any fields absent from older backup/sync JSON while always
+     * applying explicitly present values (including false, 0, empty strings/lists, or defaults).
+     */
+    fun toAppSettings(current: AppSettings): AppSettings {
         val d = AppSettings()
-        return AppSettings(
-            theme = themeIdOf(theme),
-            themeColour = ThemeColour.entries.find { it.name == themeColour } ?: d.themeColour,
-            autoplayOnScroll = autoplayOnScroll,
-            audioDecoder = AudioDecoder.entries.find { it.name == audioDecoder } ?: d.audioDecoder,
-            lastChannelOnStart = com.matflixtv.app.data.settings.LastChannelOnStart.entries.find { it.name == lastChannelOnStartMode }
-                ?: lastChannelOnStart?.let { if (it) com.matflixtv.app.data.settings.LastChannelOnStart.FULL_SCREEN else com.matflixtv.app.data.settings.LastChannelOnStart.OFF }
-                ?: d.lastChannelOnStart,
-            confirmExit = confirmExit,
-            zapLeftRight = zapLeftRight, dpadKeys = dpadKeys, remoteButtons = remoteButtons, numberKeysForChannels = numberKeysForChannels, backToFullScreen = backToFullScreen, backToCategories = backToCategories, showChannelNumbers = showChannelNumbers, clock24h = clock24h,
-            playerClock = PlayerClock.entries.find { it.name == playerClockMode } ?: if (playerClock) PlayerClock.ALL else PlayerClock.OFF,
-            showDate = showDate, themeLooks = themeLooks, guidesOff = guidesOff.toSet(), topMenuOrder = topMenuOrder, topMenuNames = topMenuNames, topMenuHidden = topMenuHidden.toSet(),
-            topMenuStyle = com.matflixtv.app.data.settings.TopMenuStyle.entries.find { it.name == topMenuStyle } ?: d.topMenuStyle,
-            topMenuDim = com.matflixtv.app.data.settings.TopMenuDim.entries.find { it.name == topMenuDim } ?: d.topMenuDim, topMenuOpenOnHighlight = topMenuOpenOnHighlight, homeHidden = homeHidden.toSet(), homeOn = homeOn, homeOrder = homeOrder, logoCountries = logoCountries?.toSet(), liveSubtitlesOn = liveSubtitlesOn, showRecent = showRecent, showOverlayRecents = showOverlayRecents, showLiveBadge = showLiveBadge, showCatchUpCategory = showCatchUpCategory, showNavHints = showNavHints, showCategoryCounts = showCategoryCounts, railHoldJump = railHoldJump, railHoldSides = railHoldSides, genreGroups = genreGroups, autoGuide = autoGuide, autoGuideCountry = autoGuideCountry, onlineSubs = onlineSubs, globalGroups = globalGroups, favouritesPerPlaylist = favouritesPerPlaylist, customColours = customColours, railOtherPlaylists = railOtherPlaylists, autoHideMenu = autoHideMenu, railOpenOnFocus = railOpenOnFocus, dateFormat = dateFormat?.let { n -> DateFormat.entries.find { it.name == n } } ?: if (dateMonthFirst) DateFormat.MD else DateFormat.DM, clock12Colon = clock12Colon, categoriesAz = categoriesAz, channelWidth = com.matflixtv.app.data.settings.ChannelWidth.entries.find { it.name == channelWidth } ?: if (wideGuideNames) com.matflixtv.app.data.settings.ChannelWidth.XLARGE else d.channelWidth, markPlaying = markPlaying, playlistInPlayer = playlistInPlayer, playlistInGuide = playlistInGuide, railDocked = railDocked, multiPip = multiPip, multiFrame = multiFrame, autoplayNext = autoplayNext, externalPlayer = externalPlayer,
-            videoAspect = com.matflixtv.app.data.settings.VideoAspect.entries.find { it.name == videoAspect } ?: com.matflixtv.app.data.settings.VideoAspect.AUTO,
-            vodTwoRows = vodTwoRows,
-            logoSize = com.matflixtv.app.data.settings.LogoSize.entries.find { it.name == logoSize } ?: com.matflixtv.app.data.settings.LogoSize.MEDIUM,
-            titleSize = com.matflixtv.app.data.settings.TitleSize.entries.find { it.name == titleSize } ?: com.matflixtv.app.data.settings.TitleSize.LARGE,
-            vodTitleSize = com.matflixtv.app.data.settings.TitleSize.entries.find { it.name == vodTitleSize } ?: com.matflixtv.app.data.settings.TitleSize.LARGE,
-            epgTextSize = com.matflixtv.app.data.settings.EpgTextSize.entries.find { it.name == epgTextSize } ?: com.matflixtv.app.data.settings.EpgTextSize.MEDIUM,
-            guideDisplay = com.matflixtv.app.data.settings.GuideChannelDisplay.entries.find { it.name == guideDisplay } ?: if (guideLogos) com.matflixtv.app.data.settings.GuideChannelDisplay.LOGO else d.guideDisplay,
-            posterSource = com.matflixtv.app.data.settings.PosterSource.entries.find { it.name == posterSource } ?: d.posterSource,
-            vodSort = com.matflixtv.app.data.settings.VodSort.entries.find { it.name == vodSort } ?: com.matflixtv.app.data.settings.VodSort.PLAYLIST,
-            parentalOn = parentalOn && parentalPin != null, parentalPin = parentalPin, parentalWord = parentalWord,
-            ageLimit = com.matflixtv.app.data.parental.AgeLimit.entries.find { it.name == ageLimit } ?: com.matflixtv.app.data.parental.AgeLimit.A12,
-            unlockFor = com.matflixtv.app.data.parental.UnlockFor.entries.find { it.name == unlockFor } ?: com.matflixtv.app.data.parental.UnlockFor.APP,
-            lockUnrated = lockUnrated, lockSettings = lockSettings,
-            catchUpOn = catchUpOn, holdBackOther = holdBackOther, holdBackToPlaying = holdBackToPlaying, guideTimeoutMin = guideTimeoutMin, descScrollSec = descScrollSec, favouritesSortBy = favouritesSortBy?.let { n -> com.matflixtv.app.data.db.SortBy.entries.find { it.name == n } },
-            headerSize = HeaderSize.entries.find { it.name == headerSize } ?: d.headerSize, previewFade = previewFade, themeDark = themeDark,
-            removeNameSymbols = removeNameSymbols, capitaliseNames = capitaliseNames, mergeChannels = mergeChannels, mergeAcross = mergeAcross,
-            mergeBy = com.matflixtv.app.data.settings.MergeBy.entries.find { it.name == mergeBy } ?: d.mergeBy,
-            startOnBoot = startOnBoot,
-            epgUpdateIntervalHours = epgUpdateIntervalHours,
-            epgUpdateOnStart = epgUpdateOnStart,
-            updateSpeed = com.matflixtv.app.data.settings.UpdateSpeed.entries.find { it.name == updateSpeed } ?: d.updateSpeed,
-            leftHoldCatchUp = leftHoldCatchUp, wrapChannelList = wrapChannelList, reminderSwitch = reminderSwitch,
-            epgUpdateOnPlaylistChange = epgUpdateOnPlaylistChange,
-            epgDaysToKeep = epgDaysToKeep,
-            epgPastDays = epgPastDays,
-            lastLiveChannelId = lastLiveChannelId,
-            matchTvLanguage = matchTvLanguage,
-            logoOrder = logoOrder.mapNotNull { n -> LogoKind.entries.find { it.name == n } }.distinct().ifEmpty { d.logoOrder },
-            guideOrder = guideKinds?.let(::guideKindsOf)?.ifEmpty { null }
-                ?: guideKindsOf(guideOrder).ifEmpty { null }?.let(::withUserGuides) ?: d.guideOrder,
-            borrowSiblingGuide = borrowSiblingGuide,
-            hideHeaderChannels = hideHeaderChannels,
-            showDateTime = showDateTime,
-            showPing = showPing,
-            guideRows = guideRows,
-            multiLineGuide = multiLineGuide,
-            subtitlesOn = subtitlesOn,
-            subtitleLanguage = subtitleLanguage,
-            recordingOn = recordingOn, recordButtons = recordButtons,
-            recordTo = com.matflixtv.app.recording.RecStorage.entries.find { it.name == recordTo } ?: d.recordTo,
-            shiftTo = com.matflixtv.app.recording.RecStorage.entries.find { it.name == shiftTo } ?: d.shiftTo,
-            liveRewindSource = com.matflixtv.app.data.settings.LiveRewindSource.entries.find { it.name == liveRewindSource } ?: d.liveRewindSource,
-            startEarlyMin = startEarlyMin,
-            endLateMin = endLateMin,
-            keepAwake = keepAwake,
-            smbServer = smbServer, smbShare = smbShare, smbFolder = smbFolder, smbUser = smbUser,
-            playlistUpdateHours = playlistUpdateHours, serverUpdateHours = serverUpdateHours ?: playlistUpdateHours, mediaServerUpdateOnStart = mediaServerUpdateOnStart,
-            sportsTab = sportsTab, vodTabs = vodTabs, vodAllOneList = vodAllOneList, vodRecentlyAdded = vodRecentlyAdded, removeVodTitlePrefixes = removeVodTitlePrefixes, mergeIptvStremioSearch = mergeIptvStremioSearch, vodTrending = vodTrending, vodAutoLibrary = vodAutoLibrary, vodAutoLibraryAll = vodAutoLibraryAll, spoilerFree = spoilerFree, okFullScreen = okFullScreen, sportsReminders = sportsReminders, matchFrameRate = matchFrameRate, skipForwardS = skipForwardS, skipBackS = skipBackS, mediaKeysSkip = mediaKeysSkip, homeLive = homeLive, homeVod = homeVod, nameGuideAuto = nameGuideAuto, sports = sports.toSet(), sportsSport = sportsSport, sportsLeagues = sportsLeagues.toSet(),
-            sportsTeams = sportsTeams.toSet(), sportsPreviewFade = sportsPreviewFade, sportsTeamResults = sportsTeamResults, sportsFocusPreview = sportsFocusPreview,
+        fun has(vararg keys: String): Boolean = presentKeys == null || keys.any { it in presentKeys }
+        fun <T> pick(key: String, value: T, fallback: T): T = if (has(key)) value else fallback
+        return current.copy(
+            theme = if (has("theme")) themeIdOf(theme) else current.theme,
+            themeColour = if (has("themeColour")) ThemeColour.entries.find { it.name == themeColour } ?: d.themeColour else current.themeColour,
+            autoplayOnScroll = pick("autoplayOnScroll", autoplayOnScroll, current.autoplayOnScroll),
+            audioDecoder = if (has("audioDecoder")) AudioDecoder.entries.find { it.name == audioDecoder } ?: d.audioDecoder else current.audioDecoder,
+            lastChannelOnStart = when {
+                has("lastChannelOnStartMode") -> com.matflixtv.app.data.settings.LastChannelOnStart.entries.find { it.name == lastChannelOnStartMode }
+                    ?: lastChannelOnStart?.let { if (it) com.matflixtv.app.data.settings.LastChannelOnStart.FULL_SCREEN else com.matflixtv.app.data.settings.LastChannelOnStart.OFF }
+                    ?: current.lastChannelOnStart
+                has("lastChannelOnStart") -> lastChannelOnStart?.let {
+                    if (it) com.matflixtv.app.data.settings.LastChannelOnStart.FULL_SCREEN else com.matflixtv.app.data.settings.LastChannelOnStart.OFF
+                } ?: current.lastChannelOnStart
+                else -> current.lastChannelOnStart
+            },
+            confirmExit = pick("confirmExit", confirmExit, current.confirmExit),
+            zapLeftRight = pick("zapLeftRight", zapLeftRight, current.zapLeftRight),
+            dpadKeys = pick("dpadKeys", dpadKeys, current.dpadKeys),
+            remoteButtons = pick("remoteButtons", remoteButtons, current.remoteButtons),
+            numberKeysForChannels = pick("numberKeysForChannels", numberKeysForChannels, current.numberKeysForChannels),
+            backToFullScreen = pick("backToFullScreen", backToFullScreen, current.backToFullScreen),
+            backToCategories = pick("backToCategories", backToCategories, current.backToCategories),
+            showChannelNumbers = pick("showChannelNumbers", showChannelNumbers, current.showChannelNumbers),
+            clock24h = pick("clock24h", clock24h, current.clock24h),
+            playerClock = when {
+                has("playerClockMode") -> PlayerClock.entries.find { it.name == playerClockMode }
+                    ?: if (has("playerClock") && playerClock) PlayerClock.ALL else PlayerClock.OFF
+                has("playerClock") -> if (playerClock) PlayerClock.ALL else PlayerClock.OFF
+                else -> current.playerClock
+            },
+            showDate = pick("showDate", showDate, current.showDate),
+            themeLooks = pick("themeLooks", themeLooks, current.themeLooks),
+            guidesOff = if (has("guidesOff")) guidesOff.toSet() else current.guidesOff,
+            topMenuOrder = pick("topMenuOrder", topMenuOrder, current.topMenuOrder),
+            topMenuNames = pick("topMenuNames", topMenuNames, current.topMenuNames),
+            topMenuHidden = if (has("topMenuHidden")) topMenuHidden.toSet() else current.topMenuHidden,
+            topMenuStyle = if (has("topMenuStyle")) com.matflixtv.app.data.settings.TopMenuStyle.entries.find { it.name == topMenuStyle } ?: d.topMenuStyle else current.topMenuStyle,
+            topMenuDim = if (has("topMenuDim")) com.matflixtv.app.data.settings.TopMenuDim.entries.find { it.name == topMenuDim } ?: d.topMenuDim else current.topMenuDim,
+            topMenuOpenOnHighlight = pick("topMenuOpenOnHighlight", topMenuOpenOnHighlight, current.topMenuOpenOnHighlight),
+            homeHidden = if (has("homeHidden")) homeHidden.toSet() else current.homeHidden,
+            homeOn = pick("homeOn", homeOn, current.homeOn),
+            homeOrder = pick("homeOrder", homeOrder, current.homeOrder),
+            logoCountries = if (has("logoCountries")) logoCountries?.toSet() else current.logoCountries,
+            liveSubtitlesOn = pick("liveSubtitlesOn", liveSubtitlesOn, current.liveSubtitlesOn),
+            showRecent = pick("showRecent", showRecent, current.showRecent),
+            showOverlayRecents = pick("showOverlayRecents", showOverlayRecents, current.showOverlayRecents),
+            showLiveBadge = pick("showLiveBadge", showLiveBadge, current.showLiveBadge),
+            showCatchUpCategory = pick("showCatchUpCategory", showCatchUpCategory, current.showCatchUpCategory),
+            showNavHints = pick("showNavHints", showNavHints, current.showNavHints),
+            showCategoryCounts = pick("showCategoryCounts", showCategoryCounts, current.showCategoryCounts),
+            railHoldJump = pick("railHoldJump", railHoldJump, current.railHoldJump),
+            railHoldSides = pick("railHoldSides", railHoldSides, current.railHoldSides),
+            genreGroups = pick("genreGroups", genreGroups, current.genreGroups),
+            autoGuide = pick("autoGuide", autoGuide, current.autoGuide),
+            autoGuideCountry = pick("autoGuideCountry", autoGuideCountry, current.autoGuideCountry),
+            onlineSubs = pick("onlineSubs", onlineSubs, current.onlineSubs),
+            globalGroups = pick("globalGroups", globalGroups, current.globalGroups),
+            favouritesPerPlaylist = pick("favouritesPerPlaylist", favouritesPerPlaylist, current.favouritesPerPlaylist),
+            customColours = pick("customColours", customColours, current.customColours),
+            railOtherPlaylists = pick("railOtherPlaylists", railOtherPlaylists, current.railOtherPlaylists),
+            autoHideMenu = pick("autoHideMenu", autoHideMenu, current.autoHideMenu),
+            railOpenOnFocus = pick("railOpenOnFocus", railOpenOnFocus, current.railOpenOnFocus),
+            dateFormat = when {
+                has("dateFormat") -> dateFormat?.let { n -> DateFormat.entries.find { it.name == n } }
+                    ?: if (has("dateMonthFirst") && dateMonthFirst) DateFormat.MD else DateFormat.DM
+                has("dateMonthFirst") -> if (dateMonthFirst) DateFormat.MD else DateFormat.DM
+                else -> current.dateFormat
+            },
+            clock12Colon = pick("clock12Colon", clock12Colon, current.clock12Colon),
+            categoriesAz = pick("categoriesAz", categoriesAz, current.categoriesAz),
+            channelWidth = when {
+                has("channelWidth") -> com.matflixtv.app.data.settings.ChannelWidth.entries.find { it.name == channelWidth }
+                    ?: if (has("wideGuideNames") && wideGuideNames) com.matflixtv.app.data.settings.ChannelWidth.XLARGE else d.channelWidth
+                has("wideGuideNames") -> if (wideGuideNames) com.matflixtv.app.data.settings.ChannelWidth.XLARGE else d.channelWidth
+                else -> current.channelWidth
+            },
+            markPlaying = pick("markPlaying", markPlaying, current.markPlaying),
+            playlistInPlayer = pick("playlistInPlayer", playlistInPlayer, current.playlistInPlayer),
+            playlistInGuide = pick("playlistInGuide", playlistInGuide, current.playlistInGuide),
+            railDocked = pick("railDocked", railDocked, current.railDocked),
+            multiPip = pick("multiPip", multiPip, current.multiPip),
+            multiFrame = pick("multiFrame", multiFrame, current.multiFrame),
+            autoplayNext = pick("autoplayNext", autoplayNext, current.autoplayNext),
+            externalPlayer = pick("externalPlayer", externalPlayer, current.externalPlayer),
+            videoAspect = if (has("videoAspect")) com.matflixtv.app.data.settings.VideoAspect.entries.find { it.name == videoAspect } ?: com.matflixtv.app.data.settings.VideoAspect.AUTO else current.videoAspect,
+            vodTwoRows = pick("vodTwoRows", vodTwoRows, current.vodTwoRows),
+            logoSize = if (has("logoSize")) com.matflixtv.app.data.settings.LogoSize.entries.find { it.name == logoSize } ?: com.matflixtv.app.data.settings.LogoSize.MEDIUM else current.logoSize,
+            titleSize = if (has("titleSize")) com.matflixtv.app.data.settings.TitleSize.entries.find { it.name == titleSize } ?: com.matflixtv.app.data.settings.TitleSize.LARGE else current.titleSize,
+            vodTitleSize = if (has("vodTitleSize")) com.matflixtv.app.data.settings.TitleSize.entries.find { it.name == vodTitleSize } ?: com.matflixtv.app.data.settings.TitleSize.LARGE else current.vodTitleSize,
+            epgTextSize = if (has("epgTextSize")) com.matflixtv.app.data.settings.EpgTextSize.entries.find { it.name == epgTextSize } ?: com.matflixtv.app.data.settings.EpgTextSize.MEDIUM else current.epgTextSize,
+            guideDisplay = when {
+                has("guideDisplay") -> com.matflixtv.app.data.settings.GuideChannelDisplay.entries.find { it.name == guideDisplay }
+                    ?: if (has("guideLogos") && guideLogos) com.matflixtv.app.data.settings.GuideChannelDisplay.LOGO else d.guideDisplay
+                has("guideLogos") -> if (guideLogos) com.matflixtv.app.data.settings.GuideChannelDisplay.LOGO else d.guideDisplay
+                else -> current.guideDisplay
+            },
+            posterSource = if (has("posterSource")) com.matflixtv.app.data.settings.PosterSource.entries.find { it.name == posterSource } ?: current.posterSource else current.posterSource,
+            vodSort = if (has("vodSort")) com.matflixtv.app.data.settings.VodSort.entries.find { it.name == vodSort } ?: com.matflixtv.app.data.settings.VodSort.PLAYLIST else current.vodSort,
+            parentalOn = if (has("parentalOn", "parentalPin")) {
+                val resolvedPin = if (has("parentalPin")) parentalPin else current.parentalPin
+                (if (has("parentalOn")) parentalOn else current.parentalOn) && resolvedPin != null
+            } else current.parentalOn,
+            parentalPin = pick("parentalPin", parentalPin, current.parentalPin),
+            parentalWord = pick("parentalWord", parentalWord, current.parentalWord),
+            ageLimit = if (has("ageLimit")) com.matflixtv.app.data.parental.AgeLimit.entries.find { it.name == ageLimit } ?: com.matflixtv.app.data.parental.AgeLimit.A12 else current.ageLimit,
+            unlockFor = if (has("unlockFor")) com.matflixtv.app.data.parental.UnlockFor.entries.find { it.name == unlockFor } ?: com.matflixtv.app.data.parental.UnlockFor.APP else current.unlockFor,
+            lockUnrated = pick("lockUnrated", lockUnrated, current.lockUnrated),
+            lockSettings = pick("lockSettings", lockSettings, current.lockSettings),
+            catchUpOn = pick("catchUpOn", catchUpOn, current.catchUpOn),
+            holdBackOther = pick("holdBackOther", holdBackOther, current.holdBackOther),
+            holdBackToPlaying = pick("holdBackToPlaying", holdBackToPlaying, current.holdBackToPlaying),
+            guideTimeoutMin = pick("guideTimeoutMin", guideTimeoutMin, current.guideTimeoutMin),
+            descScrollSec = pick("descScrollSec", descScrollSec, current.descScrollSec),
+            favouritesSortBy = if (has("favouritesSortBy")) favouritesSortBy?.let { n -> com.matflixtv.app.data.db.SortBy.entries.find { it.name == n } } else current.favouritesSortBy,
+            headerSize = if (has("headerSize")) HeaderSize.entries.find { it.name == headerSize } ?: d.headerSize else current.headerSize,
+            previewFade = pick("previewFade", previewFade, current.previewFade),
+            themeDark = pick("themeDark", themeDark, current.themeDark),
+            removeNameSymbols = pick("removeNameSymbols", removeNameSymbols, current.removeNameSymbols),
+            capitaliseNames = pick("capitaliseNames", capitaliseNames, current.capitaliseNames),
+            mergeChannels = pick("mergeChannels", mergeChannels, current.mergeChannels),
+            mergeAcross = pick("mergeAcross", mergeAcross, current.mergeAcross),
+            mergeBy = if (has("mergeBy")) com.matflixtv.app.data.settings.MergeBy.entries.find { it.name == mergeBy } ?: d.mergeBy else current.mergeBy,
+            startOnBoot = pick("startOnBoot", startOnBoot, current.startOnBoot),
+            epgUpdateIntervalHours = pick("epgUpdateIntervalHours", epgUpdateIntervalHours, current.epgUpdateIntervalHours),
+            epgUpdateOnStart = pick("epgUpdateOnStart", epgUpdateOnStart, current.epgUpdateOnStart),
+            updateSpeed = if (has("updateSpeed")) com.matflixtv.app.data.settings.UpdateSpeed.entries.find { it.name == updateSpeed } ?: d.updateSpeed else current.updateSpeed,
+            leftHoldCatchUp = pick("leftHoldCatchUp", leftHoldCatchUp, current.leftHoldCatchUp),
+            wrapChannelList = pick("wrapChannelList", wrapChannelList, current.wrapChannelList),
+            reminderSwitch = pick("reminderSwitch", reminderSwitch, current.reminderSwitch),
+            epgUpdateOnPlaylistChange = pick("epgUpdateOnPlaylistChange", epgUpdateOnPlaylistChange, current.epgUpdateOnPlaylistChange),
+            epgDaysToKeep = pick("epgDaysToKeep", epgDaysToKeep, current.epgDaysToKeep),
+            epgPastDays = pick("epgPastDays", epgPastDays, current.epgPastDays),
+            matchTvLanguage = pick("matchTvLanguage", matchTvLanguage, current.matchTvLanguage),
+            logoOrder = if (has("logoOrder")) logoOrder.mapNotNull { n -> LogoKind.entries.find { it.name == n } }.distinct().ifEmpty { d.logoOrder } else current.logoOrder,
+            guideOrder = when {
+                has("guideKinds") -> guideKinds?.let(::guideKindsOf)?.ifEmpty { null }
+                    ?: if (has("guideOrder")) guideKindsOf(guideOrder).ifEmpty { null }?.let(::withUserGuides) ?: d.guideOrder else current.guideOrder
+                has("guideOrder") -> guideKindsOf(guideOrder).ifEmpty { null }?.let(::withUserGuides) ?: d.guideOrder
+                else -> current.guideOrder
+            },
+            borrowSiblingGuide = pick("borrowSiblingGuide", borrowSiblingGuide, current.borrowSiblingGuide),
+            hideHeaderChannels = pick("hideHeaderChannels", hideHeaderChannels, current.hideHeaderChannels),
+            showDateTime = pick("showDateTime", showDateTime, current.showDateTime),
+            showPing = pick("showPing", showPing, current.showPing),
+            guideRows = pick("guideRows", guideRows, current.guideRows),
+            multiLineGuide = pick("multiLineGuide", multiLineGuide, current.multiLineGuide),
+            subtitlesOn = pick("subtitlesOn", subtitlesOn, current.subtitlesOn),
+            subtitleLanguage = pick("subtitleLanguage", subtitleLanguage, current.subtitleLanguage),
+            recordingOn = pick("recordingOn", recordingOn, current.recordingOn),
+            recordButtons = pick("recordButtons", recordButtons, current.recordButtons),
+            recordTo = if (has("recordTo")) com.matflixtv.app.recording.RecStorage.entries.find { it.name == recordTo } ?: d.recordTo else current.recordTo,
+            shiftTo = if (has("shiftTo")) com.matflixtv.app.recording.RecStorage.entries.find { it.name == shiftTo } ?: d.shiftTo else current.shiftTo,
+            liveRewindSource = if (has("liveRewindSource")) com.matflixtv.app.data.settings.LiveRewindSource.entries.find { it.name == liveRewindSource } ?: current.liveRewindSource else current.liveRewindSource,
+            startEarlyMin = pick("startEarlyMin", startEarlyMin, current.startEarlyMin),
+            endLateMin = pick("endLateMin", endLateMin, current.endLateMin),
+            keepAwake = pick("keepAwake", keepAwake, current.keepAwake),
+            smbServer = pick("smbServer", smbServer, current.smbServer),
+            smbShare = pick("smbShare", smbShare, current.smbShare),
+            smbFolder = pick("smbFolder", smbFolder, current.smbFolder),
+            smbUser = pick("smbUser", smbUser, current.smbUser),
+            playlistUpdateHours = pick("playlistUpdateHours", playlistUpdateHours, current.playlistUpdateHours),
+            serverUpdateHours = when {
+                has("serverUpdateHours") -> serverUpdateHours ?: if (has("playlistUpdateHours")) playlistUpdateHours else current.serverUpdateHours
+                has("playlistUpdateHours") -> playlistUpdateHours
+                else -> current.serverUpdateHours
+            },
+            mediaServerUpdateOnStart = pick("mediaServerUpdateOnStart", mediaServerUpdateOnStart, current.mediaServerUpdateOnStart),
+            sportsTab = pick("sportsTab", sportsTab, current.sportsTab),
+            vodTabs = pick("vodTabs", vodTabs, current.vodTabs),
+            vodAllOneList = pick("vodAllOneList", vodAllOneList, current.vodAllOneList),
+            vodRecentlyAdded = pick("vodRecentlyAdded", vodRecentlyAdded, current.vodRecentlyAdded),
+            removeVodTitlePrefixes = pick("removeVodTitlePrefixes", removeVodTitlePrefixes, current.removeVodTitlePrefixes),
+            mergeIptvStremioSearch = pick("mergeIptvStremioSearch", mergeIptvStremioSearch, current.mergeIptvStremioSearch),
+            vodTrending = pick("vodTrending", vodTrending, current.vodTrending),
+            vodAutoLibrary = pick("vodAutoLibrary", vodAutoLibrary, current.vodAutoLibrary),
+            vodAutoLibraryAll = pick("vodAutoLibraryAll", vodAutoLibraryAll, current.vodAutoLibraryAll),
+            spoilerFree = pick("spoilerFree", spoilerFree, current.spoilerFree),
+            okFullScreen = pick("okFullScreen", okFullScreen, current.okFullScreen),
+            sportsReminders = pick("sportsReminders", sportsReminders, current.sportsReminders),
+            matchFrameRate = pick("matchFrameRate", matchFrameRate, current.matchFrameRate),
+            skipForwardS = pick("skipForwardS", skipForwardS, current.skipForwardS),
+            skipBackS = pick("skipBackS", skipBackS, current.skipBackS),
+            mediaKeysSkip = pick("mediaKeysSkip", mediaKeysSkip, current.mediaKeysSkip),
+            homeLive = pick("homeLive", homeLive, current.homeLive),
+            homeVod = pick("homeVod", homeVod, current.homeVod),
+            nameGuideAuto = pick("nameGuideAuto", nameGuideAuto, current.nameGuideAuto),
+            sports = if (has("sports")) sports.toSet() else current.sports,
+            sportsSport = pick("sportsSport", sportsSport, current.sportsSport),
+            sportsLeagues = if (has("sportsLeagues")) sportsLeagues.toSet() else current.sportsLeagues,
+            sportsTeams = if (has("sportsTeams")) sportsTeams.toSet() else current.sportsTeams,
+            sportsPreviewFade = pick("sportsPreviewFade", sportsPreviewFade, current.sportsPreviewFade),
+            sportsTeamResults = pick("sportsTeamResults", sportsTeamResults, current.sportsTeamResults),
+            sportsFocusPreview = pick("sportsFocusPreview", sportsFocusPreview, current.sportsFocusPreview),
+            // Matflix-specific settings: preserve current values when absent from older backups/sync payloads.
+            allowStremioAddonFallback = pick("allowStremioAddonFallback", allowStremioAddonFallback, current.allowStremioAddonFallback),
+            autoLinkCatchUp = pick("autoLinkCatchUp", autoLinkCatchUp, current.autoLinkCatchUp),
+            nextEpisodeThresholdSec = pick("nextEpisodeThresholdSec", nextEpisodeThresholdSec, current.nextEpisodeThresholdSec),
+            timeshiftMinutes = pick("timeshiftMinutes", timeshiftMinutes, current.timeshiftMinutes),
+            audioDelayMs = pick("audioDelayMs", audioDelayMs, current.audioDelayMs),
+            channelAudioDelays = pick("channelAudioDelays", channelAudioDelays, current.channelAudioDelays),
+            bufferSeconds = pick("bufferSeconds", bufferSeconds, current.bufferSeconds),
+            tmdbOn = pick("tmdbOn", tmdbOn, current.tmdbOn),
+            introDbEnabled = pick("introDbEnabled", introDbEnabled, current.introDbEnabled),
         ).clamped()
     }
 
@@ -369,6 +537,15 @@ data class BSettings(
             sportsTeams = s.sportsTeams.toList(), sportsPreviewFade = s.sportsPreviewFade, sportsTeamResults = s.sportsTeamResults, sportsFocusPreview = s.sportsFocusPreview,
             lastChannelOnStartMode = s.lastChannelOnStart.name, posterSource = s.posterSource.name,
             liveRewindSource = s.liveRewindSource.name,
+            allowStremioAddonFallback = s.allowStremioAddonFallback,
+            autoLinkCatchUp = s.autoLinkCatchUp,
+            nextEpisodeThresholdSec = s.nextEpisodeThresholdSec,
+            timeshiftMinutes = s.timeshiftMinutes,
+            audioDelayMs = s.audioDelayMs,
+            channelAudioDelays = s.channelAudioDelays,
+            bufferSeconds = s.bufferSeconds,
+            tmdbOn = s.tmdbOn,
+            introDbEnabled = s.introDbEnabled,
         )
     }
 }
@@ -390,12 +567,18 @@ fun decodeBackup(s: String): Backup {
     }
     val version = (tree["version"] as? JsonPrimitive)?.intOrNull ?: throw BackupException("Not a readable backup file", R.string.set_b_backup_unreadable)
     if (version > BACKUP_VERSION) throw BackupException("This backup was made by a newer version of the app", R.string.set_b_backup_newer)
-    return try {
+    val decoded = try {
         backupJson.decodeFromJsonElement(Backup.serializer(), tree)
     } catch (e: SerializationException) {
         throw BackupException("Not a readable backup file", R.string.set_b_backup_unreadable)
     } catch (e: IllegalArgumentException) {
         throw BackupException("Not a readable backup file", R.string.set_b_backup_unreadable)
+    }
+    val settingsKeys = (tree["settings"] as? kotlinx.serialization.json.JsonObject)?.keys
+    return if (settingsKeys != null) {
+        decoded.copy(settings = decoded.settings.copy(presentKeys = settingsKeys))
+    } else {
+        decoded
     }
 }
 

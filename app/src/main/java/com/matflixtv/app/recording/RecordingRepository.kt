@@ -47,6 +47,8 @@ class RecordingRepository(
     val prompt = MutableStateFlow<Prompt?>(null)
     /** Recordings the service is running now, by id (set by the service). */
     val running = MutableStateFlow<Map<Long, RecordingEntity>>(emptyMap())
+    /** In-flight start guard preventing duplicate alarms or triggers from starting two writers for the same recording. */
+    private val inFlightStarts = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     /** Active local recording IDs cancelled because their channel was detected as 4K at runtime. */
     private val stoppedFor4k = java.util.Collections.synchronizedSet(HashSet<Long>())
     /** "Keep recording" was picked: further plays are refused with a notice, not asked again, until recordings end. */
@@ -190,14 +192,39 @@ class RecordingRepository(
         try { server?.stop(r) } catch (e: ServerRecordError) { prompt.value = Prompt.Notice(r.title, res = e.resId) }
     }
 
-    /** A finished one: its file (via [deleteFile]) and row. Running ones are stopped first by the UI (Stop recording). */
-    suspend fun delete(id: Long, deleteFile: suspend (RecordingEntity) -> Unit) {
-        val r = dao.get(id) ?: return
-        if (r.serverId != null) { removeOnServer(r); return } // its location is the server's, not a file here
-        if (r.status == RecStatus.SCHEDULED) return cancel(id)
-        if (r.location != null) runCatching { deleteFile(r) }
+    /**
+     * Deletes a finished/failed/stopped recording from storage (via [deleteFile]) and then from the database.
+     * On storage failure, reports a clear error and keeps the DB row intact. On success, writes a persistent
+     * tombstone so rescans (SMB / Dispatcharr) never resurrect the deleted item.
+     */
+    suspend fun delete(id: Long, deleteFile: suspend (RecordingEntity) -> Unit): Boolean {
+        val r = dao.get(id) ?: return false
+        if (r.serverId != null) return removeOnServer(r) // its location is the server's, not a file here
+        if (r.status == RecStatus.SCHEDULED) { cancel(id); return true }
+        if (r.location != null) {
+            try {
+                deleteFile(r)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "storage error"
+                prompt.value = Prompt.Notice("Couldn't delete ${r.title}: $msg", res = R.string.vod_rec_delete_failed, args = listOf(r.title, msg))
+                return false
+            }
+        }
+        recordingDeletionKey(r)?.let { key ->
+            db.deletedRecordingDao().upsert(
+                com.matflixtv.app.data.db.DeletedRecordingEntity(
+                    fileKey = key,
+                    title = r.title,
+                    channelId = r.channelId,
+                    deletedAt = now(),
+                ),
+            )
+        }
         remember(r)
         dao.delete(id)
+        return true
     }
 
     suspend fun setPosition(id: Long, ms: Long) = dao.setPosition(id, ms)
@@ -238,32 +265,37 @@ class RecordingRepository(
 
     /** A scheduled start: record, skip or fail, by the answer at the warning and the connection limit. */
     suspend fun onStart(id: Long) {
-        if (id in running.value) return // the alarm and the app's start-up re-arm can both start it
-        val r = dao.get(id)?.takeIf { it.status == RecStatus.SCHEDULED && it.serverId == null } ?: return
-        if ((prompt.value as? Prompt.StartsSoon)?.id == id) prompt.value = null
-        fun end(status: RecStatus, reason: String) = scope.launch { dao.update(r.copy(status = status, statusReason = reason)) }
-        if (r.skipAsked) { dao.update(r.copy(status = RecStatus.SKIPPED, statusReason = "Skipped — you were watching")); return }
-        val ch = r.channelId?.let { db.channelDao().get(it) }
-        if (ch == null) {
-            dao.update(r.copy(status = RecStatus.FAILED, statusReason = "Channel no longer in the playlist")); return
+        if (!inFlightStarts.add(id)) return // deduplicate concurrent alarm/re-arm triggers
+        try {
+            if (id in running.value) return // the alarm and the app's start-up re-arm can both start it
+            val r = dao.get(id)?.takeIf { it.status == RecStatus.SCHEDULED && it.serverId == null } ?: return
+            if ((prompt.value as? Prompt.StartsSoon)?.id == id) prompt.value = null
+            if (r.skipAsked) { dao.update(r.copy(status = RecStatus.SKIPPED, statusReason = "Skipped — you were watching")); return }
+            val ch = r.channelId?.let { db.channelDao().get(it) }
+            if (ch == null) {
+                dao.update(r.copy(status = RecStatus.FAILED, statusReason = "Channel no longer in the playlist")); return
+            }
+            if (is4kChannel(ch)) {
+                disarm(id)
+                dao.update(r.copy(status = RecStatus.FAILED, statusReason = com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON))
+                notify4kBlocked()
+                return
+            }
+            val (inUse, canFree) = inUseFor(r)
+            when (gate(limitFor(r.providerId), inUse, canFree)) {
+                Gate.NO_FREE -> { dao.update(r.copy(status = RecStatus.FAILED, statusReason = "No free connection")); return }
+                Gate.ASK -> { stopPlayer(); prompt.value = Prompt.Notice("Recording ${r.title} — watching stopped", leavePlayer = true, res = R.string.vod_rec_notice_watching_stopped, args = listOf(r.title)) }
+                Gate.GO -> Unit
+            }
+            started(r)
+        } finally {
+            inFlightStarts.remove(id)
         }
-        if (is4kChannel(ch)) {
-            disarm(id)
-            dao.update(r.copy(status = RecStatus.FAILED, statusReason = com.matflixtv.app.player.REC_4K_UNAVAILABLE_REASON))
-            notify4kBlocked()
-            return
-        }
-        val (inUse, canFree) = inUseFor(r)
-        when (gate(limitFor(r.providerId), inUse, canFree)) {
-            Gate.NO_FREE -> { dao.update(r.copy(status = RecStatus.FAILED, statusReason = "No free connection")); return }
-            Gate.ASK -> { stopPlayer(); prompt.value = Prompt.Notice("Recording ${r.title} — watching stopped", leavePlayer = true, res = R.string.vod_rec_notice_watching_stopped, args = listOf(r.title)) }
-            Gate.GO -> Unit
-        }
-        started(r)
     }
 
     /** Counted as running at once, so a second start in the same moment sees the connection taken. False = it couldn't start. */
     private suspend fun started(r: RecordingEntity): Boolean {
+        if (r.id in running.value) return false
         running.update { it + (r.id to r.copy(status = RecStatus.RECORDING, actualStart = now())) }
         return try { startService(r.id); true } catch (e: Exception) { // e.g. Android refusing a foreground service start
             running.update { it - r.id }

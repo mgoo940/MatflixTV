@@ -31,6 +31,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -105,11 +106,28 @@ fun recordingReason(context: Context, reason: String): String {
 /** The row last focused, kept across the screen being rebuilt (full-screen playback and back). */
 private var lastRow: Long? = null
 
+/** Computes which recording row should receive focus after [removedId] is deleted or cancelled (next, else previous, else null). */
+internal fun resolveRecordingFocusAfterRemoval(ids: List<Long>, removedId: Long): Long? {
+    val idx = ids.indexOf(removedId)
+    if (idx < 0) return ids.firstOrNull()
+    return when {
+        idx + 1 < ids.size -> ids[idx + 1]
+        idx - 1 >= 0 -> ids[idx - 1]
+        else -> null
+    }
+}
+
 internal fun RecordingEntity.playable() = location != null && (status == RecStatus.DONE || status == RecStatus.STOPPED)
 
 /** What a recording's menu offers: [all] = every action (Gamestation's OK), else the hold-OK menu. */
 @Composable
-fun RecordingMenu(r: RecordingEntity, all: Boolean, onPlay: (RecordingEntity) -> Unit, onDismiss: () -> Unit) {
+fun RecordingMenu(
+    r: RecordingEntity,
+    all: Boolean,
+    onPlay: (RecordingEntity) -> Unit,
+    onWillRemove: ((Long) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val c = (LocalContext.current.applicationContext as IptvApp).container
     val scope = c.background // not the menu's own scope: closing the menu would cancel the delete halfway
     var confirm by remember(r.id) { mutableStateOf(false) }
@@ -117,7 +135,11 @@ fun RecordingMenu(r: RecordingEntity, all: Boolean, onPlay: (RecordingEntity) ->
     times?.let { t -> TimesMenu(t, { n -> times = n; scope.launch { c.recordings.retime(n, n.scheduledStart, n.scheduledEnd) } }) { times = null }; return }
     if (confirm) {
         ContextMenu(stringResource(R.string.vod_rec_delete_q, r.title), listOf(
-            stringResource(R.string.vod_rec_delete) to { scope.launch { c.recordings.delete(r.id, c::deleteRecordingFile) }; onDismiss() },
+            stringResource(R.string.vod_rec_delete) to {
+                onWillRemove?.invoke(r.id)
+                scope.launch { c.recordings.delete(r.id, c::deleteRecordingFile) }
+                onDismiss()
+            },
             stringResource(R.string.vod_cancel) to onDismiss,
         ), onDismiss)
         return
@@ -126,7 +148,11 @@ fun RecordingMenu(r: RecordingEntity, all: Boolean, onPlay: (RecordingEntity) ->
         if (all && r.playable()) add(stringResource(R.string.vod_rec_play) to { onDismiss(); onPlay(r) })
         when (r.status) {
             RecStatus.SCHEDULED -> {
-                add(stringResource(R.string.vod_rec_cancel_recording) to { scope.launch { c.recordings.cancel(r.id) }; onDismiss() })
+                add(stringResource(R.string.vod_rec_cancel_recording) to {
+                    onWillRemove?.invoke(r.id)
+                    scope.launch { c.recordings.cancel(r.id) }
+                    onDismiss()
+                })
                 if (r.serverId == null) add(stringResource(R.string.vod_rec_change_times) to { times = r })
             }
             RecStatus.RECORDING -> add(stringResource(R.string.vod_rec_stop_recording) to {
@@ -158,6 +184,8 @@ private fun TimesMenu(r: RecordingEntity, onChange: (RecordingEntity) -> Unit, o
 fun rememberRecordingRows(): List<RecordingEntity>? {
     val c = (LocalContext.current.applicationContext as IptvApp).container
     val own by remember { c.recordings.observe() }.collectAsState(null)
+    val deletedKeysList by remember { c.db.deletedRecordingDao().observeKeys() }.collectAsState(emptyList())
+    val deletedKeys = remember(deletedKeysList) { deletedKeysList.toHashSet() }
     val settings by remember { c.settings.settings }.collectAsState(null)
     val others by androidx.compose.runtime.produceState(emptyList<RecordingEntity>(), settings?.recordTo, settings?.let(c::smbSettings)) {
         val s = settings?.takeIf { it.recordTo == RecStorage.SMB }?.let(c::smbSettings)?.takeIf { it.complete }
@@ -176,7 +204,11 @@ fun rememberRecordingRows(): List<RecordingEntity>? {
     return own?.let { list ->
         val mine = list.mapNotNull { it.location }.toSet()
         val (top, done) = list.partition { it.status == RecStatus.SCHEDULED || it.status == RecStatus.RECORDING }
-        top + (done + others.filter { it.location !in mine }).sortedByDescending { it.actualStart ?: it.scheduledStart }
+        val visibleOthers = others.filter { row ->
+            val loc = row.location
+            loc != null && loc !in mine && recordingLocationKey(loc) !in deletedKeys
+        }
+        top + (done + visibleOthers).sortedByDescending { it.actualStart ?: it.scheduledStart }
     }
 }
 
@@ -195,24 +227,52 @@ fun RecordingsScreen(nav: (@Composable () -> Unit)?, onPlay: (RecordingEntity) -
     var menu by remember { mutableStateOf<Pair<RecordingEntity, Boolean>?>(null) }
     var rules by remember { mutableStateOf(false) }
     val over = remember(rows) { c.recordings.over(rows.orEmpty()) }
-    // Back from playing a recording lands on its row again (the screen is rebuilt meanwhile).
+    // Back from playing a recording lands on its row again; initial open focuses the first available recording.
     val rowFocus = remember { mutableMapOf<Long, androidx.compose.ui.focus.FocusRequester>() }
-    androidx.compose.runtime.LaunchedEffect(rows != null) {
-        val id = lastRow ?: return@LaunchedEffect
-        androidx.compose.runtime.withFrameNanos { }
-        rowFocus[id]?.let { runCatching { it.requestFocus() } }
+    val rulesFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var initialFocused by remember { mutableStateOf(false) }
+    // Pending focus restoration target after deleting/cancelling a row: Long.MIN_VALUE = focus rules button.
+    var pendingFocusAfterDelete by remember { mutableStateOf<Pair<Long, Long?>?>(null) }
+    androidx.compose.runtime.LaunchedEffect(rows, menu) {
+        val list = rows ?: return@LaunchedEffect
+        if (menu != null) return@LaunchedEffect
+        val pending = pendingFocusAfterDelete
+        if (pending != null) {
+            val (removedId, targetId) = pending
+            if (list.none { it.id == removedId }) {
+                pendingFocusAfterDelete = null
+                androidx.compose.runtime.withFrameNanos { }
+                val fallbackTarget = targetId?.takeIf { id -> list.any { it.id == id } } ?: list.firstOrNull()?.id
+                lastRow = fallbackTarget
+                val req = fallbackTarget?.let { rowFocus[it] } ?: rulesFocus
+                runCatching { req.requestFocus() }
+                return@LaunchedEffect
+            }
+        }
+        if (!initialFocused) {
+            initialFocused = true
+            androidx.compose.runtime.withFrameNanos { }
+            val targetId = lastRow?.takeIf { id -> list.any { it.id == id } } ?: list.firstOrNull()?.id
+            val req = targetId?.let { rowFocus[it] } ?: rulesFocus
+            runCatching { req.requestFocus() }
+        }
     }
     Box(if (nav != null) Modifier.fillMaxSize().themeBackground(colors.vodBg) else Modifier.fillMaxSize()) {
         Column(Modifier.padding(if (nav != null) androidx.compose.foundation.layout.PaddingValues(start = 50.dp, end = 50.dp, top = 22.dp) else androidx.compose.foundation.layout.PaddingValues(0.dp))) {
             nav?.invoke()
             val list = rows
-            // Entering the list (Down from the menu) lands on a row: the last one used, else the first.
-            val enterRow = (lastRow?.takeIf { id -> list.orEmpty().any { it.id == id } } ?: list?.firstOrNull()?.id)?.let { rowFocus[it] }
+            // Entering the list (Down from the menu) lands on a row: the last one used, else the first available recording.
+            val enterRow = (lastRow?.takeIf { id -> list.orEmpty().any { it.id == id } } ?: list?.firstOrNull()?.id)?.let { rowFocus[it] } ?: rulesFocus
             LazyColumn(Modifier.padding(top = if (nav != null) 24.dp else 8.dp)
-                .focusProperties { enter = { enterRow ?: androidx.compose.ui.focus.FocusRequester.Default } }.focusGroup(),
+                .focusProperties { enter = { enterRow } }.focusGroup(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (list != null) item(key = "rules") {
-                    FocusBox(onClick = { rules = true }, modifier = firstModifier) { f ->
+                    FocusBox(
+                        onClick = { rules = true },
+                        modifier = firstModifier
+                            .focusRequester(rulesFocus)
+                            .testTag("recordings_rules_button"),
+                    ) { f ->
                         Text(stringResource(R.string.vod_rule_title), fontSize = 16.sp, color = if (f) colors.onFocus else textColor,
                             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(if (f) colors.focus else colors.cell).padding(horizontal = 16.dp, vertical = 10.dp))
                     }
@@ -226,6 +286,7 @@ fun RecordingsScreen(nav: (@Composable () -> Unit)?, onPlay: (RecordingEntity) -
                         onClick = { if (r.playable()) onPlay(r) else menu = r to false },
                         modifier = Modifier
                             .focusRequester(rowFocus.getOrPut(r.id) { androidx.compose.ui.focus.FocusRequester() })
+                            .testTag("recording_row_${r.id}")
                             .onLongOk { if (r.id > 0) menu = r to false },
                         onFocused = { lastRow = r.id },
                     ) { f -> RecordingRow(r, f, textColor, r.id in over) }
@@ -234,7 +295,19 @@ fun RecordingsScreen(nav: (@Composable () -> Unit)?, onPlay: (RecordingEntity) -
         }
     }
     if (rules) RecordRulesMenu { rules = false }
-    menu?.let { (r, all) -> RecordingMenu(r, all, onPlay) { menu = null } }
+    menu?.let { (r, all) ->
+        RecordingMenu(
+            r = r,
+            all = all,
+            onPlay = onPlay,
+            onWillRemove = { removedId ->
+                val targetId = resolveRecordingFocusAfterRemoval(rows.orEmpty().map { it.id }, removedId)
+                lastRow = targetId
+                pendingFocusAfterDelete = removedId to targetId
+            },
+            onDismiss = { menu = null },
+        )
+    }
 }
 
 @Composable

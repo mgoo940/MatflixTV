@@ -137,7 +137,7 @@ internal fun resolveHomeHero(
     if (focusedHero == null && initialTargetKey == HOME_GUIDE_TILE_KEY && (playingChannel == null || restoredGuideFocus)) {
         return GuideTileHero to null
     }
-    if (focusedHero is VodItem) {
+    if (focusedHero is VodItem || focusedHero is com.matflixtv.app.ui.live.CatchUpContinueItem) {
         return focusedHero to null
     }
     val ch = (focusedHero as? ChannelEntity) ?: playingChannel
@@ -183,12 +183,13 @@ internal class HomeRow(
     val title: Int,
     val channels: List<Pair<ChannelEntity, GuideProgramme?>> = emptyList(),
     val posters: List<VodItem> = emptyList(),
+    val catchUp: List<com.matflixtv.app.ui.live.CatchUpContinueItem> = emptyList(),
     val nowPlaying: Pair<ChannelEntity, GuideProgramme?>? = null,
     val hasGuideTile: Boolean = false,
     val later: Boolean = false,
 ) {
     val leadingCount: Int get() = (if (nowPlaying != null) 1 else 0) + (if (hasGuideTile) 1 else 0)
-    val cardCount: Int get() = leadingCount + maxOf(channels.size, posters.size)
+    val cardCount: Int get() = leadingCount + maxOf(channels.size, maxOf(posters.size, catchUp.size))
 
     fun keyAt(slot: Int): String {
         var cursor = 0
@@ -201,7 +202,8 @@ internal class HomeRow(
             cursor++
         }
         val idx = slot - cursor
-        return "$key:" + (channels.getOrNull(idx)?.first?.id ?: posters.getOrNull(idx)?.id)
+        val catchUpKey = catchUp.getOrNull(idx)?.let { "${it.channel.id}:${it.progress.programmeStart}" }
+        return "$key:" + (catchUpKey ?: channels.getOrNull(idx)?.first?.id ?: posters.getOrNull(idx)?.id)
     }
 }
 
@@ -244,6 +246,7 @@ fun HomeScreen(
     val hidden = settings.homeHidden
     val movies by remember { vod.continueWatchingOf(Kind.MOVIE) }.collectAsState(null)
     val series by remember { vod.continueWatchingOf(Kind.SERIES) }.collectAsState(null)
+    val catchUpItems by live.catchUpContinueWatching.collectAsState()
     val progress by vod.progress.collectAsState()
     val details by vod.details.collectAsState()
     val favourites by live.favouriteChannels.collectAsState()
@@ -275,6 +278,7 @@ fun HomeScreen(
     val rows = listOfNotNull(
         movies?.takeIf { it.isNotEmpty() && "movies" !in hidden }?.let { HomeRow("movies", R.string.home_row_movies, posters = it) },
         series?.takeIf { it.isNotEmpty() && "series" !in hidden }?.let { HomeRow("series", R.string.home_row_series, posters = it) },
+        catchUpItems.takeIf { it.isNotEmpty() && settings.catchUpOn && "catchup" !in hidden }?.let { HomeRow("catchup", R.string.home_row_catchup, catchUp = it) },
         // Always keep the top Favourites / On Now row visible (even with no favourites or EPG yet) so Now Playing and TV Guide are immediately accessible.
         if (HOME_FAVOURITES_ROW_KEY !in hidden) HomeRow(
             HOME_FAVOURITES_ROW_KEY,
@@ -297,6 +301,7 @@ fun HomeScreen(
 
     val favouriteIds by live.favouriteIds.collectAsState()
     var cwMenu by remember { mutableStateOf<Triple<String, Int, VodItem>?>(null) }
+    var catchUpMenu by remember { mutableStateOf<Triple<String, Int, com.matflixtv.app.ui.live.CatchUpContinueItem>?>(null) }
     var recentMenu by remember { mutableStateOf<Triple<String, Int, ChannelEntity>?>(null) }
     var removalNotice by remember { mutableStateOf<String?>(null) }
     var pendingFocusKey by remember { mutableStateOf<String?>(null) }
@@ -363,10 +368,10 @@ fun HomeScreen(
     val currentValidKeys = remember(rows, multi) {
         rows.flatMap { r -> (0 until r.cardCount).map { r.keyAt(it) } } + listOfNotNull("multiview".takeIf { multi })
     }
-    LaunchedEffect(pendingFocusKey, pendingRemovedKey, currentValidKeys, cwMenu, recentMenu) {
+    LaunchedEffect(pendingFocusKey, pendingRemovedKey, currentValidKeys, cwMenu, catchUpMenu, recentMenu) {
         val nextKey = pendingFocusKey
         val removedKey = pendingRemovedKey ?: return@LaunchedEffect
-        if (cwMenu != null || recentMenu != null) return@LaunchedEffect
+        if (cwMenu != null || catchUpMenu != null || recentMenu != null) return@LaunchedEffect
         if (removedKey in currentValidKeys) return@LaunchedEffect
         if (nextKey != null && nextKey in currentValidKeys) {
             val nextRowIdx = rows.indexOfFirst { r -> nextKey.startsWith(r.key + ":") }
@@ -401,6 +406,25 @@ fun HomeScreen(
                 },
             ),
         ) { cwMenu = null }
+    }
+    catchUpMenu?.let { (rowKey, slot, item) ->
+        ContextMenu(
+            title = item.programme.title,
+            items = listOf(
+                removeCwLabel to {
+                    val rowKeysBefore = rows.map { r -> r.key to (0 until r.cardCount).map { r.keyAt(it) } }
+                    val removedKey = rows.firstOrNull { it.key == rowKey }?.keyAt(slot)
+                    val nextKey = resolveFocusKeyAfterRemoval(rowKeysBefore, rowKey, slot, fallbackKey = "multiview".takeIf { multi })
+                    pendingRemovedKey = removedKey
+                    pendingFocusKey = nextKey
+                    live.homeKey = nextKey
+                    if (hero == item) hero = null
+                    live.dismissCatchUpContinue(item)
+                    removalNotice = removedCwNotice
+                    catchUpMenu = null
+                },
+            ),
+        ) { catchUpMenu = null }
     }
 
     val removeRecentLabel = stringResource(R.string.live_menu_remove_channel_history)
@@ -466,13 +490,14 @@ fun HomeScreen(
         )
         if (previewingId == null) {
             val vodHero = effectiveHero as? VodItem
+            val catchUpHero = effectiveHero as? com.matflixtv.app.ui.live.CatchUpContinueItem
             val vodDetail = vodHero?.let { details[it.detailKey] }
             val vodBackdrop = vodDetail?.backdrop?.takeIf { it.isNotBlank() }
             val preferredPoster = com.matflixtv.app.ui.vod.rememberPreferredPoster(vodHero, enabled = vodBackdrop == null)
             val betterPosters = com.matflixtv.app.ui.vod.LocalBetterPosters.current
             HomeIdlePreview(
-                primaryArt = vodBackdrop ?: preferredPoster?.takeIf { it.isNotBlank() },
-                fallbackArt = vodHero?.poster?.takeIf { it.isNotBlank() },
+                primaryArt = vodBackdrop ?: preferredPoster?.takeIf { it.isNotBlank() } ?: catchUpHero?.progress?.programmeIcon?.takeIf { it.isNotBlank() },
+                fallbackArt = vodHero?.poster?.takeIf { it.isNotBlank() } ?: catchUpHero?.channel?.logo?.takeIf { it.isNotBlank() },
                 framed = backdrop != null,
                 onPrimaryError = if (vodBackdrop == null && preferredPoster != null && preferredPoster != vodHero?.poster) {
                     { betterPosters?.markImageFailed(preferredPoster) }
@@ -546,7 +571,24 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        if (r.posters.isNotEmpty()) items(r.posters.size, key = { r.posters[it].id }) { i ->
+                        if (r.catchUp.isNotEmpty()) items(r.catchUp.size, key = { "${r.catchUp[it].channel.id}:${r.catchUp[it].progress.programmeStart}" }) { i ->
+                            val item = r.catchUp[i]
+                            val slot = r.leadingCount + i
+                            val cardKey = r.keyAt(slot)
+                            CatchUpContinueCard(
+                                item = item,
+                                channelDisplayName = item.channel.displayName(strip),
+                                logoSource = logoSource,
+                                modifier = cardFocusMod(cardKey)
+                                    .testTag("home_catchup_card_${item.channel.id}_${item.progress.programmeStart}")
+                                    .onLongOk { catchUpMenu = Triple(r.key, slot, item) },
+                                onFocused = { hero = item },
+                                onClick = {
+                                    live.homeKey = cardKey
+                                    live.resumeCatchUpContinue(item)
+                                },
+                            )
+                        } else if (r.posters.isNotEmpty()) items(r.posters.size, key = { r.posters[it].id }) { i ->
                             val item = r.posters[i]
                             val slot = r.leadingCount + i
                             val cardKey = r.keyAt(slot)
@@ -893,6 +935,35 @@ internal fun HomeHero(
             hero is VodItem -> {
                 com.matflixtv.app.ui.ScrollingLine(hero.displayTitle(), fontSize = 26.sp, fontWeight = FontWeight.Medium, color = Color.White) // user, 21 Dec: a long title scrolls
                 details[hero.detailKey]?.plot?.let { com.matflixtv.app.ui.ScrollingText(it, fontSize = 13.sp, lineHeight = 18.sp, color = Color.White.copy(alpha = .85f), maxLines = 7, modifier = Modifier.padding(top = 10.dp)) }
+            }
+            hero is com.matflixtv.app.ui.live.CatchUpContinueItem -> {
+                val minsLeft = ((hero.progress.durationMs - hero.progress.positionMs).coerceAtLeast(0L) / 60_000L).toInt()
+                Text(
+                    hero.channel.displayName(strip) + " · " + clockTime(hero.programme.start),
+                    fontSize = 14.sp,
+                    color = LocalTheme.current.colors.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                com.matflixtv.app.ui.ScrollingLine(hero.programme.title, fontSize = 26.sp, fontWeight = FontWeight.Medium, color = Color.White)
+                if (minsLeft > 0) {
+                    Text(
+                        stringResource(R.string.live_overlay_min_left, minsLeft),
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = .8f),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                hero.programme.desc?.let {
+                    com.matflixtv.app.ui.ScrollingText(
+                        it,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = Color.White.copy(alpha = .85f),
+                        maxLines = 5,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
             }
             hero is GuideHit -> {
                 Text(clockTime(hero.p.start) + " · " + hero.ch.displayName(strip), fontSize = 14.sp, color = LocalTheme.current.colors.muted, maxLines = 1)
@@ -1292,5 +1363,101 @@ private fun ChannelCardCornerLogo(
             .testTag("homeChannelCardCornerLogo"),
     ) {
         ChannelLogo(ch, logoSource, Modifier.fillMaxSize())
+    }
+}
+
+/** Landscape card for Continue Watching · Catch-up showing artwork/logo, programme title, channel name, and resume progress. */
+@Composable
+private fun CatchUpContinueCard(
+    item: com.matflixtv.app.ui.live.CatchUpContinueItem,
+    channelDisplayName: String,
+    logoSource: List<com.matflixtv.app.data.settings.LogoKind>,
+    modifier: Modifier,
+    onFocused: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val pic = item.progress.programmeIcon?.trim()?.takeIf { it.isNotEmpty() }
+    var artFailed by remember(pic) { mutableStateOf(false) }
+    val fraction = if (item.progress.durationMs > 0L) {
+        (item.progress.positionMs.toFloat() / item.progress.durationMs).coerceIn(0f, 1f)
+    } else 0f
+    val minsLeft = ((item.progress.durationMs - item.progress.positionMs).coerceAtLeast(0L) / 60_000L).toInt()
+
+    FocusBox(onClick = onClick, onFocused = onFocused, modifier = modifier) { f ->
+        Column(Modifier.width(196.dp)) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(110.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .glass(RoundedCornerShape(10.dp))
+                    .background(Color(0x26FFFFFF))
+                    .border(if (f) 3.dp else 1.dp, if (f) Color.White else Color(0x40FFFFFF), RoundedCornerShape(10.dp)),
+            ) {
+                if (pic != null && !artFailed) {
+                    AsyncImage(
+                        model = pic,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        onError = { artFailed = true },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    ChannelCardCornerLogo(item.channel, logoSource, Modifier.align(Alignment.TopStart))
+                } else {
+                    ChannelLogo(item.channel, logoSource, Modifier.fillMaxSize().padding(18.dp))
+                }
+                if (minsLeft > 0) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xB3000000))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.live_overlay_min_left, minsLeft),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            Text(
+                item.programme.title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            Text(
+                channelDisplayName,
+                fontSize = 11.sp,
+                color = LocalTheme.current.colors.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (fraction > 0f) {
+                Box(
+                    Modifier
+                        .padding(top = 4.dp)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0x33FFFFFF)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(fraction)
+                            .fillMaxHeight()
+                            .background(LocalTheme.current.colors.accent),
+                    )
+                }
+            }
+        }
     }
 }

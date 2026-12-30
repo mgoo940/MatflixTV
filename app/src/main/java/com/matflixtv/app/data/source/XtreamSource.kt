@@ -384,44 +384,11 @@ class XtreamSource(
         val skipped: Int,
     )
 
-    private class ResilientListSerializer<T>(
-        private val elementSerializer: KSerializer<T>,
-        private val onSkipped: () -> Unit,
-    ) : KSerializer<List<T>> {
-        override val descriptor: SerialDescriptor = ListSerializer(elementSerializer).descriptor
-
-        override fun deserialize(decoder: Decoder): List<T> {
-            val jsonDecoder = decoder as? JsonDecoder
-                ?: return ListSerializer(elementSerializer).deserialize(decoder)
-            val composite = decoder.beginStructure(descriptor)
-            val out = ArrayList<T>()
-            while (true) {
-                val idx = composite.decodeElementIndex(descriptor)
-                if (idx == CompositeDecoder.DECODE_DONE) break
-                val element = composite.decodeSerializableElement(descriptor, idx, JsonElement.serializer())
-                if (element is JsonObject) {
-                    try {
-                        out += jsonDecoder.json.decodeFromJsonElement(elementSerializer, element)
-                    } catch (_: SerializationException) {
-                        onSkipped()
-                    }
-                } else {
-                    onSkipped()
-                }
-            }
-            composite.endStructure(descriptor)
-            return out
-        }
-
-        override fun serialize(encoder: Encoder, value: List<T>) {
-            ListSerializer(elementSerializer).serialize(encoder, value)
-        }
-    }
-
     /**
      * Decodes a list endpoint response:
-     * - JSON array `[...]` is streamed element-by-element (`[]` = genuinely empty catalogue), skipping individual
-     *   malformed records instead of discarding valid records; if ALL elements are malformed, throws
+     * - JSON array `[...]` is streamed directly via [android.util.JsonReader] (`[]` = genuinely empty catalogue),
+     *   avoiding intermediate `JsonObject` AST allocations and full-string buffering. Individual malformed records
+     *   are skipped instead of discarding valid records; if ALL elements are malformed, throws
      *   [XtreamConnectionException] rather than treating the response as an empty catalogue.
      * - Literal `null` or empty `{}` = genuinely empty catalogue.
      * - PHP associative/sparse object of item objects (`{"0": {...}, "2": {...}}`) is decoded cleanly into items;
@@ -430,33 +397,211 @@ class XtreamSource(
      * - Any error object, unexpected JSON structure, or plain text throws [XtreamConnectionException] instead of
      *   silently wiping cached data as an empty list.
      */
-    @OptIn(ExperimentalSerializationApi::class)
-    private suspend fun <T> listResult(action: String, item: KSerializer<T>, vararg params: Pair<String, String>): ListDecodeResult<T> {
+    private suspend fun <T> listResult(
+        action: String,
+        item: KSerializer<T>,
+        vararg params: Pair<String, String>,
+        streamElement: ((android.util.JsonReader) -> T)? = null,
+    ): ListDecodeResult<T> {
         ensureAuth()
+        val activeJob = currentCoroutineContext()[kotlinx.coroutines.Job]
         return withBody(action, *params) { body ->
-            if (firstNonBlankByte(body) == '['.code.toByte()) {
-                var badElements = 0
-                try {
-                    val decoded = json.decodeFromStream(ResilientListSerializer(item) { badElements++ }, body.inputStream())
-                    if (decoded.isEmpty() && badElements > 0) {
-                        android.util.Log.w("Xtream", "All JSON array elements malformed for action=$action (skipped=$badElements)")
-                        throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response)
-                    }
-                    if (badElements > 0) {
-                        skippedCount.addAndGet(badElements)
-                        android.util.Log.w("Xtream", "Skipped malformed JSON elements for action=$action (decoded=${decoded.size}, skipped=$badElements)")
-                    }
-                    ListDecodeResult(decoded, badElements)
-                } catch (e: XtreamConnectionException) {
-                    throw e
-                } catch (e: SerializationException) {
-                    android.util.Log.w("Xtream", "Malformed JSON array for action=$action (${e::class.simpleName})")
-                    throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response, cause = e)
-                }
+            if (firstNonBlankByte(body) == '['.code.toByte() && streamElement != null) {
+                streamJsonArray(action, body, streamElement, activeJob)
             } else {
                 decodeNonArrayListResponse(action, body.readUtf8(), item)
             }
         }
+    }
+
+    private fun <T> streamJsonArray(
+        action: String,
+        body: BufferedSource,
+        readElement: (android.util.JsonReader) -> T,
+        activeJob: kotlinx.coroutines.Job?,
+    ): ListDecodeResult<T> {
+        val out = ArrayList<T>(256)
+        var badElements = 0
+        var processed = 0
+        val reader = android.util.JsonReader(java.io.BufferedReader(java.io.InputStreamReader(body.inputStream(), Charsets.UTF_8), 32 * 1024))
+        reader.isLenient = true
+        try {
+            reader.beginArray()
+            while (reader.hasNext()) {
+                if ((++processed and 0x1FF) == 0) activeJob?.ensureActive()
+                if (reader.peek() == android.util.JsonToken.BEGIN_OBJECT) {
+                    try {
+                        out += readElement(reader)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IllegalStateException) {
+                        badElements++
+                        throw e
+                    } catch (_: NumberFormatException) {
+                        badElements++
+                    }
+                } else {
+                    reader.skipValue()
+                    badElements++
+                }
+            }
+            reader.endArray()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: XtreamConnectionException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Xtream", "Malformed JSON array for action=$action (${e::class.simpleName})")
+            throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response, cause = e)
+        } finally {
+            runCatching { reader.close() }
+        }
+        if (out.isEmpty() && badElements > 0) {
+            android.util.Log.w("Xtream", "All JSON array elements malformed for action=$action (skipped=$badElements)")
+            throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response)
+        }
+        if (badElements > 0) {
+            skippedCount.addAndGet(badElements)
+            android.util.Log.w("Xtream", "Skipped malformed JSON elements for action=$action (decoded=${out.size}, skipped=$badElements)")
+        }
+        return ListDecodeResult(out, badElements)
+    }
+
+    private fun readLenientString(r: android.util.JsonReader): String? = when (r.peek()) {
+        android.util.JsonToken.NULL -> { r.nextNull(); null }
+        android.util.JsonToken.STRING -> r.nextString().trim().takeIf { it.isNotEmpty() && it != "null" }
+        android.util.JsonToken.NUMBER -> r.nextString().trim().takeIf { it.isNotEmpty() && it != "null" }
+        android.util.JsonToken.BOOLEAN -> r.nextBoolean().toString()
+        else -> { r.skipValue(); null }
+    }
+
+    private fun readLenientInt(r: android.util.JsonReader): Int? =
+        readLenientString(r)?.let { s -> s.toIntOrNull() ?: s.toDoubleOrNull()?.toInt() }
+
+    private fun readLenientDouble(r: android.util.JsonReader): Double? =
+        readLenientString(r)?.toDoubleOrNull()
+
+    /** Reads `category_ids` (array or scalar) directly into a lightweight first-usable-id without JsonElement ASTs. */
+    private fun readCategoryIdsRaw(r: android.util.JsonReader): JsonElement? = when (r.peek()) {
+        android.util.JsonToken.NULL -> { r.nextNull(); null }
+        android.util.JsonToken.BEGIN_ARRAY -> {
+            val items = ArrayList<JsonElement>(2)
+            r.beginArray()
+            while (r.hasNext()) {
+                readLenientString(r)?.let { items += kotlinx.serialization.json.JsonPrimitive(it) }
+            }
+            r.endArray()
+            if (items.isEmpty()) null else JsonArray(items)
+        }
+        android.util.JsonToken.STRING, android.util.JsonToken.NUMBER ->
+            readLenientString(r)?.let { kotlinx.serialization.json.JsonPrimitive(it) }
+        else -> { r.skipValue(); null }
+    }
+
+    private fun readXCategory(r: android.util.JsonReader): XCategory {
+        var id: String? = null
+        var name: String? = null
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "category_id" -> id = readLenientString(r)
+                "category_name" -> name = readLenientString(r)
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
+        return XCategory(categoryId = id, categoryName = name)
+    }
+
+    private fun readXLiveStream(r: android.util.JsonReader): XLiveStream {
+        var num: Int? = null
+        var name: String? = null
+        var streamId: String? = null
+        var streamIcon: String? = null
+        var epgChannelId: String? = null
+        var categoryId: String? = null
+        var categoryIds: JsonElement? = null
+        var tvArchive: Int? = null
+        var tvArchiveDuration: Int? = null
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "num" -> num = readLenientInt(r)
+                "name" -> name = readLenientString(r)
+                "stream_id" -> streamId = readLenientString(r)
+                "stream_icon" -> streamIcon = readLenientString(r)
+                "epg_channel_id" -> epgChannelId = readLenientString(r)
+                "category_id" -> categoryId = readLenientString(r)
+                "category_ids" -> categoryIds = readCategoryIdsRaw(r)
+                "tv_archive" -> tvArchive = readLenientInt(r)
+                "tv_archive_duration" -> tvArchiveDuration = readLenientInt(r)
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
+        return XLiveStream(num, name, streamId, streamIcon, epgChannelId, categoryId, categoryIds, tvArchive, tvArchiveDuration)
+    }
+
+    private fun readXVodStream(r: android.util.JsonReader): XVodStream {
+        var name: String? = null
+        var streamId: String? = null
+        var streamIcon: String? = null
+        var rating: Double? = null
+        var year: Int? = null
+        var categoryId: String? = null
+        var categoryIds: JsonElement? = null
+        var ext: String? = null
+        var added: String? = null
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "name" -> name = readLenientString(r)
+                "stream_id" -> streamId = readLenientString(r)
+                "stream_icon" -> streamIcon = readLenientString(r)
+                "rating" -> rating = readLenientDouble(r)
+                "year" -> year = readLenientInt(r)
+                "category_id" -> categoryId = readLenientString(r)
+                "category_ids" -> categoryIds = readCategoryIdsRaw(r)
+                "container_extension" -> ext = readLenientString(r)
+                "added" -> added = readLenientString(r)
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
+        return XVodStream(name, streamId, streamIcon, rating, year, categoryId, categoryIds, ext, added)
+    }
+
+    private fun readXSeries(r: android.util.JsonReader): XSeries {
+        var seriesId: String? = null
+        var id: String? = null
+        var name: String? = null
+        var cover: String? = null
+        var rating: Double? = null
+        var releaseDate: String? = null
+        var releaseDateSnake: String? = null
+        var year: Int? = null
+        var categoryId: String? = null
+        var categoryIds: JsonElement? = null
+        var lastModified: String? = null
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "series_id" -> seriesId = readLenientString(r)
+                "id" -> id = readLenientString(r)
+                "name" -> name = readLenientString(r)
+                "cover" -> cover = readLenientString(r)
+                "rating" -> rating = readLenientDouble(r)
+                "releaseDate" -> releaseDate = readLenientString(r)
+                "release_date" -> releaseDateSnake = readLenientString(r)
+                "year" -> year = readLenientInt(r)
+                "category_id" -> categoryId = readLenientString(r)
+                "category_ids" -> categoryIds = readCategoryIdsRaw(r)
+                "last_modified" -> lastModified = readLenientString(r)
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
+        return XSeries(seriesId, id, name, cover, rating, releaseDate, releaseDateSnake, year, categoryId, categoryIds, lastModified)
     }
 
     private fun <T> decodeNonArrayListResponse(action: String, raw: String, item: KSerializer<T>): ListDecodeResult<T> {
@@ -583,7 +728,7 @@ class XtreamSource(
 
     private suspend fun categories(action: String, kind: Kind): List<Category> {
         partialCategoryKinds.remove(kind)
-        val res = listResult(action, XCategory.serializer())
+        val res = listResult(action, XCategory.serializer(), streamElement = ::readXCategory)
         val (out, totalSkipped) = mapValidated(action, res) { c ->
             val id = c.categoryId ?: return@mapValidated null
             Category(id, c.categoryName ?: id, kind)
@@ -620,16 +765,43 @@ class XtreamSource(
         fetchLiveChannelsInternal(categories)
 
     private suspend fun fetchLiveChannelsInternal(knownCategories: List<Category>?): CatalogueFetch<Channel> {
-        val fullRes = listResult("get_live_streams", XLiveStream.serializer())
-        val (fullChannels, fullSkipped) = mapValidated("get_live_streams", fullRes) { it.toChannel() }
-        val (extraChannels, extraPartial, failedCats) = leftOut(fullRes.items, knownCategories)
-        val seen = fullChannels.mapTo(HashSet()) { it.remoteId }
-        val merged = fullChannels + extraChannels.filter { seen.add(it.remoteId) }
-        val archiveCount = fullRes.items.count { it.tvArchive == 1 }
-        val archiveNoLen = fullRes.items.count { it.tvArchive == 1 && (it.tvArchiveDuration ?: 0) <= 0 }
+        val fullRes = listResult("get_live_streams", XLiveStream.serializer(), streamElement = ::readXLiveStream)
+        val rawSize = fullRes.items.size
+        var archiveCount = 0
+        var archiveNoLen = 0
+        val haveCategories = HashSet<String>(128)
+        val seenIds = HashSet<String>(rawSize)
+        val fullChannels = ArrayList<Channel>(rawSize)
+        var missingId = 0
+        for (stream in fullRes.items) {
+            if (stream.tvArchive == 1) {
+                archiveCount++
+                if ((stream.tvArchiveDuration ?: 0) <= 0) archiveNoLen++
+            }
+            val ch = stream.toChannel()
+            if (ch == null) {
+                missingId++
+            } else {
+                ch.categoryRemoteId?.let(haveCategories::add)
+                seenIds.add(ch.remoteId)
+                fullChannels += ch
+            }
+        }
+        if (missingId > 0) skippedCount.addAndGet(missingId)
+        val fullSkipped = fullRes.skipped + missingId
+        if (fullChannels.isEmpty() && (rawSize > 0 || fullRes.skipped > 0)) {
+            android.util.Log.w("Xtream", "All records malformed for action=get_live_streams (raw=$rawSize, skipped=$fullSkipped)")
+            throw XtreamConnectionException("Unexpected response from server", R.string.set_b_xt_unexpected_response)
+        }
+        val (extraChannels, extraPartial, failedCats) = leftOut(haveCategories, seenIds, knownCategories)
+        val merged = if (extraChannels.isEmpty()) fullChannels else {
+            fullChannels.ensureCapacity(fullChannels.size + extraChannels.size)
+            fullChannels.addAll(extraChannels)
+            fullChannels
+        }
         android.util.Log.i(
             "Xtream",
-            "Live items received: raw=${fullRes.items.size}, decoded=${merged.size}, skipped=$fullSkipped, " +
+            "Live items received: raw=$rawSize, decoded=${merged.size}, skipped=$fullSkipped, " +
                 "partial=${fullSkipped > 0 || extraPartial || Kind.LIVE in partialCategoryKinds}, " +
                 "catchUp=$archiveCount ($archiveNoLen without a length)",
         )
@@ -646,10 +818,10 @@ class XtreamSource(
      * bounded by [maxFallbackCategories] and [maxConsecutiveFallbackFailures].
      */
     private suspend fun leftOut(
-        all: List<XLiveStream>,
+        have: Set<String>,
+        seen: MutableSet<String>,
         knownCategories: List<Category>?,
     ): Triple<List<Channel>, Boolean, Set<String>> {
-        val have = all.mapNotNullTo(HashSet()) { resolveCategoryId(it.categoryId, it.categoryIds) }
         val cats = knownCategories ?: try {
             liveCategories()
         } catch (e: CancellationException) {
@@ -665,7 +837,6 @@ class XtreamSource(
             .take(maxFallbackCategories.coerceAtLeast(0))
         if (empty.isEmpty()) return Triple(emptyList(), false, emptySet())
 
-        val seen = all.mapNotNullTo(HashSet()) { it.streamId }
         val extra = ArrayList<Channel>()
         val failed = LinkedHashSet<String>()
         var consecutiveFailures = 0
@@ -679,7 +850,7 @@ class XtreamSource(
                 break
             }
             try {
-                val res = listResult("get_live_streams", XLiveStream.serializer(), "category_id" to id)
+                val res = listResult("get_live_streams", XLiveStream.serializer(), "category_id" to id, streamElement = ::readXLiveStream)
                 val (mapped, skipped) = mapValidated("get_live_streams", res) { stream ->
                     val fixed = if (resolveCategoryId(stream.categoryId, stream.categoryIds) == null) stream.copy(categoryId = id) else stream
                     fixed.toChannel()
@@ -738,6 +909,7 @@ class XtreamSource(
             kind = Kind.MOVIE,
             action = "get_vod_streams",
             serializer = XVodStream.serializer(),
+            streamElement = ::readXVodStream,
             knownCategories = knownCategories,
             loadCategories = { vodCategories() },
             remoteIdOf = { it.remoteId },
@@ -783,6 +955,7 @@ class XtreamSource(
             kind = Kind.SERIES,
             action = "get_series",
             serializer = XSeries.serializer(),
+            streamElement = ::readXSeries,
             knownCategories = knownCategories,
             loadCategories = { seriesCategories() },
             remoteIdOf = { it.remoteId },
@@ -810,6 +983,7 @@ class XtreamSource(
         kind: Kind,
         action: String,
         serializer: KSerializer<D>,
+        streamElement: (android.util.JsonReader) -> D,
         knownCategories: List<Category>?,
         loadCategories: suspend () -> List<Category>,
         remoteIdOf: (M) -> String,
@@ -817,7 +991,7 @@ class XtreamSource(
         toModel: (D) -> M?,
     ): CatalogueFetch<M> {
         val catPartial = kind in partialCategoryKinds
-        val fullRes = listResult(action, serializer)
+        val fullRes = listResult(action, serializer, streamElement = streamElement)
         val (fullItems, fullSkipped) = mapValidated(action, fullRes, toModel)
         if (fullItems.isNotEmpty()) {
             android.util.Log.i(
@@ -858,7 +1032,7 @@ class XtreamSource(
                 break
             }
             try {
-                val res = listResult(action, serializer, "category_id" to catId)
+                val res = listResult(action, serializer, "category_id" to catId, streamElement = streamElement)
                 val (mapped, skipped) = mapValidated(action, res) { dto ->
                     toModel(withFallbackCategory(dto, catId))
                 }

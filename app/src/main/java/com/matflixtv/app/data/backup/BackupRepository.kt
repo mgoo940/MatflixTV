@@ -434,7 +434,21 @@ class BackupRepository(
     }
 
     suspend fun restoreSettings(s: BSettings) {
-        settings.update { s.toAppSettings(it.lastLiveChannelId).copy(backupFolder = it.backupFolder, recordUsbPath = it.recordUsbPath, smbPassword = it.smbPassword) }
+        settings.update { current ->
+            s.toAppSettings(current).copy(
+                lastLiveChannelId = current.lastLiveChannelId,
+                lastLiveEntryKey = current.lastLiveEntryKey,
+                lastGuideCategories = current.lastGuideCategories,
+                backupFolder = current.backupFolder,
+                recordUsbPath = current.recordUsbPath,
+                smbPassword = current.smbPassword,
+                onlineSubsKey = current.onlineSubsKey,
+                tmdbKey = current.tmdbKey,
+                playlistOrder = current.playlistOrder,
+                seenThemes = current.seenThemes,
+                nameGuideChannels = current.nameGuideChannels,
+            )
+        }
         // Merging follows the restored settings; a mirror skips the playlist sync that would have run it (#22).
         val m = settings.settings.first()
         val opts = com.matflixtv.app.data.repo.MergeOptions(m.mergeChannels, m.mergeAcross, m.mergeBy == com.matflixtv.app.data.settings.MergeBy.RESOLUTION)

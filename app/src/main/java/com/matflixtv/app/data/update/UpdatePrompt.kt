@@ -76,6 +76,7 @@ internal fun canShowAutomaticUpdatePrompt(
         is com.matflixtv.app.ui.Screen.Player,
         is com.matflixtv.app.ui.Screen.MultiWatch,
         is com.matflixtv.app.ui.Screen.Detail,
+        is com.matflixtv.app.ui.Screen.Person,
         is com.matflixtv.app.ui.Screen.SportsMatch,
         -> false
     }

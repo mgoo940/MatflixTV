@@ -21,6 +21,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 data class SyncResult(
     val categories: Int,
@@ -185,7 +187,13 @@ class CatalogueSync(
         } }.awaitAll()
         if (libs.any { it == null }) null else Library(libs.flatMap { it!!.items }, libs.flatMapTo(HashSet()) { it!!.keep })
     }
-    private data class CatResult(val idByRemote: Map<String, Long>, val newlyHidden: Int, val visible: Int, val hidden: Int)
+    private data class CatResult(
+        val idByRemote: Map<String, Long>,
+        val newlyHidden: Int,
+        val visible: Int,
+        val hidden: Int,
+        val deletedIds: Set<Long> = emptySet(),
+    )
 
     private suspend fun syncCategories(
         providerId: Long,
@@ -221,9 +229,11 @@ class CatalogueSync(
             }
         }
         dao.upsert(rows)
-        if (!preserveExisting) {
+        val deletedIds = if (!preserveExisting) {
             val retain = if (keepRemoteIds.isEmpty()) unique.map { it.remoteId } else (unique.map { it.remoteId } + keepRemoteIds).distinct()
-            dao.deleteMissing(providerId, kind, retain)
+            dao.deleteMissing(providerId, kind, retain).toHashSet()
+        } else {
+            emptySet()
         }
         val persistedCats = dao.byRemoteIds(providerId, kind)
         val hiddenCount = persistedCats.count { it.hidden }
@@ -232,6 +242,7 @@ class CatalogueSync(
             newlyHidden = newlyHidden,
             visible = persistedCats.size - hiddenCount,
             hidden = hiddenCount,
+            deletedIds = deletedIds,
         )
     }
 
@@ -249,25 +260,56 @@ class CatalogueSync(
         val (allCats, resolve) = withUncategorised(cats, Kind.LIVE, unique.map { it.categoryRemoteId })
         val c = db.withTransaction { syncCategories(providerId, Kind.LIVE, allCats, preserveExisting, keepCats) }
         val dao = db.channelDao()
-        val existing = dao.byProvider(providerId).associateBy { it.remoteId }
-        val fresh = ArrayList<ChannelEntity>(); val changed = ArrayList<ChannelFromProvider>()
-        unique.forEach { ch ->
+        val existingList = dao.byProvider(providerId)
+        val existing = HashMap<String, ChannelEntity>(existingList.size * 4 / 3 + 1)
+        for (e in existingList) existing[e.remoteId] = e
+        val fresh = ArrayList<ChannelEntity>()
+        val changed = ArrayList<ChannelFromProvider>()
+        for (ch in unique) {
             val catId = c.idByRemote[resolve(ch.categoryRemoteId)]
             val old = existing[ch.remoteId]
-            if (old == null) fresh += ChannelEntity(providerId = providerId, categoryId = catId, remoteId = ch.remoteId, name = ch.name,
-                logo = ch.logo, number = ch.number, tvgId = ch.tvgId, streamUrl = ch.streamUrl, drmType = ch.drm?.type, drmKey = ch.drm?.key, archiveDays = ch.archiveDays, catchupSource = ch.catchupSource)
-            else ChannelFromProvider(old.id, ch.name, ch.logo, ch.number, ch.tvgId, ch.streamUrl, catId, ch.drm?.type, ch.drm?.key, ch.archiveDays, ch.catchupSource).let { n ->
-                if (n != ChannelFromProvider(old.id, old.name, old.logo, old.number, old.tvgId, old.streamUrl, old.categoryId, old.drmType, old.drmKey, old.archiveDays, old.catchupSource)) changed += n
+            val drmType = ch.drm?.type
+            val drmKey = ch.drm?.key
+            if (old == null) {
+                fresh += ChannelEntity(providerId = providerId, categoryId = catId, remoteId = ch.remoteId, name = ch.name,
+                    logo = ch.logo, number = ch.number, tvgId = ch.tvgId, streamUrl = ch.streamUrl, drmType = drmType, drmKey = drmKey, archiveDays = ch.archiveDays, catchupSource = ch.catchupSource)
+            } else if (old.name != ch.name || old.logo != ch.logo || old.number != ch.number || old.tvgId != ch.tvgId ||
+                old.streamUrl != ch.streamUrl || old.categoryId != catId || old.drmType != drmType || old.drmKey != drmKey ||
+                old.archiveDays != ch.archiveDays || old.catchupSource != ch.catchupSource
+            ) {
+                changed += ChannelFromProvider(old.id, ch.name, ch.logo, ch.number, ch.tvgId, ch.streamUrl, catId, drmType, drmKey, ch.archiveDays, ch.catchupSource)
             }
         }
         val writes = fresh.size + changed.size
-        fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
-        changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
+        var idx = 0
+        while (idx < fresh.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, fresh.size)
+            dao.upsert(fresh.subList(idx, end))
+            saved(end, writes)
+            idx = end
+        }
+        idx = 0
+        while (idx < changed.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, changed.size)
+            dao.updateFromProvider(changed.subList(idx, end))
+            saved(fresh.size + end, writes)
+            idx = end
+        }
         if (!preserveExisting) {
-            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            existing.values.filter { it.remoteId !in keep && it.categoryId !in keepIds }.map { it.id }.chunked(SQL_DELETE_CHUNK).forEach { ids ->
+            val gone = ArrayList<Long>()
+            for (e in existingList) {
+                if (e.remoteId !in keep && e.categoryId !in keepIds) gone += e.id
+            }
+            var gIdx = 0
+            while (gIdx < gone.size) {
+                val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
+                val ids = gone.subList(gIdx, end)
                 db.withTransaction { dao.unmergeFrom(ids); dao.deleteIds(ids); db.favouriteDao().deleteForItems(providerId, Kind.LIVE, ids) }
+                gIdx = end
             }
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=LIVE (partial response; retained existing entries)")
@@ -293,30 +335,54 @@ class CatalogueSync(
         val unique = movies.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.MOVIE, unique.map { it.categoryRemoteId })
         val dao = db.movieDao()
+        // Read existing rows ONCE before category pruning to avoid two full-table scans on huge catalogues.
+        val existingList = dao.byProvider(providerId)
         val originallyNullCategoryIds = if (!preserveExisting) {
-            dao.byProvider(providerId).mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
+            existingList.mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
         } else {
             emptySet()
         }
         val c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats) }
-        val existing = dao.byProvider(providerId).associateBy { it.remoteId }
+        val existing = HashMap<String, MovieEntity>(existingList.size * 4 / 3 + 1)
+        for (e in existingList) existing[e.remoteId] = e
         val t = now()
-        val fresh = ArrayList<MovieEntity>(); val changed = ArrayList<MovieFromProvider>()
-        unique.forEach { m ->
+        val fresh = ArrayList<MovieEntity>()
+        val changed = ArrayList<MovieFromProvider>()
+        for (m in unique) {
             val catId = c.idByRemote[resolve(m.categoryRemoteId)]
             val old = existing[m.remoteId]
-            if (old == null) fresh += MovieEntity(providerId = providerId, categoryId = catId, remoteId = m.remoteId, name = m.name,
-                poster = m.poster, year = m.year, rating = m.rating, streamUrl = m.streamUrl, addedAt = m.added ?: t)
-            // The provider's date replaces when the app first saw it (all items of a fresh install share that).
-            else MovieFromProvider(old.id, m.name, m.poster, m.year, m.rating, m.streamUrl, catId, m.added ?: old.addedAt).let { n ->
-                if (n != MovieFromProvider(old.id, old.name, old.poster, old.year, old.rating, old.streamUrl, old.categoryId, old.addedAt)) changed += n
+            if (old == null) {
+                fresh += MovieEntity(providerId = providerId, categoryId = catId, remoteId = m.remoteId, name = m.name,
+                    poster = m.poster, year = m.year, rating = m.rating, streamUrl = m.streamUrl, addedAt = m.added ?: t)
+            } else {
+                val effectiveOldCatId = if (old.categoryId != null && old.categoryId in c.deletedIds) null else old.categoryId
+                val nextAdded = m.added ?: old.addedAt
+                if (old.name != m.name || old.poster != m.poster || old.year != m.year || old.rating != m.rating ||
+                    old.streamUrl != m.streamUrl || effectiveOldCatId != catId || old.addedAt != nextAdded
+                ) {
+                    changed += MovieFromProvider(old.id, m.name, m.poster, m.year, m.rating, m.streamUrl, catId, nextAdded)
+                }
             }
         }
         val writes = fresh.size + changed.size
-        fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
-        changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
+        var idx = 0
+        while (idx < fresh.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, fresh.size)
+            dao.upsert(fresh.subList(idx, end))
+            saved(end, writes)
+            idx = end
+        }
+        idx = 0
+        while (idx < changed.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, changed.size)
+            dao.updateFromProvider(changed.subList(idx, end))
+            saved(fresh.size + end, writes)
+            idx = end
+        }
         if (!preserveExisting) {
-            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
             // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
             // while they have favourites or watch progress.
@@ -327,17 +393,24 @@ class CatalogueSync(
             } else {
                 emptySet()
             }
-            existing.values
-                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.id in originallyNullCategoryIds && it.id in protectedUncategorisedIds) }
-                .map { it.id }
-                .chunked(SQL_DELETE_CHUNK)
-                .forEach { ids ->
-                    db.withTransaction {
-                        dao.deleteIds(ids)
-                        db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
-                        db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
-                    }
+            val gone = ArrayList<Long>()
+            for (e in existingList) {
+                val curCat = if (e.categoryId != null && e.categoryId in c.deletedIds) null else e.categoryId
+                if (e.remoteId !in keep && curCat !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                    gone += e.id
                 }
+            }
+            var gIdx = 0
+            while (gIdx < gone.size) {
+                val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
+                val ids = gone.subList(gIdx, end)
+                db.withTransaction {
+                    dao.deleteIds(ids)
+                    db.favouriteDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                    db.progressDao().deleteForItems(providerId, Kind.MOVIE, ids)
+                }
+                gIdx = end
+            }
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
@@ -357,29 +430,53 @@ class CatalogueSync(
         val unique = series.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(cats, Kind.SERIES, unique.map { it.categoryRemoteId })
         val dao = db.seriesDao()
+        val existingList = dao.byProvider(providerId)
         val originallyNullCategoryIds = if (!preserveExisting) {
-            dao.byProvider(providerId).mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
+            existingList.mapNotNullTo(HashSet()) { if (it.categoryId == null) it.id else null }
         } else {
             emptySet()
         }
         val c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats) }
-        val existing = dao.byProvider(providerId).associateBy { it.remoteId }
+        val existing = HashMap<String, SeriesEntity>(existingList.size * 4 / 3 + 1)
+        for (e in existingList) existing[e.remoteId] = e
         val t = now()
-        val fresh = ArrayList<SeriesEntity>(); val changed = ArrayList<SeriesFromProvider>()
-        unique.forEach { s ->
+        val fresh = ArrayList<SeriesEntity>()
+        val changed = ArrayList<SeriesFromProvider>()
+        for (s in unique) {
             val catId = c.idByRemote[resolve(s.categoryRemoteId)]
             val old = existing[s.remoteId]
-            if (old == null) fresh += SeriesEntity(providerId = providerId, categoryId = catId, remoteId = s.remoteId, name = s.name,
-                poster = s.poster, year = s.year, rating = s.rating, addedAt = s.added ?: t)
-            else SeriesFromProvider(old.id, s.name, s.poster, s.year, s.rating, catId, s.added ?: old.addedAt).let { n ->
-                if (n != SeriesFromProvider(old.id, old.name, old.poster, old.year, old.rating, old.categoryId, old.addedAt)) changed += n
+            if (old == null) {
+                fresh += SeriesEntity(providerId = providerId, categoryId = catId, remoteId = s.remoteId, name = s.name,
+                    poster = s.poster, year = s.year, rating = s.rating, addedAt = s.added ?: t)
+            } else {
+                val effectiveOldCatId = if (old.categoryId != null && old.categoryId in c.deletedIds) null else old.categoryId
+                val nextAdded = s.added ?: old.addedAt
+                if (old.name != s.name || old.poster != s.poster || old.year != s.year || old.rating != s.rating ||
+                    effectiveOldCatId != catId || old.addedAt != nextAdded
+                ) {
+                    changed += SeriesFromProvider(old.id, s.name, s.poster, s.year, s.rating, catId, nextAdded)
+                }
             }
         }
         val writes = fresh.size + changed.size
-        fresh.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.upsert(it); saved(minOf((i + 1) * WRITE_CHUNK, fresh.size), writes) }
-        changed.chunked(WRITE_CHUNK).forEachIndexed { i, it -> dao.updateFromProvider(it); saved(fresh.size + minOf((i + 1) * WRITE_CHUNK, changed.size), writes) }
+        var idx = 0
+        while (idx < fresh.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, fresh.size)
+            dao.upsert(fresh.subList(idx, end))
+            saved(end, writes)
+            idx = end
+        }
+        idx = 0
+        while (idx < changed.size) {
+            currentCoroutineContext().ensureActive()
+            val end = minOf(idx + WRITE_CHUNK, changed.size)
+            dao.updateFromProvider(changed.subList(idx, end))
+            saved(fresh.size + end, writes)
+            idx = end
+        }
         if (!preserveExisting) {
-            val keep = unique.mapTo(HashSet()) { it.remoteId }
+            val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
             // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
             // while they have favourites or watch progress.
@@ -390,17 +487,24 @@ class CatalogueSync(
             } else {
                 emptySet()
             }
-            existing.values
-                .filter { it.remoteId !in keep && it.categoryId !in keepIds && !(it.id in originallyNullCategoryIds && it.id in protectedUncategorisedIds) }
-                .map { it.id }
-                .chunked(SQL_DELETE_CHUNK)
-                .forEach { ids ->
-                    db.withTransaction {
-                        dao.deleteIds(ids)
-                        db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
-                        db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
-                    }
+            val gone = ArrayList<Long>()
+            for (e in existingList) {
+                val curCat = if (e.categoryId != null && e.categoryId in c.deletedIds) null else e.categoryId
+                if (e.remoteId !in keep && curCat !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                    gone += e.id
                 }
+            }
+            var gIdx = 0
+            while (gIdx < gone.size) {
+                val end = minOf(gIdx + SQL_DELETE_CHUNK, gone.size)
+                val ids = gone.subList(gIdx, end)
+                db.withTransaction {
+                    dao.deleteIds(ids)
+                    db.favouriteDao().deleteForItems(providerId, Kind.SERIES, ids)
+                    db.progressDao().deleteForItems(providerId, Kind.SERIES, ids) // series progress rows are keyed by the series id
+                }
+                gIdx = end
+            }
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }

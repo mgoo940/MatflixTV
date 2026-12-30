@@ -62,6 +62,7 @@ data class TmdbTitle(val key: String, val genres: List<Int>, val popularity: Dou
 }
 
 private val YEAR_IN_NAME = Regex("[(\\[]((?:19|20)\\d{2})[)\\]]")
+private val LEADING_ARTICLE = Regex("^(?:the|a|an)\\s+")
 
 /** "MOVIE|title|year" for a playlist [name] (its tags and year cleaned off; the year in the name first, else [year]); null = no title. */
 fun tmdbKey(series: Boolean, name: String, year: Int?): String? {
@@ -90,6 +91,41 @@ data class TmdbVideo(
     val language: String?,
     val name: String,
     val size: Int,
+)
+
+enum class CreditRole { CAST, DIRECTOR, PRODUCER }
+
+data class TmdbPerson(
+    val id: Long,
+    val name: String,
+    val role: CreditRole,
+    val subtitle: String? = null,
+    val profileUrl: String? = null,
+)
+
+data class TmdbCredits(
+    val people: List<TmdbPerson>,
+)
+
+data class TmdbCreditTitle(
+    val tmdbId: Long,
+    val series: Boolean,
+    val title: String,
+    val year: Int?,
+    val popularity: Double,
+)
+
+data class TmdbPersonCredits(
+    val starring: List<TmdbCreditTitle>,
+    val directedProduced: List<TmdbCreditTitle>,
+)
+
+data class TmdbRecommendation(
+    val tmdbId: Long,
+    val series: Boolean,
+    val title: String,
+    val year: Int?,
+    val popularity: Double,
 )
 
 class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "https://api.themoviedb.org/".toHttpUrl()) {
@@ -142,7 +178,7 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         if (candidates.isEmpty()) return null
 
         val exact = candidates.filter { it.primaryNorm == targetNorm || (it.origNorm.isNotEmpty() && it.origNorm == targetNorm) }
-        val stripArticle = { s: String -> s.replaceFirst(Regex("^(?:the|a|an)\\s+"), "").trim() }
+        val stripArticle = { s: String -> s.replaceFirst(LEADING_ARTICLE, "").trim() }
         val targetNoArticle = stripArticle(targetNorm)
         val article = if (exact.isEmpty() && targetNoArticle.isNotEmpty()) {
             candidates.filter {
@@ -280,7 +316,7 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         if (candidates.isEmpty()) return null
 
         val exact = candidates.filter { it.primaryNorm == targetNorm || (it.origNorm.isNotEmpty() && it.origNorm == targetNorm) }
-        val stripArticle = { s: String -> s.replaceFirst(Regex("^(?:the|a|an)\\s+"), "").trim() }
+        val stripArticle = { s: String -> s.replaceFirst(LEADING_ARTICLE, "").trim() }
         val targetNoArticle = stripArticle(targetNorm)
         val article = if (exact.isEmpty() && targetNoArticle.isNotEmpty()) {
             candidates.filter {
@@ -368,11 +404,165 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         }
     }
 
+    /** Looks up the IMDb ID (`tt...`) for a TMDB movie or TV series via `/3/{movie|tv}/{id}/external_ids`. */
+    suspend fun externalImdbId(key: String, series: Boolean, tmdbId: Long): String? {
+        if (tmdbId <= 0L) return null
+        val url = base.newBuilder()
+            .addPathSegments(if (series) "3/tv/$tmdbId/external_ids" else "3/movie/$tmdbId/external_ids")
+            .build()
+        val obj = json.parseToJsonElement(get(key, url)).jsonObject
+        return IntroDbClient.normalizeImdbId(obj["imdb_id"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    /**
+     * Fetches directors, producers, and top billed cast for a movie or TV series.
+     * For TV shows, prefers `aggregate_credits` and falls back to `credits`.
+     */
+    suspend fun credits(key: String, series: Boolean, tmdbId: Long): TmdbCredits {
+        if (tmdbId <= 0L) return TmdbCredits(emptyList())
+        val obj = if (series) {
+            runCatching {
+                val aggUrl = base.newBuilder().addPathSegments("3/tv/$tmdbId/aggregate_credits").build()
+                json.parseToJsonElement(get(key, aggUrl)).jsonObject
+            }.getOrElse {
+                val url = base.newBuilder().addPathSegments("3/tv/$tmdbId/credits").build()
+                json.parseToJsonElement(get(key, url)).jsonObject
+            }
+        } else {
+            val url = base.newBuilder().addPathSegments("3/movie/$tmdbId/credits").build()
+            json.parseToJsonElement(get(key, url)).jsonObject
+        }
+
+        val seen = HashSet<Long>()
+        val directors = ArrayList<TmdbPerson>()
+        val producers = ArrayList<TmdbPerson>()
+        val cast = ArrayList<TmdbPerson>()
+
+        fun profileUrl(o: kotlinx.serialization.json.JsonObject): String? =
+            o["profile_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.startsWith("/") }?.let { "$IMAGE_BASE_W185$it" }
+
+        // Crew: Directors / Series Directors first, then Producers / Executive Producers / Showrunners
+        for (el in obj["crew"]?.jsonArray.orEmpty()) {
+            val o = el as? kotlinx.serialization.json.JsonObject ?: continue
+            val id = o["id"]?.jsonPrimitive?.longOrNull ?: continue
+            val name = o["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val jobs = buildList {
+                o["job"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                for (j in o["jobs"]?.jsonArray.orEmpty()) {
+                    (j as? kotlinx.serialization.json.JsonObject)?.get("job")?.jsonPrimitive?.contentOrNull
+                        ?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                }
+            }
+            val isDirector = jobs.any { it.equals("Director", ignoreCase = true) || it.equals("Series Director", ignoreCase = true) }
+            val isProducer = jobs.any {
+                it.equals("Producer", ignoreCase = true) ||
+                    it.equals("Executive Producer", ignoreCase = true) ||
+                    it.equals("Creator", ignoreCase = true) ||
+                    it.equals("Showrunner", ignoreCase = true)
+            }
+            if (isDirector && directors.size < 4 && seen.add(id)) {
+                directors += TmdbPerson(id = id, name = name, role = CreditRole.DIRECTOR, subtitle = null, profileUrl = profileUrl(o))
+            } else if (isProducer && producers.size < 4 && seen.add(id)) {
+                producers += TmdbPerson(id = id, name = name, role = CreditRole.PRODUCER, subtitle = null, profileUrl = profileUrl(o))
+            }
+        }
+
+        // Cast: top billed actors
+        for (el in obj["cast"]?.jsonArray.orEmpty()) {
+            if (cast.size >= 16) break
+            val o = el as? kotlinx.serialization.json.JsonObject ?: continue
+            val id = o["id"]?.jsonPrimitive?.longOrNull ?: continue
+            if (!seen.add(id)) continue
+            val name = o["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val character = o["character"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: o["roles"]?.jsonArray?.firstOrNull()?.let { r ->
+                    (r as? kotlinx.serialization.json.JsonObject)?.get("character")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            cast += TmdbPerson(id = id, name = name, role = CreditRole.CAST, subtitle = character, profileUrl = profileUrl(o))
+        }
+
+        return TmdbCredits(people = directors + producers + cast)
+    }
+
+    /** Fetches combined movie + TV credits for a person, split into acting vs directing/producing. */
+    suspend fun personCredits(key: String, personId: Long): TmdbPersonCredits {
+        if (personId <= 0L) return TmdbPersonCredits(emptyList(), emptyList())
+        val url = base.newBuilder().addPathSegments("3/person/$personId/combined_credits").build()
+        val root = json.parseToJsonElement(get(key, url)).jsonObject
+
+        fun parseTitle(o: kotlinx.serialization.json.JsonObject): TmdbCreditTitle? {
+            val mediaType = o["media_type"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: return null
+            val isSeries = when (mediaType) {
+                "movie" -> false
+                "tv" -> true
+                else -> return null
+            }
+            val id = o["id"]?.jsonPrimitive?.longOrNull ?: return null
+            val title = o[if (isSeries) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: o[if (isSeries) "original_name" else "original_title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val year = o[if (isSeries) "first_air_date" else "release_date"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+            val pop = o["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+            return TmdbCreditTitle(tmdbId = id, series = isSeries, title = title, year = year, popularity = pop)
+        }
+
+        val starringSeen = HashSet<Pair<Boolean, Long>>()
+        val starring = root["cast"]?.jsonArray.orEmpty().mapNotNull { el ->
+            val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+            val t = parseTitle(o) ?: return@mapNotNull null
+            if (!starringSeen.add(t.series to t.tmdbId)) null else t
+        }.sortedByDescending { it.popularity }
+
+        val crewSeen = HashSet<Pair<Boolean, Long>>()
+        val directedProduced = root["crew"]?.jsonArray.orEmpty().mapNotNull { el ->
+            val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+            val job = o["job"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val keep = job.equals("Director", ignoreCase = true) ||
+                job.equals("Series Director", ignoreCase = true) ||
+                job.equals("Producer", ignoreCase = true) ||
+                job.equals("Executive Producer", ignoreCase = true) ||
+                job.equals("Creator", ignoreCase = true) ||
+                job.equals("Showrunner", ignoreCase = true)
+            if (!keep) return@mapNotNull null
+            val t = parseTitle(o) ?: return@mapNotNull null
+            if (!crewSeen.add(t.series to t.tmdbId)) null else t
+        }.sortedByDescending { it.popularity }
+
+        return TmdbPersonCredits(starring = starring, directedProduced = directedProduced)
+    }
+
+    /** Fetches TMDB recommendations for a movie or TV series, falling back to `similar` when empty. */
+    suspend fun recommendations(key: String, series: Boolean, tmdbId: Long): List<TmdbRecommendation> {
+        if (tmdbId <= 0L) return emptyList()
+        fun parse(body: String): List<TmdbRecommendation> =
+            json.parseToJsonElement(body).jsonObject["results"]?.jsonArray.orEmpty().mapNotNull { el ->
+                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                val id = o["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+                val title = o[if (series) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val year = o[if (series) "first_air_date" else "release_date"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+                val pop = o["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                TmdbRecommendation(tmdbId = id, series = series, title = title, year = year, popularity = pop)
+            }
+
+        val recUrl = base.newBuilder()
+            .addPathSegments(if (series) "3/tv/$tmdbId/recommendations" else "3/movie/$tmdbId/recommendations")
+            .build()
+        val recs = runCatching { parse(get(key, recUrl)) }.getOrDefault(emptyList())
+        if (recs.isNotEmpty()) return recs
+
+        val simUrl = base.newBuilder()
+            .addPathSegments(if (series) "3/tv/$tmdbId/similar" else "3/movie/$tmdbId/similar")
+            .build()
+        return runCatching { parse(get(key, simUrl)) }.getOrDefault(emptyList())
+    }
+
     companion object {
         const val MIN_VOTES = 10L
         const val IMAGE_BASE_W780 = "https://image.tmdb.org/t/p/w780"
         const val IMAGE_BASE_W500 = "https://image.tmdb.org/t/p/w500"
         const val IMAGE_BASE_W342 = "https://image.tmdb.org/t/p/w342"
+        const val IMAGE_BASE_W185 = "https://image.tmdb.org/t/p/w185"
     }
 }
 
