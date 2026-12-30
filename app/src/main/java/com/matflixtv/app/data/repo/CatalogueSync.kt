@@ -176,10 +176,11 @@ class CatalogueSync(
             val v = counts.values.toList()
             progress(v.sumOf { it.first }, if (v.size == cats.size && v.all { it.second != null }) v.sumOf { it.second!! } else null)
         }
-        val libs = cats.map { c -> async {
+        val libs = cats.map { c -> async<Library<T>?> {
             val p = fetch(c.remoteId, since, report(c.remoteId)) ?: return@async null
             val mine = have[c.remoteId].orEmpty()
             when {
+                p.failed -> Library<T>(emptyList(), setOf(c.remoteId))
                 !p.changesOnly -> Library(p.items, emptySet())
                 mine.size + p.items.count { id(it) !in mine } == p.total -> Library(p.items, setOf(c.remoteId))
                 else -> Library(fetch(c.remoteId, null, report(c.remoteId))!!.items, emptySet()) // something was removed: the whole library

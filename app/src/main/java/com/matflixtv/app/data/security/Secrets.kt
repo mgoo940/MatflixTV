@@ -5,11 +5,16 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
@@ -20,9 +25,21 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 object Secrets {
     private const val PREFIX = "enc1:"
     private const val ALIAS = "iptv_credentials"
+    private const val HMAC_PREFIX = "hmac1:"
+    private const val HMAC_FALLBACK_PREFIX = "hmac-mem:"
+    private const val HMAC_ALIAS = "matflix_cred_hmac_v1"
     private const val TAG = "MatflixSecrets"
     // Keystore calls are slow on TV boxes; the provider rows are read on every change, so remember results.
     private val plain = ConcurrentHashMap<String, String>()
+    private val hmacLock = Any()
+
+    // Ephemeral per-process 256-bit HMAC key used strictly when AndroidKeyStore is absent (JVM unit tests)
+    // or fails on a device with a broken hardware keystore. Never hardcoded and never an unkeyed digest.
+    private val ephemeralHmacKey: SecretKey by lazy {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        SecretKeySpec(bytes, "HmacSHA256")
+    }
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -34,7 +51,22 @@ object Secrets {
         }.generateKey()
     }
 
+    private fun hmacKey(): SecretKey = synchronized(hmacLock) {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(HMAC_ALIAS, null) as? SecretKey)?.let { return@synchronized it }
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply {
+            init(
+                KeyGenParameterSpec.Builder(HMAC_ALIAS, KeyProperties.PURPOSE_SIGN)
+                    .setKeySize(256)
+                    .build(),
+            )
+        }.generateKey()
+    }
+
     fun isEncrypted(s: String?) = s?.startsWith(PREFIX) == true
+
+    fun isKeyedHmacDigest(digest: String?): Boolean =
+        digest != null && (digest.startsWith(HMAC_PREFIX) || digest.startsWith(HMAC_FALLBACK_PREFIX))
 
     // shortcut: with no AndroidKeyStore (JVM unit tests only; every Android TV box has one) values stay plain.
     private val available by lazy { runCatching { KeyStore.getInstance("AndroidKeyStore") }.isSuccess }
@@ -58,6 +90,32 @@ object Secrets {
             String(c.doFinal(bytes, 12, bytes.size - 12))
         }.onSuccess { plain[s] = it }.onFailure { Log.e(TAG, "Decrypt failed; the login must be entered again", it) }.getOrNull()
     }
+
+    /**
+     * Computes a device-bound keyed HMAC-SHA256 fingerprint backed by the Android Keystore (API 23+).
+     * Falls back to a per-process ephemeral random HMAC key only when AndroidKeyStore is unavailable
+     * (e.g. JVM unit tests) or faulty. Never logs or leaks [message].
+     */
+    fun hmacSha256(message: String): String {
+        val data = message.toByteArray(Charsets.UTF_8)
+        if (available) {
+            val keystoreMac = runCatching {
+                val mac = Mac.getInstance("HmacSHA256")
+                mac.init(hmacKey())
+                HMAC_PREFIX + mac.doFinal(data).toHex()
+            }.onFailure { Log.w(TAG, "Keystore HMAC unavailable; using ephemeral process HMAC key") }.getOrNull()
+            if (keystoreMac != null) return keystoreMac
+        }
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(ephemeralHmacKey)
+        return HMAC_FALLBACK_PREFIX + mac.doFinal(data).toHex()
+    }
+
+    /** Constant-time UTF-8 string comparison for verifying cryptographic digests/MACs. */
+    fun constantTimeEquals(a: String, b: String): Boolean =
+        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(Locale.ROOT, it) }
 }
 
 /** Stand-ins for the Xtream login in saved stream and guide links; [withLogin] puts the real one back at use time. */

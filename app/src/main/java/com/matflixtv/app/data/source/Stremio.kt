@@ -476,6 +476,9 @@ class StremioSource(
     @Volatile private var addonCache: List<StremioAddon>? = null
     @Volatile private var usingFallbackAddons: Boolean = false
     @Volatile private var cachedSessionRevision: Long = -1L
+    private val failedCatalogCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    override suspend fun skipped(): Int = failedCatalogCount.get()
 
     private suspend fun refreshActiveAuthKey(): String {
         val resolved = resolveAuthKey?.invoke()?.takeIf { it.isNotBlank() }
@@ -709,7 +712,14 @@ class StremioSource(
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (it: Throwable) {
+                        failedCatalogCount.incrementAndGet()
                         runCatching { android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})") }
+                        sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
+                            providerId = providerId,
+                            operation = "catalog",
+                            isAddon = true,
+                            expectedGeneration = session?.generation,
+                        )
                         emptyList()
                     }
                 }
@@ -733,16 +743,27 @@ class StremioSource(
     private suspend fun <T> catalog(kind: Kind, cat: String, fetched: (Int, Int?) -> Unit, make: (JsonElement, String) -> T): LibraryPage<T> {
         val (a, c) = catalogs(kind).first { it.second.key == cat }
         val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
+        var failed = false
         val metas = try {
             items(a, c, fetched)
         } catch (ce: CancellationException) {
             throw ce
         } catch (it: Throwable) {
+            failed = true
+            failedCatalogCount.incrementAndGet()
             runCatching { android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})") }
+            sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
+                providerId = providerId,
+                operation = "catalog",
+                isAddon = true,
+                expectedGeneration = session?.generation,
+            )
             emptyList()
         }
         checkSessionCurrent(session)
-        return metas.filter { it.str("id") != null }.map { make(it, cat) }.let { LibraryPage(it, it.size, changesOnly = false) }
+        return metas.filter { it.str("id") != null }.map { make(it, cat) }.let {
+            LibraryPage(it, it.size, changesOnly = false, failed = failed)
+        }
     }
 
     private suspend fun meta(type: String, id: String, allowBackgroundPrompt: Boolean = true): JsonElement? {

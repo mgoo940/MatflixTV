@@ -52,6 +52,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import com.matflixtv.app.AppContainer
 import com.matflixtv.app.R
@@ -82,8 +83,10 @@ sealed interface ServerStep {
     data class ConfirmAccountReplace(val previousIdentity: String, val newIdentity: String) : ServerStep
     /** Automatic Matflix TV Stremio onboarding authentication in progress. */
     data object AutoConnecting : ServerStep
-    /** Automatic Matflix TV Stremio onboarding authentication succeeded; transitions to [nextLibraries] or Done on Next. */
-    data class AutoConnected(val nextLibraries: Libraries? = null) : ServerStep
+    /** Retrieving and importing all available Stremio movie and TV series catalogues. */
+    data object SettingUpStremio : ServerStep
+    /** Streamlined confirmation shown after Stremio linking and catalogue import finish. */
+    data class AutoConnected(val partialNotice: String? = null) : ServerStep
     data class Adding(val progress: String) : ServerStep
     data class Done(val text: String, @StringRes val titleRes: Int = R.string.set_b_plex_added) : ServerStep
     data class Failed(val text: String) : ServerStep
@@ -301,6 +304,7 @@ class StremioAddFlow(
     c: AppContainer,
     scope: CoroutineScope,
     private val authOverride: com.matflixtv.app.data.source.StremioAuth? = null,
+    private val syncOverride: (suspend (Long) -> com.matflixtv.app.data.repo.SyncResult)? = null,
 ) : ServerAddFlow(c, scope, "Stremio"), PasswordSignIn, AddressFirst {
     override val usePasswordRes = R.string.set_b_stremio_use_password
     override val userRes = R.string.set_b_email
@@ -396,15 +400,25 @@ class StremioAddFlow(
                     return@launchStep
                 }
 
-                val (key, verifiedIdentity, verifiedAddons) = kotlinx.coroutines.withTimeout(timeoutMs) {
+                val (key, verifiedIdentity, verifiedAddons, addonsFetchFailed) = kotlinx.coroutines.withTimeout(timeoutMs) {
                     // Exchange credentials in memory without logging or copying the password.
                     val authKey = auth.withPassword(stremioEmail, password)
                     val resolvedIdentity = auth.userIdentity(authKey)?.trim()?.takeIf { it.isNotEmpty() }
                     if (evaluateStremioReconnectIdentity(stremioEmail, resolvedIdentity) != StremioReconnectIdentityCheck.MATCHED) {
                         throw IllegalStateException("Stremio account identity verification failed")
                     }
-                    val addonsList = auth.addons(authKey)
-                    Triple(authKey, resolvedIdentity!!, addonsList)
+                    var fetchFailed = false
+                    val addonsList = try {
+                        auth.addons(authKey)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (addonErr: Throwable) {
+                        if (com.matflixtv.app.data.source.isStremioSessionExpiredError(addonErr)) throw addonErr
+                        fetchFailed = true
+                        android.util.Log.w("Stremio", "Add-on collection unavailable during auto-link (${addonErr.javaClass.simpleName}); preserving linked account")
+                        emptyList()
+                    }
+                    AutoAuthPayload(authKey, resolvedIdentity!!, addonsList, fetchFailed)
                 }
 
                 val autoAssoc = com.matflixtv.app.data.source.StremioAutoAssociation(
@@ -419,70 +433,24 @@ class StremioAddFlow(
                         it.url != STREMIO_ADDONS_URL &&
                         com.matflixtv.app.data.source.addonUrls(it.password.orEmpty()) == null
                 }
-
-                val cats = auth.catalogs(verifiedAddons)
-                val linkedProvider: ProviderEntity = if (existingAccount != null) {
-                    if (evaluateStremioReconnectIdentity(existingAccount.username, verifiedIdentity) != StremioReconnectIdentityCheck.MATCHED) {
-                        // Never silently overwrite or duplicate a different existing Stremio account.
-                        autoLinkFailed.value = true
-                        step.value = null
-                        return@launchStep
-                    }
-                    val updated = existingAccount.copy(username = verifiedIdentity, password = key)
-                    c.providerRepository.update(updated)
-                    c.stremioSession.recordAccountLinked(
-                        providerId = existingAccount.id,
-                        email = verifiedIdentity,
-                        authMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO,
-                        authKey = key,
-                        addons = verifiedAddons,
-                        autoAssociation = autoAssoc,
-                    )
-                    c.clearStremioCaches()
-                    updated
-                } else {
-                    val defaultSkip = cats.filter { plexSkipByDefault(it.second) }.map { it.first }.toSet()
-                    val toCreate = ProviderEntity(
-                        name = "Stremio",
-                        type = ProviderType.STREMIO,
-                        url = "https://api.strem.io",
-                        username = verifiedIdentity,
-                        password = key,
-                        userAgent = null,
-                        streamFormat = StreamFormat.TS,
-                        epgOverrideUrls = emptyList(),
-                        lastSync = null,
-                        contentOff = Kind.LIVE.name,
-                        skipLibraries = defaultSkip.joinToString(","),
-                    )
-                    val id = c.providerRepository.add(toCreate)
-                    c.stremioSession.recordAccountLinked(
-                        providerId = id,
-                        email = verifiedIdentity,
-                        authMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO,
-                        authKey = key,
-                        addons = verifiedAddons,
-                        autoAssociation = autoAssoc,
-                    )
-                    c.clearStremioCaches()
-                    toCreate.copy(id = id)
+                if (existingAccount != null &&
+                    evaluateStremioReconnectIdentity(existingAccount.username, verifiedIdentity) != StremioReconnectIdentityCheck.MATCHED
+                ) {
+                    // Never silently overwrite or duplicate a different existing Stremio account.
+                    autoLinkFailed.value = true
+                    step.value = null
+                    return@launchStep
                 }
 
-                pendingVerifiedAddons = verifiedAddons
-                pendingAutoAssociation = autoAssoc
-                lastAuthMethod = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO
-                val nextLibraries = if (cats.isNotEmpty()) {
-                    val initialSkip = linkedProvider.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet()
-                    ServerStep.Libraries(
-                        name = linkedProvider.name,
-                        libs = cats,
-                        skip = initialSkip,
-                        provider = linkedProvider,
-                    )
-                } else {
-                    null
-                }
-                step.value = ServerStep.AutoConnected(nextLibraries = nextLibraries)
+                commitAndSyncStremioAccount(
+                    existingAccount = existingAccount,
+                    key = key,
+                    verifiedIdentity = verifiedIdentity,
+                    verifiedAddons = verifiedAddons,
+                    method = com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO,
+                    autoAssociation = autoAssoc,
+                    addonsFetchFailed = addonsFetchFailed,
+                )
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 if (ce is kotlinx.coroutines.TimeoutCancellationException) {
                     android.util.Log.w("Stremio", "Automatic Stremio onboarding link timed out")
@@ -500,18 +468,130 @@ class StremioAddFlow(
         }
     }
 
-    /** Advances from the automatic-link confirmation screen into catalogue selection (or completes onboarding). */
-    fun proceedFromAutoConnected() {
-        val current = step.value as? ServerStep.AutoConnected ?: return
-        val libs = current.nextLibraries
-        if (libs != null) {
-            step.value = libs
+    private data class AutoAuthPayload(
+        val authKey: String,
+        val verifiedIdentity: String,
+        val addons: List<com.matflixtv.app.data.source.StremioAddon>,
+        val addonsFetchFailed: Boolean,
+    )
+
+    /**
+     * Persists a newly linked (or matching existing) Stremio account with all supported catalogues enabled
+     * (`skipLibraries = ""` for new accounts; existing preferences preserved for already linked accounts),
+     * runs a single bounded catalogue sync while showing [ServerStep.SettingUpStremio], and finishes on
+     * [ServerStep.AutoConnected] without requiring manual catalogue selection.
+     */
+    private suspend fun commitAndSyncStremioAccount(
+        existingAccount: ProviderEntity?,
+        key: String,
+        verifiedIdentity: String,
+        verifiedAddons: List<com.matflixtv.app.data.source.StremioAddon>,
+        method: com.matflixtv.app.data.source.StremioAuthMethod,
+        autoAssociation: com.matflixtv.app.data.source.StremioAutoAssociation?,
+        addonsFetchFailed: Boolean = false,
+    ) {
+        val providerId: Long = if (existingAccount != null) {
+            // Preserve existing catalogue preferences (skipLibraries) when updating an already linked account.
+            val updated = existingAccount.copy(username = verifiedIdentity, password = key)
+            c.providerRepository.update(updated)
+            c.stremioSession.recordAccountLinked(
+                providerId = existingAccount.id,
+                email = verifiedIdentity,
+                authMethod = method,
+                authKey = key,
+                addons = if (addonsFetchFailed) null else verifiedAddons,
+                autoAssociation = autoAssociation,
+                preserveExistingAutoAssociation = autoAssociation == null,
+            )
+            c.clearStremioCaches()
+            existingAccount.id
         } else {
-            step.value = ServerStep.Done(
-                text = c.appContext.getString(R.string.pl_stremio_auto_connected_body_1),
-                titleRes = R.string.pl_stremio_auto_connected_title,
+            // Automatically enable all supported movie and TV series catalogues with no default exclusions.
+            val toCreate = ProviderEntity(
+                name = "Stremio",
+                type = ProviderType.STREMIO,
+                url = "https://api.strem.io",
+                username = verifiedIdentity,
+                password = key,
+                userAgent = null,
+                streamFormat = StreamFormat.TS,
+                epgOverrideUrls = emptyList(),
+                lastSync = null,
+                contentOff = Kind.LIVE.name,
+                skipLibraries = "",
+            )
+            val id = c.providerRepository.add(toCreate)
+            c.stremioSession.recordAccountLinked(
+                providerId = id,
+                email = verifiedIdentity,
+                authMethod = method,
+                authKey = key,
+                addons = if (addonsFetchFailed) null else verifiedAddons,
+                autoAssociation = autoAssociation,
+            )
+            c.clearStremioCaches()
+            id
+        }
+
+        pendingVerifiedAddons = emptyList()
+        pendingAutoAssociation = null
+        lastAuthMethod = method
+        step.value = ServerStep.SettingUpStremio
+
+        val syncOutcome = runCatching { syncStremioProvider(providerId) }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+
+        val partialFailure = addonsFetchFailed ||
+            syncOutcome.isFailure ||
+            (syncOutcome.getOrNull()?.skipped ?: 0) > 0
+        if (syncOutcome.isFailure) {
+            android.util.Log.w(
+                "Stremio",
+                "Stremio linked for provider=$providerId, but initial catalogue import partially failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
             )
         }
+        val notice = if (partialFailure) {
+            c.appContext.getString(R.string.pl_stremio_partial_catalogs_notice)
+        } else {
+            null
+        }
+        step.value = ServerStep.AutoConnected(partialNotice = notice)
+    }
+
+    private suspend fun syncStremioProvider(providerId: Long): com.matflixtv.app.data.repo.SyncResult {
+        syncOverride?.let { return it(providerId) }
+        val customAuth = authOverride ?: return c.providerRepository.syncNow(providerId)
+        val provider = c.db.providerDao().get(providerId)
+            ?: throw NoSuchElementException("No provider $providerId")
+        val source = com.matflixtv.app.data.source.StremioSource(
+            authKey = provider.password.orEmpty(),
+            skip = provider.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet(),
+            auth = customAuth,
+            http = c.http,
+            json = c.json,
+            providerId = provider.id,
+            providerName = provider.name,
+            sessionManager = c.stremioSession,
+            allowAddonFallback = { c.settings.settings.first().allowStremioAddonFallback },
+            resolveAuthKey = { c.db.providerDao().get(provider.id)?.password },
+        )
+        return c.catalogueSync.sync(
+            providerId = providerId,
+            source = source,
+            loads = { k -> c.db.providerDao().get(providerId)?.loads(k) ?: false },
+        ).also {
+            c.db.providerDao().setLastSync(providerId, System.currentTimeMillis())
+            c.stremioSession.recordCatalogRefresh(providerId)
+        }
+    }
+
+    /** Advances directly from the Stremio connected confirmation screen to completion (never opening catalogue checkboxes). */
+    fun proceedFromAutoConnected() {
+        val current = step.value as? ServerStep.AutoConnected ?: return
+        step.value = ServerStep.Done(
+            text = current.partialNotice ?: c.appContext.getString(R.string.pl_stremio_auto_connected_body_1),
+            titleRes = R.string.pl_stremio_auto_connected_title,
+        )
     }
 
     override fun cancel() {
@@ -671,11 +751,16 @@ class StremioAddFlow(
         reconnectProviderId = null
         pendingLegacyReconnect = null
         pendingAccountReplace = null
-        val cats = auth.catalogs(verifiedAddons)
-        if (cats.isEmpty()) { step.value = ServerStep.Failed(c.appContext.getString(R.string.set_b_stremio_no_catalogs)); return }
-        pendingVerifiedAddons = verifiedAddons
-        lastAuthMethod = method
-        libraries("Stremio", cats, ProviderType.STREMIO, "https://api.strem.io", resolvedIdentity.orEmpty(), key)
+        // Automatically enable all supported movie & series catalogues (even when 0 catalogues exist)
+        // and import content immediately without showing a manual catalogue checkbox screen.
+        commitAndSyncStremioAccount(
+            existingAccount = null,
+            key = key,
+            verifiedIdentity = resolvedIdentity.orEmpty(),
+            verifiedAddons = verifiedAddons,
+            method = method,
+            autoAssociation = null,
+        )
     }
 
     /** Completes a legacy reconnect only after the user explicitly confirms the Stremio account identity. */
@@ -736,9 +821,11 @@ class StremioAddFlow(
                 addons = pending.addons,
             )
             c.clearStremioCaches()
-            val syncOutcome = runCatching { c.providerRepository.syncNow(existing.id) }
+            step.value = ServerStep.SettingUpStremio
+            val syncOutcome = runCatching { syncStremioProvider(existing.id) }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-            step.value = if (syncOutcome.isSuccess) {
+            val partial = syncOutcome.isFailure || (syncOutcome.getOrNull()?.skipped ?: 0) > 0
+            step.value = if (!partial) {
                 ServerStep.Done(
                     text = c.appContext.getString(R.string.stremio_replaced),
                     titleRes = R.string.stremio_replaced_title,
@@ -746,7 +833,7 @@ class StremioAddFlow(
             } else {
                 android.util.Log.w(
                     "Stremio",
-                    "Stremio account replaced for provider=${existing.id}, but catalogue refresh failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
+                    "Stremio account replaced for provider=${existing.id}, but catalogue refresh partially failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
                 )
                 ServerStep.Done(
                     text = c.appContext.getString(R.string.stremio_reconnected_sync_failed),
@@ -781,10 +868,11 @@ class StremioAddFlow(
             preserveExistingAutoAssociation = true,
         )
         c.clearStremioCaches()
-        step.value = ServerStep.Adding(c.appContext.getString(R.string.set_b_updating))
-        val syncOutcome = runCatching { c.providerRepository.syncNow(existing.id) }
+        step.value = ServerStep.SettingUpStremio
+        val syncOutcome = runCatching { syncStremioProvider(existing.id) }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-        step.value = if (syncOutcome.isSuccess) {
+        val partial = syncOutcome.isFailure || (syncOutcome.getOrNull()?.skipped ?: 0) > 0
+        step.value = if (!partial) {
             ServerStep.Done(
                 text = c.appContext.getString(R.string.stremio_reconnected),
                 titleRes = R.string.stremio_reconnected_title,
@@ -792,7 +880,7 @@ class StremioAddFlow(
         } else {
             android.util.Log.w(
                 "Stremio",
-                "Stremio reconnected for provider=${existing.id}, but catalogue refresh failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
+                "Stremio reconnected for provider=${existing.id}, but catalogue refresh partially failed (${syncOutcome.exceptionOrNull()?.javaClass?.simpleName})",
             )
             ServerStep.Done(
                 text = c.appContext.getString(R.string.stremio_reconnected_sync_failed),
@@ -988,7 +1076,8 @@ internal fun serverStepHeader(flow: ServerAddFlow, s: ServerStep): Pair<String, 
     is ServerStep.ConfirmReconnect -> stringResource(R.string.stremio_reconnect_confirm_title) to stringResource(R.string.stremio_reconnect_confirm_body, s.identity)
     is ServerStep.ConfirmAccountReplace -> stringResource(R.string.stremio_replace_title) to stringResource(R.string.stremio_replace_body, s.newIdentity, s.previousIdentity)
     ServerStep.AutoConnecting -> stringResource(R.string.pl_stremio_auto_connecting_title) to stringResource(R.string.pl_stremio_auto_connecting_body)
-    is ServerStep.AutoConnected -> stringResource(R.string.pl_stremio_auto_connected_title) to stringResource(R.string.pl_stremio_auto_connected_body_1)
+    ServerStep.SettingUpStremio -> stringResource(R.string.pl_stremio_setting_up_title) to stringResource(R.string.pl_stremio_setting_up_body)
+    is ServerStep.AutoConnected -> stringResource(R.string.pl_stremio_auto_connected_title) to (s.partialNotice ?: stringResource(R.string.pl_stremio_auto_connected_body_1))
     is ServerStep.Adding -> stringResource(R.string.set_b_plex_adding) to s.progress
     is ServerStep.Done -> stringResource(s.titleRes) to s.text
     is ServerStep.Failed -> stringResource(R.string.set_b_plex_failed_title) to s.text
@@ -1215,19 +1304,25 @@ internal fun ServerFlowRows(
 ) {
     val step by flow.step.collectAsState()
     val scope = rememberCoroutineScope()
-    DisposableEffect(flow) { onDispose { if (flow.step.value !is ServerStep.Adding) flow.cancel() } } // stop polling on leaving
+    DisposableEffect(flow) {
+        onDispose {
+            val cur = flow.step.value
+            if (cur !is ServerStep.Adding && cur !is ServerStep.SettingUpStremio) flow.cancel()
+        }
+    } // stop polling on leaving
     // A focused row that is removed throws focus to the groups (and leaves), so focus always moves first to a row that stays:
-    // the top row (Add …) with no step; in Libraries the Continue button; in every other step the bottom row (Cancel, or OK once done).
+    // the top row (Add …) with no step; in Libraries the Continue button; in AutoConnected the Next button; in every other step the bottom row (Cancel, or OK once done).
     val addRow = remember { FocusRequester() }
     val bottom = remember { FocusRequester() }
     val continueFocus = remember { FocusRequester() }
+    val connectedNextFocus = remember { FocusRequester() }
     var addFocused by remember { mutableStateOf(false) }
     fun stay(then: () -> Unit) { runCatching { bottom.requestFocus() }; then() }
     fun close() { flow.cancel(); runCatching { addRow.requestFocus() } } // step is null now, so the Add row takes focus again
     val s = step
     // Add pressed: the focused row became the step's text; hand focus to the bottom row once it's there.
     LaunchedEffect(s != null) {
-        if (s != null && s !is ServerStep.Libraries && addFocused) {
+        if (s != null && s !is ServerStep.Libraries && s !is ServerStep.AutoConnected && s !is ServerStep.SettingUpStremio && s !is ServerStep.AutoConnecting && addFocused) {
             withFrameNanos { }
             runCatching { bottom.requestFocus() }
         }
@@ -1241,8 +1336,17 @@ internal fun ServerFlowRows(
             }
         }
     }
+    // Entering streamlined Stremio connected confirmation: focus the Next button immediately.
+    LaunchedEffect(s is ServerStep.AutoConnected) {
+        if (s is ServerStep.AutoConnected) {
+            for (i in 0 until 8) {
+                withFrameNanos { }
+                if (runCatching { connectedNextFocus.requestFocus() }.isSuccess) break
+            }
+        }
+    }
     val (title, expl) = if (s == null) addTitle to addExpl else serverStepHeader(flow, s)
-    // Entering these rows (opening the page, Up from a server below) lands on the Add row, Continue in Libraries, or the bottom row.
+    // Entering these rows (opening the page, Up from a server below) lands on the Add row, Continue in Libraries, Next in AutoConnected, or the bottom row.
     Column(
         modifier
             .focusRequester(top)
@@ -1251,6 +1355,7 @@ internal fun ServerFlowRows(
                     when (flow.step.value) {
                         null -> addRow
                         is ServerStep.Libraries -> continueFocus
+                        is ServerStep.AutoConnected -> connectedNextFocus
                         else -> bottom
                     }
                 }
@@ -1258,6 +1363,25 @@ internal fun ServerFlowRows(
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (s is ServerStep.AutoConnecting || s is ServerStep.SettingUpStremio) {
+            val isSettingUp = s is ServerStep.SettingUpStremio
+            com.matflixtv.app.ui.StremioStatusLoadingCard(
+                title = stringResource(if (isSettingUp) R.string.pl_stremio_setting_up_title else R.string.pl_stremio_auto_connecting_title),
+                body = stringResource(if (isSettingUp) R.string.pl_stremio_setting_up_body else R.string.pl_stremio_auto_connecting_body),
+                containerTag = if (isSettingUp) "settings_stremio_setting_up" else "settings_stremio_auto_connecting",
+                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            )
+            return@Column
+        }
+        if (s is ServerStep.AutoConnected) {
+            com.matflixtv.app.ui.StremioConnectedConfirmationCard(
+                partialNotice = s.partialNotice,
+                nextFocus = connectedNextFocus,
+                onNext = { close() },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            )
+            return@Column
+        }
         // Read live, not from composition: close() focuses it in the same call that clears the step. Stays focusable only while it still holds focus (the hand-off above).
         SettingRow(
             title,

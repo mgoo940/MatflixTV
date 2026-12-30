@@ -121,10 +121,23 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
             com.matflixtv.app.data.support.PhoneField(key, if (secret && edit) "$label ($keep)" else label, value, secret, t.map { it.name }.toSet())
         val x = ProviderType.XTREAM; val m = ProviderType.M3U; val st = ProviderType.STALKER; val d = ProviderType.DISPATCHARR
         val fields = if (!edit) {
-            listOf(
-                f("user", stringResource(R.string.set_b_username), user, false, x),
-                f("pass", stringResource(R.string.set_b_password), "", true, x),
-            )
+            buildList {
+                add(f("user", stringResource(R.string.set_b_username), user, false, x))
+                add(f("pass", stringResource(R.string.set_b_password), "", true, x))
+                if (firstRun) {
+                    add(
+                        com.matflixtv.app.data.support.PhoneField(
+                            key = PHONE_AUTO_LINK_STREMIO_KEY,
+                            label = stringResource(R.string.matflix_stremio_consent_title),
+                            secret = false,
+                            types = setOf(x.name),
+                            checkbox = true,
+                            checked = autoLinkStremioConsent,
+                            hint = stringResource(R.string.matflix_stremio_consent_body),
+                        ),
+                    )
+                }
+            }
         } else {
             listOf(
                 f("murl", stringResource(R.string.set_b_playlist_url), url.takeIf { type == m }.orEmpty(), edit, m), // an M3U address often holds the login
@@ -143,6 +156,7 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                 f("name", stringResource(R.string.set_b_name_optional), name, false, m, st, d),
             )
         }
+        val phoneSubmitLabel = if (!edit) stringResource(R.string.set_b_matflix_sign_in) else stringResource(R.string.set_b_phone_send)
         com.matflixtv.app.ui.settings.PhoneFormQr(if (edit) "editplaylist" else "addplaylist",
             if (editing == null) stringResource(R.string.set_b_matflix_sign_in_title) else stringResource(R.string.set_b_edit_playlist, editing.name),
             emptyList(), if (edit) type.name else ProviderType.XTREAM.name, fields,
@@ -160,8 +174,9 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                         pass = secret("pass", pass)
                         agent = ""
                         name = MatflixConfig.XTREAM_PLAYLIST_NAME
+                        val phoneConsent = if (firstRun) parseExplicitPhoneConsent(form[PHONE_AUTO_LINK_STREMIO_KEY]) else false
+                        if (firstRun) autoLinkStremioConsent = phoneConsent
                         if (user.isNotBlank() && pass.isNotBlank()) {
-                            val consentVisible = firstRun && page == SetupPage.FORM
                             vm.save(
                                 ProviderType.XTREAM,
                                 effectiveUrl,
@@ -172,7 +187,7 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                                 editing,
                                 MatflixConfig.XTREAM_PLAYLIST_NAME,
                                 contentOff,
-                                autoLinkStremioConsent = consentVisible && autoLinkStremioConsent,
+                                autoLinkStremioConsent = resolvePhoneOnboardingConsent(firstRun, form),
                             )
                             return@PhoneFormQr
                         }
@@ -187,7 +202,7 @@ private fun ProviderForm(vm: AppViewModel, settingsVm: com.matflixtv.app.ui.sett
                     }
                 }
                 if (page == SetupPage.WELCOME) { toSave = true; page = SetupPage.FORM } else runCatching { save.requestFocus() } // one OK on Save from here
-            }, mod)
+            }, mod, sendLabel = phoneSubmitLabel)
     }
     val scroll = rememberScrollState()
     val flow = state.busy || state.countries != null || state.popular != null || state.stremioOffer || state.result != null
@@ -704,3 +719,21 @@ internal fun resolveOnboardingStage(
 
 /** Default provider type selected automatically when signing in to Matflix TV. */
 internal val DEFAULT_ADD_PROVIDER_TYPE = ProviderType.XTREAM
+
+/** Explicit boolean form parameter key submitted by the phone-assisted QR login form for automatic Stremio linking. */
+internal const val PHONE_AUTO_LINK_STREMIO_KEY = "autoLinkStremio"
+
+/**
+ * Strictly parses the explicit Stremio auto-link consent flag submitted by the phone-assisted QR login form.
+ * Only an explicit `"1"` or `"true"` grants consent; `"0"`, `"false"`, missing, blank, or unsupported values
+ * always evaluate to `false` so consent is never inferred from a missing parameter.
+ */
+internal fun parseExplicitPhoneConsent(raw: String?): Boolean =
+    when (raw?.trim()?.lowercase(java.util.Locale.ROOT)) {
+        "1", "true" -> true
+        else -> false
+    }
+
+/** Resolves effective automatic Stremio linking consent for a phone-assisted QR submission during onboarding. */
+internal fun resolvePhoneOnboardingConsent(firstRun: Boolean, submittedForm: Map<String, String>): Boolean =
+    firstRun && parseExplicitPhoneConsent(submittedForm[PHONE_AUTO_LINK_STREMIO_KEY])

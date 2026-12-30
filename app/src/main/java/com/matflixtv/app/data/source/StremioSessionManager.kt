@@ -96,8 +96,9 @@ enum class StremioAuthConfirmOutcome {
 
 /**
  * Credential-free association linking an automatically authenticated Stremio account back to its
- * Matflix TV Xtream playlist. Never stores a second copy of the password — only a one-way SHA-256
- * digest of the playlist credentials so credential edits invalidate automatic reconnection safely.
+ * Matflix TV Xtream playlist. Never stores a second copy of the password — only a device-bound
+ * Keystore-backed HMAC-SHA256 fingerprint of the playlist credentials so credential edits invalidate
+ * automatic reconnection safely.
  */
 data class StremioAutoAssociation(
     val playlistProviderId: Long,
@@ -112,6 +113,13 @@ sealed interface StremioAutoRecoveryResult {
         val newAuthKey: String,
         val verifiedIdentity: String,
         val addons: List<StremioAddon>? = null,
+        val upgradedCredentialDigest: String? = null,
+        /**
+         * Persists the recovered token to Room after final pre-commit revalidation. Invoked by
+         * [StremioSessionManager] only if in-memory session invariants still hold; returning `false`
+         * aborts recovery cleanly without mutating session state.
+         */
+        val commitProvider: (suspend () -> Boolean) = { true },
     ) : StremioAutoRecoveryResult
 
     data class Failed(val reason: String) : StremioAutoRecoveryResult
@@ -571,10 +579,54 @@ class StremioSessionManager(
                 val newKey = result.newAuthKey
                 if (newKey.isBlank() || addonUrls(newKey) != null) return null
                 val newDigest = tokenDigest(newKey)
+                val normalizedId = result.verifiedIdentity.trim().lowercase(Locale.ROOT)
+                val expectedDigest = eligibleMeta.associatedPlaylistCredentialDigest.orEmpty()
+
+                fun canCommitLocked(): Boolean {
+                    if (isRequestStaleLocked(providerId, expiredDigest, expectedGeneration)) return false
+                    val cur = accounts[providerId] ?: return false
+                    if (!cur.autoLinked || !cur.autoReconnectEnabled) return false
+                    if (cur.associatedPlaylistId != eligibleMeta.associatedPlaylistId) return false
+                    val curDigest = cur.associatedPlaylistCredentialDigest ?: return false
+                    if (!Secrets.constantTimeEquals(curDigest, expectedDigest)) return false
+                    val curId = cur.verifiedIdentity?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                    if (curId != null && normalizedId.isNotEmpty() && curId != normalizedId) return false
+                    return true
+                }
+
+                // Pre-commit revalidation BEFORE persisting to Room: abort if the account was
+                // replaced, unlinked, disabled, or had its association invalidated in flight.
+                val preCheckPassed = synchronized(lock) { canCommitLocked() }
+                if (!preCheckPassed) {
+                    logInfo("Aborting stale/invalidated automatic Stremio recovery before DB commit for provider=$providerId")
+                    return if (isStaleSession(providerId, expiredAuthKey, expectedGeneration)) {
+                        StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    } else {
+                        null
+                    }
+                }
+
+                val providerCommitted = try {
+                    result.commitProvider()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    logWarn("Automatic Stremio provider commit failed for provider=$providerId (${t.javaClass.simpleName})")
+                    false
+                }
+                if (!providerCommitted) {
+                    logInfo("Automatic Stremio recovery pre-commit check rejected commit for provider=$providerId")
+                    return if (isStaleSession(providerId, expiredAuthKey, expectedGeneration)) {
+                        StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    } else {
+                        null
+                    }
+                }
+
                 val cleanedUrls = result.addons?.map { it.manifestUrl.trim() }?.filter { it.isNotEmpty() }?.distinct()
                 val ts = now()
                 val committed = synchronized(lock) {
-                    if (isRequestStaleLocked(providerId, expiredDigest, expectedGeneration)) {
+                    if (!canCommitLocked()) {
                         false
                     } else {
                         sessionGenerations[providerId] = (sessionGenerations[providerId] ?: 0L) + 1L
@@ -588,10 +640,10 @@ class StremioSessionManager(
                         if (cleanedUrls != null) {
                             cachedAddonUrls[providerId] = cleanedUrls
                         }
-                        val normalizedId = result.verifiedIdentity.trim().lowercase(Locale.ROOT)
                         accounts[providerId] = cur.copy(
                             email = normalizedId.ifBlank { cur.email },
                             verifiedIdentity = normalizedId.ifBlank { cur.verifiedIdentity },
+                            associatedPlaylistCredentialDigest = result.upgradedCredentialDigest ?: cur.associatedPlaylistCredentialDigest,
                             lastAuthSuccessMs = ts,
                             addons = nextSummaries,
                             fallbackActive = false,
@@ -609,7 +661,11 @@ class StremioSessionManager(
                 }
                 if (!committed) {
                     logInfo("Discarding stale automatic Stremio recovery for provider=$providerId")
-                    StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    if (isStaleSession(providerId, expiredAuthKey, expectedGeneration)) {
+                        StremioAuthConfirmOutcome.IGNORED_STALE_TOKEN
+                    } else {
+                        null
+                    }
                 } else {
                     persistProviderState(providerId, syncAddonUrls = cleanedUrls != null)
                     notifySessionChanged(providerId)
@@ -1301,16 +1357,44 @@ class StremioSessionManager(
             return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
         }
 
-        /**
-         * Computes a one-way SHA-256 digest of a Matflix TV Xtream playlist's normalized server URL,
-         * username, and password so automatic Stremio session recovery can verify that the associated
-         * playlist's credentials have not changed without storing a second copy of the password.
-         */
-        fun playlistCredentialDigest(serverUrl: String?, username: String?, password: String?): String? {
+        private fun playlistCredentialPayload(serverUrl: String?, username: String?, password: String?): String? {
             val normUrl = MatflixConfig.normalizeUrl(serverUrl)?.lowercase(Locale.ROOT) ?: return null
             val user = username?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val pass = password?.takeIf { it.isNotEmpty() } ?: return null
-            return tokenDigest("matflix-xtream-cred|$normUrl|$user|$pass")
+            return "matflix-xtream-cred|$normUrl|$user|$pass"
+        }
+
+        /**
+         * Computes a device-bound Keystore-backed HMAC-SHA256 fingerprint of a Matflix TV Xtream
+         * playlist's normalized server URL, username, and password so automatic Stremio session
+         * recovery can verify that the associated playlist's credentials have not changed without
+         * storing a second copy of the password or exposing an unkeyed offline-guessable hash.
+         */
+        fun playlistCredentialDigest(serverUrl: String?, username: String?, password: String?): String? {
+            val payload = playlistCredentialPayload(serverUrl, username, password) ?: return null
+            return Secrets.hmacSha256(payload)
+        }
+
+        /**
+         * Verifies [recordedDigest] against the playlist's current credentials in constant time.
+         * Supports current Keystore/HMAC-SHA256 fingerprints (`hmac1:` / `hmac-mem:`) as well as
+         * seamless upgrade verification of legacy unprefixed 64-hex SHA-256 digests.
+         */
+        fun verifyPlaylistCredentialDigest(
+            recordedDigest: String?,
+            serverUrl: String?,
+            username: String?,
+            password: String?,
+        ): Boolean {
+            if (recordedDigest.isNullOrBlank()) return false
+            val payload = playlistCredentialPayload(serverUrl, username, password) ?: return false
+            if (Secrets.isKeyedHmacDigest(recordedDigest)) {
+                return Secrets.constantTimeEquals(recordedDigest, Secrets.hmacSha256(payload))
+            }
+            val isLegacyHex = recordedDigest.length == 64 &&
+                recordedDigest.all { it in '0'..'9' || it in 'a'..'f' }
+            if (!isLegacyHex) return false
+            return Secrets.constantTimeEquals(recordedDigest, tokenDigest(payload))
         }
 
         private fun formatAge(deltaMs: Long): String {

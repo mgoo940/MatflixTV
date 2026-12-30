@@ -88,5 +88,5 @@ data class ProgressReport(val kind: com.matflixtv.app.data.model.Kind, val remot
 /** A part-watched movie ([episode] "") or episode of series [remoteId], as the server last saw it ([at] epoch ms). */
 data class ResumePoint(val kind: com.matflixtv.app.data.model.Kind, val remoteId: String, val episode: String, val positionMs: Long, val durationMs: Long, val at: Long)
 
-/** A library's titles; [changesOnly] = only those changed since the asked time, out of [total] the library holds now. */
-class LibraryPage<T>(val items: List<T>, val total: Int, val changesOnly: Boolean)
+/** A library's titles; [changesOnly] = only those changed since the asked time, out of [total] the library holds now. [failed] = fetching this catalogue failed transiently, so previously cached items in this category must be retained. */
+class LibraryPage<T>(val items: List<T>, val total: Int, val changesOnly: Boolean, val failed: Boolean = false)

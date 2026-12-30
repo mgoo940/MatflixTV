@@ -101,10 +101,11 @@ fun OnboardingStremioScreen(
         }
     }
 
-    // Cancel any active linking/polling request if the user leaves this screen (except while committing an add).
+    // Cancel any active linking/polling request if the user leaves this screen (except while committing/importing).
     DisposableEffect(flow) {
         onDispose {
-            if (flow.step.value !is ServerStep.Adding) flow.cancel()
+            val cur = flow.step.value
+            if (cur !is ServerStep.Adding && cur !is ServerStep.SettingUpStremio) flow.cancel()
         }
     }
 
@@ -119,7 +120,7 @@ fun OnboardingStremioScreen(
     // Focus management: AutoConnected focuses Next; intro focuses "Link Stremio account"; Libraries focuses bottom-right Continue;
     // other linking steps focus their primary control or Cancel.
     LaunchedEffect(step?.javaClass) {
-        if (step is ServerStep.AutoConnecting) return@LaunchedEffect
+        if (step is ServerStep.AutoConnecting || step is ServerStep.SettingUpStremio) return@LaunchedEffect
         val target = when (step) {
             null -> linkFocus
             is ServerStep.AutoConnected -> autoNextFocus
@@ -142,7 +143,7 @@ fun OnboardingStremioScreen(
 
     fun skipNow() {
         val current = flow.step.value
-        if (current !is ServerStep.Adding) {
+        if (current !is ServerStep.Adding && current !is ServerStep.SettingUpStremio) {
             val alreadyLinked = current is ServerStep.Libraries && current.provider.id != 0L
             flow.cancel()
             if (alreadyLinked) onLinked() else onSkip()
@@ -152,7 +153,7 @@ fun OnboardingStremioScreen(
     BackHandler {
         val current = flow.step.value
         when {
-            current is ServerStep.Adding -> Unit // avoid interrupting an in-progress provider commit
+            current is ServerStep.Adding || current is ServerStep.SettingUpStremio -> Unit // avoid interrupting an in-progress provider commit/sync
             current is ServerStep.AutoConnecting -> flow.cancel() // allow leaving slow auto-connect to manual options
             current is ServerStep.AutoConnected -> flow.proceedFromAutoConnected()
             current is ServerStep.Libraries && current.provider.id != 0L -> onLinked()
@@ -204,111 +205,27 @@ fun OnboardingStremioScreen(
         }
 
         val current = step
-        if (current is ServerStep.AutoConnecting) {
-            Box(
+        if (current is ServerStep.AutoConnecting || current is ServerStep.SettingUpStremio) {
+            val isSettingUp = current is ServerStep.SettingUpStremio
+            StremioStatusLoadingCard(
+                title = stringResource(if (isSettingUp) R.string.pl_stremio_setting_up_title else R.string.pl_stremio_auto_connecting_title),
+                body = stringResource(if (isSettingUp) R.string.pl_stremio_setting_up_body else R.string.pl_stremio_auto_connecting_body),
+                containerTag = if (isSettingUp) "onboarding_stremio_setting_up" else "onboarding_stremio_auto_connecting",
+                titleTag = if (isSettingUp) "onboarding_stremio_setting_up_title" else "onboarding_stremio_auto_connecting_title",
+                bodyTag = if (isSettingUp) "onboarding_stremio_setting_up_body" else "onboarding_stremio_auto_connecting_body",
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .testTag("onboarding_stremio_auto_connecting"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 380.dp, max = 560.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x660B111C))
-                        .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 36.dp, vertical = 32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Spinner(size = 38.dp, color = colors.accent)
-                    Text(
-                        text = stringResource(R.string.pl_stremio_auto_connecting_title),
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("onboarding_stremio_auto_connecting_title"),
-                    )
-                    Text(
-                        text = stringResource(R.string.pl_stremio_auto_connecting_body),
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = colors.muted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("onboarding_stremio_auto_connecting_body"),
-                    )
-                }
-            }
+                    .fillMaxWidth(),
+            )
         } else if (current is ServerStep.AutoConnected) {
-            Box(
+            StremioConnectedConfirmationCard(
+                partialNotice = current.partialNotice,
+                nextFocus = autoNextFocus,
+                onNext = { flow.proceedFromAutoConnected() },
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .testTag("onboarding_stremio_auto_connected"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 420.dp, max = 600.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x660B111C))
-                        .border(1.dp, SubGreen.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 36.dp, vertical = 30.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(CircleShape)
-                            .background(SubGreenTint)
-                            .border(1.5.dp, SubGreen, CircleShape)
-                            .testTag("onboarding_stremio_success_tick"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "✓",
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SubGreen,
-                        )
-                    }
-                    Text(
-                        text = stringResource(R.string.pl_stremio_auto_connected_title),
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_title"),
-                    )
-                    Text(
-                        text = stringResource(R.string.pl_stremio_auto_connected_body_1),
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = Color(0xE6FFFFFF),
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_1"),
-                    )
-                    Text(
-                        text = stringResource(R.string.pl_stremio_auto_connected_body_2),
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = colors.muted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_2"),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    OnboardingPrimaryActionButton(
-                        label = stringResource(R.string.pl_stremio_auto_connected_next),
-                        modifier = Modifier
-                            .focusRequester(autoNextFocus)
-                            .testTag("onboarding_stremio_next_button"),
-                        onClick = { flow.proceedFromAutoConnected() },
-                    )
-                }
-            }
+                    .fillMaxWidth(),
+            )
         } else if (current == null) {
             if (autoLinkFailed) {
                 Box(
@@ -471,6 +388,147 @@ fun OnboardingStremioScreen(
                     onClick = ::skipNow,
                 )
             }
+        }
+    }
+}
+
+/** Shared Celestial Glass loading card used while authenticating or importing Stremio catalogues. */
+@Composable
+internal fun StremioStatusLoadingCard(
+    title: String,
+    body: String,
+    containerTag: String,
+    modifier: Modifier = Modifier,
+    titleTag: String = "${containerTag}_title",
+    bodyTag: String = "${containerTag}_body",
+) {
+    val colors = LocalTheme.current.colors
+    Box(
+        modifier = modifier.testTag(containerTag),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 380.dp, max = 560.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0x660B111C))
+                .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(16.dp))
+                .padding(horizontal = 36.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Spinner(size = 38.dp, color = colors.accent)
+            Text(
+                text = title,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag(titleTag),
+            )
+            Text(
+                text = body,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = colors.muted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag(bodyTag),
+            )
+        }
+    }
+}
+
+/** Shared green-tick confirmation card shown after automatic or manual Stremio account linking & catalogue import. */
+@Composable
+internal fun StremioConnectedConfirmationCard(
+    partialNotice: String?,
+    nextFocus: FocusRequester,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalTheme.current.colors
+    Box(
+        modifier = modifier.testTag("onboarding_stremio_auto_connected"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 420.dp, max = 600.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0x660B111C))
+                .border(1.dp, SubGreen.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 36.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(SubGreenTint)
+                    .border(1.5.dp, SubGreen, CircleShape)
+                    .testTag("onboarding_stremio_success_tick"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "✓",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SubGreen,
+                )
+            }
+            Text(
+                text = stringResource(R.string.pl_stremio_auto_connected_title),
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("onboarding_stremio_auto_connected_title"),
+            )
+            Text(
+                text = stringResource(R.string.pl_stremio_auto_connected_body_1),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = Color(0xE6FFFFFF),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_1"),
+            )
+            Text(
+                text = stringResource(R.string.pl_stremio_auto_connected_body_2),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = colors.muted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_2"),
+            )
+            if (!partialNotice.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x1EFFFFFF))
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("onboarding_stremio_partial_notice"),
+                ) {
+                    Text(
+                        text = partialNotice,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = Color(0xE6FFFFFF),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            OnboardingPrimaryActionButton(
+                label = stringResource(R.string.pl_stremio_auto_connected_next),
+                modifier = Modifier
+                    .focusRequester(nextFocus)
+                    .testTag("onboarding_stremio_next_button"),
+                onClick = onNext,
+            )
         }
     }
 }

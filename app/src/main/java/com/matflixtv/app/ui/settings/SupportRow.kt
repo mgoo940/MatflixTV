@@ -273,12 +273,12 @@ fun qrImageOrNull(text: String): ImageBitmap? =
  */
 @Composable
 fun PhoneFormQr(path: String, title: String, types: List<String>, type: String, fields: List<com.matflixtv.app.data.support.PhoneField>,
-                onSubmit: (Map<String, String>) -> Unit, modifier: Modifier = Modifier, done: String = stringResource(R.string.set_b_phone_done)) {
+                onSubmit: (Map<String, String>) -> Unit, modifier: Modifier = Modifier, done: String = stringResource(R.string.set_b_phone_done),
+                sendLabel: String = stringResource(R.string.set_b_phone_send)) {
     var server by remember { mutableStateOf<com.matflixtv.app.data.support.PhoneFormServer?>(null) }
     var qr by remember { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember { mutableStateOf(false) }
     var gen by remember { mutableStateOf(0) }
-    val send = stringResource(R.string.set_b_phone_send)
     val now by androidx.compose.runtime.rememberUpdatedState(Triple(fields, type, onSubmit))
     val scope = rememberCoroutineScope()
     LaunchedEffect(gen) {
@@ -287,7 +287,17 @@ fun PhoneFormQr(path: String, title: String, types: List<String>, type: String, 
             runCatching {
                 val addr = lanAddress() ?: return@runCatching null
                 // The server's thread calls back: hand the form to the main thread, then serve a new link (with the new values).
-                com.matflixtv.app.data.support.PhoneFormServer(addr, path, title, types, now.second, now.first, send, done) { form -> scope.launch { now.third(form); gen++ } }
+                com.matflixtv.app.data.support.PhoneFormServer(
+                    addr = addr,
+                    path = path,
+                    title = title,
+                    types = types,
+                    type = now.second,
+                    fields = now.first,
+                    sendLabel = sendLabel,
+                    doneText = done,
+                    fieldsProvider = { now.first },
+                ) { form -> scope.launch { now.third(form); gen++ } }
                     .also { qr = qrImage(it.url) }
             }.getOrNull()
         }

@@ -36,4 +36,61 @@ class PhoneFormTest {
             assertEquals(mapOf("user" to "you", "pass" to "pw"), sent)
         } finally { server.stop() }
     }
+
+    @Test fun phoneLoginCheckboxRendersDefaultCheckedAndSubmitsExplicitConsentValue() {
+        val supportCopy = "Use your Matflix TV credentials to automatically connect and reconnect your associated Stremio account."
+        val fields = listOf(
+            PhoneField("user", "Username", ""),
+            PhoneField("pass", "Password", "", secret = true),
+            PhoneField(
+                key = "autoLinkStremio",
+                label = "Automatically link Stremio",
+                value = "1",
+                checkbox = true,
+                checked = true,
+                hint = supportCopy,
+            ),
+        )
+
+        fun postAndCapture(body: String): Pair<String, Map<String, String>?> {
+            var sent: Map<String, String>? = null
+            val server = PhoneFormServer(
+                java.net.InetAddress.getLoopbackAddress(),
+                "addplaylist",
+                "Sign in to Matflix TV",
+                emptyList(),
+                "",
+                fields,
+                "Sign In",
+                "Sent",
+            ) { sent = it }
+            return try {
+                val html = java.net.URL(server.url).readText()
+                val conn = java.net.URL(server.url).openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.outputStream.use { it.write(body.toByteArray()) }
+                assertEquals(200, conn.responseCode)
+                html to sent
+            } finally {
+                server.stop()
+            }
+        }
+
+        // Checked submission: browser posts hidden 0 followed by checkbox 1 -> later duplicate wins ("1").
+        val (html, checkedSent) = postAndCapture("user=billy&pass=secret&autoLinkStremio=0&autoLinkStremio=1")
+        assertTrue("Must emit hidden fallback value=0 before checkbox", html.contains("<input type=hidden name=\"autoLinkStremio\" value=\"0\">"))
+        assertTrue("Must render checkbox enabled by default", html.contains("<input type=checkbox name=\"autoLinkStremio\" value=\"1\" checked>"))
+        assertTrue("Must display exact supporting explanation text", html.contains(supportCopy))
+        assertTrue("Must display Sign In button", html.contains(">Sign In</button>"))
+        assertEquals("1", checkedSent?.get("autoLinkStremio"))
+
+        // Unchecked submission: browser posts only hidden 0 -> explicitly "0".
+        val (_, uncheckedSent) = postAndCapture("user=billy&pass=secret&autoLinkStremio=0")
+        assertEquals("0", uncheckedSent?.get("autoLinkStremio"))
+
+        // Missing parameter submission: never inferred as enabled.
+        val (_, missingSent) = postAndCapture("user=billy&pass=secret")
+        assertNull(missingSent?.get("autoLinkStremio"))
+    }
 }

@@ -752,9 +752,12 @@
 
     <!-- Automatic Stremio account linking & session recovery -->
     <string name="matflix_stremio_consent_title">Automatically link Stremio</string>
-    <string name="matflix_stremio_consent_body">Use these Matflix TV credentials to automatically connect and reconnect your associated Stremio account.</string>
+    <string name="matflix_stremio_consent_body">Use your Matflix TV credentials to automatically connect and reconnect your associated Stremio account.</string>
     <string name="pl_stremio_auto_connecting_title">Connecting to Stremio</string>
     <string name="pl_stremio_auto_connecting_body">Please wait while we link your Stremio account.</string>
+    <string name="pl_stremio_setting_up_title">Setting up Stremio</string>
+    <string name="pl_stremio_setting_up_body">Please wait while we load your available movies and TV series catalogues.</string>
+    <string name="pl_stremio_partial_catalogs_notice">Some catalogues could not be loaded right now and will be refreshed automatically later.</string>
     <string name="pl_stremio_auto_connected_title">Stremio connected</string>
     <string name="pl_stremio_auto_connected_body_1">Your Stremio account has been successfully linked to Matflix TV.</string>
     <string name="pl_stremio_auto_connected_body_2">You can now enjoy additional movies and TV series from your installed add-ons.</string>

@@ -226,6 +226,8 @@ class StremioAutoLinkAndRecoveryTest {
                         MockResponse().setBody("""{"result":{"user":{"_id":"u1","email":"billy@matflixstreaming.co.uk"}}}""")
                     path.endsWith("/api/addonCollectionGet") ->
                         MockResponse().setBody(sampleAddonsJson(base))
+                    path.endsWith("/addon-cinemeta/catalog/movie/top.json") ->
+                        MockResponse().setBody("""{"metas":[{"id":"tt0133093","type":"movie","name":"The Matrix","releaseInfo":"1999"}]}""")
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -233,12 +235,13 @@ class StremioAutoLinkAndRecoveryTest {
 
         val auth = StremioAuth(OkHttpClient(), xtreamJson(), api = base, link = base)
         val flow = StremioAddFlow(container, scope, authOverride = auth)
+        var onboardingCompleted = false
 
         composeRule.setContent {
             CompositionLocalProvider(LocalTheme provides themeOf(ThemeId.CELESTIAL_GLASS)) {
                 OnboardingStremioScreen(
                     flow = flow,
-                    onLinked = {},
+                    onLinked = { onboardingCompleted = true },
                     onSkip = {},
                     autoLinkPlaylistId = playlistId,
                     autoLinkConsent = true,
@@ -265,10 +268,13 @@ class StremioAutoLinkAndRecoveryTest {
         assertEquals("billy", storedPlaylist.username)
         assertEquals("my-secret-password", storedPlaylist.password)
 
-        // Verify Stremio provider was linked and association stored securely.
+        // Verify Stremio provider was linked with ALL catalogues enabled (skipLibraries == "") and imported.
         val stremioProviders = container.db.providerDao().all().filter { it.type == ProviderType.STREMIO }
         assertEquals(1, stremioProviders.size)
-        val stremioId = stremioProviders.single().id
+        val stremioRow = stremioProviders.single()
+        val stremioId = stremioRow.id
+        assertEquals("All catalogues must be automatically enabled for new Stremio accounts", "", stremioRow.skipLibraries)
+        assertEquals(1, container.db.movieDao().countForProvider(stremioId))
         val meta = container.stremioSession.metaByProvider.value[stremioId]
         assertNotNull(meta)
         assertTrue(meta!!.autoLinked)
@@ -278,14 +284,14 @@ class StremioAutoLinkAndRecoveryTest {
         assertEquals(StremioAuthMethod.MATFLIX_AUTO, meta.authMethod)
         assertEquals(2, container.stremioSession.getCachedAddonUrls(stremioId).size)
 
-        // Clicking Next proceeds to catalogue selection (Libraries) with existing provider ID preserved.
+        // Clicking Next completes onboarding directly — NEVER shows ServerStep.Libraries or duplicates provider.
         composeRule.onNodeWithTag("onboarding_stremio_next_button").performClick()
         composeRule.waitUntil(5_000) {
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            flow.step.value is ServerStep.Libraries
+            onboardingCompleted
         }
-        val libStep = flow.step.value as ServerStep.Libraries
-        assertEquals("Must update existing auto-linked provider in place, not duplicate", stremioId, libStep.provider.id)
+        assertFalse("Must never show manual Stremio catalogue selection", flow.step.value is ServerStep.Libraries)
+        assertEquals(1, container.db.providerDao().all().filter { it.type == ProviderType.STREMIO }.size)
         assertEquals(1, loginEmails.size)
 
         container.db.providerDao().all().forEach { container.db.providerDao().delete(it) }
@@ -481,7 +487,9 @@ class StremioAutoLinkAndRecoveryTest {
         val digest = StremioSessionManager.playlistCredentialDigest("https://panel.example.com", "billy", rawPassword)!!
         assertFalse(digest.contains(rawPassword))
         assertFalse(digest.contains("billy"))
-        assertEquals(64, digest.length)
+        assertTrue("Credential fingerprint must use keyed HMAC prefix", com.matflixtv.app.data.security.Secrets.isKeyedHmacDigest(digest))
+        assertTrue(StremioSessionManager.verifyPlaylistCredentialDigest(digest, "https://panel.example.com", "billy", rawPassword))
+        assertFalse(StremioSessionManager.verifyPlaylistCredentialDigest(digest, "https://panel.example.com", "billy", "wrong-password"))
 
         sm.recordAccountLinked(
             providerId = 10L,

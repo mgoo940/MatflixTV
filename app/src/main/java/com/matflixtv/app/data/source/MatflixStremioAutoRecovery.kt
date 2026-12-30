@@ -3,6 +3,7 @@ package com.matflixtv.app.data.source
 import android.util.Log
 import com.matflixtv.app.data.db.ProviderDao
 import com.matflixtv.app.data.db.ProviderType
+import com.matflixtv.app.data.security.Secrets
 import com.matflixtv.app.ui.settings.StremioReconnectIdentityCheck
 import com.matflixtv.app.ui.settings.evaluateStremioReconnectIdentity
 import kotlinx.coroutines.CancellationException
@@ -15,11 +16,12 @@ import kotlinx.coroutines.withTimeout
  * Security & data-integrity guarantees:
  * - Never stores a second copy of the Stremio password; retrieves the Xtream password strictly on
  *   demand from Room's encrypted [ProviderEntity.password] storage.
- * - Verifies that the associated playlist still exists and its credential digest matches the digest
- *   recorded at link time; if the playlist credentials changed, invalidates the automatic association
- *   and refuses to send newly entered credentials to Stremio.
- * - Verifies that the newly authenticated Stremio account identity matches the previously linked
- *   identity before replacing the expired token in place.
+ * - Verifies that the associated playlist still exists and its Keystore-backed HMAC credential
+ *   fingerprint matches the fingerprint recorded at link time; if the playlist credentials changed,
+ *   invalidates the automatic association and refuses to send newly entered credentials to Stremio.
+ * - Revalidates playlist existence, credential HMAC, account identity, consent, auto-reconnect
+ *   state, session generation, and active stored token immediately before committing the recovered
+ *   token so in-flight recoveries can never overwrite a replaced or invalidated account.
  * - Updates only the existing Stremio provider row (`password` and `username`), preserving its
  *   provider ID, add-ons, catalogue selections, favourites, Continue Watching, watch history, cached
  *   artwork, and encrypted manifest cache.
@@ -48,6 +50,9 @@ class MatflixStremioAutoRecovery(
         val stremioProvider = providerDao.get(stremioProviderId)
             ?.takeIf { it.type == ProviderType.STREMIO && addonUrls(it.password.orEmpty()) == null }
             ?: return StremioAutoRecoveryResult.Failed("missing_stremio_provider")
+        if (stremioProvider.password != expiredAuthKey) {
+            return StremioAutoRecoveryResult.Failed("token_already_replaced")
+        }
 
         val playlist = providerDao.get(playlistId)
             ?.takeIf { it.type == ProviderType.XTREAM }
@@ -56,16 +61,22 @@ class MatflixStremioAutoRecovery(
             return StremioAutoRecoveryResult.Failed("playlist_removed")
         }
 
-        val currentCredDigest = StremioSessionManager.playlistCredentialDigest(
-            serverUrl = playlist.url,
-            username = playlist.username,
-            password = playlist.password,
-        )
-        if (currentCredDigest == null || currentCredDigest != recordedCredDigest) {
+        if (!StremioSessionManager.verifyPlaylistCredentialDigest(
+                recordedDigest = recordedCredDigest,
+                serverUrl = playlist.url,
+                username = playlist.username,
+                password = playlist.password,
+            )
+        ) {
             // Associated Matflix TV playlist credentials changed: suspend automatic association
             // and never send newly entered credentials to Stremio without explicit re-confirmation.
             sessionManager.invalidateAutoAssociationForPlaylist(playlistId)
             return StremioAutoRecoveryResult.Failed("playlist_credentials_changed")
+        }
+        val upgradedDigest = if (!Secrets.isKeyedHmacDigest(recordedCredDigest)) {
+            StremioSessionManager.playlistCredentialDigest(playlist.url, playlist.username, playlist.password)
+        } else {
+            null
         }
 
         val stremioEmail = MatflixConfig.buildStremioEmail(playlist.username)
@@ -100,22 +111,68 @@ class MatflixStremioAutoRecovery(
                 return StremioAutoRecoveryResult.Failed("superseded")
             }
 
-            val latestProvider = providerDao.get(stremioProviderId)
-                ?.takeIf { it.type == ProviderType.STREMIO && addonUrls(it.password.orEmpty()) == null }
-                ?: return StremioAutoRecoveryResult.Failed("provider_removed_during_recovery")
-
-            // Update the expired token strictly in place — preserving provider ID, catalogue selections,
-            // favourites, Continue Watching, watch history, cached artwork, and manifest cache.
-            providerDao.update(
-                latestProvider.copy(
-                    username = verifiedIdentity,
-                    password = newKey,
-                ),
-            )
             StremioAutoRecoveryResult.Recovered(
                 newAuthKey = newKey,
                 verifiedIdentity = verifiedIdentity,
                 addons = refreshedAddons,
+                upgradedCredentialDigest = upgradedDigest,
+                commitProvider = {
+                    // Full pre-commit revalidation immediately before mutating Room so an in-flight
+                    // recovery can never overwrite a replaced account or complete after association
+                    // invalidation, credential edits, consent revocation, or provider removal.
+                    if (sessionManager.isStaleSession(stremioProviderId, expiredAuthKey, expectedGeneration)) {
+                        false
+                    } else {
+                        val currentMeta = sessionManager.accountMeta(stremioProviderId)
+                        val metaValid = currentMeta != null &&
+                            currentMeta.autoLinked &&
+                            currentMeta.autoReconnectEnabled &&
+                            currentMeta.associatedPlaylistId == playlistId &&
+                            currentMeta.associatedPlaylistCredentialDigest != null &&
+                            Secrets.constantTimeEquals(currentMeta.associatedPlaylistCredentialDigest, recordedCredDigest)
+
+                        val latestPlaylist = if (metaValid) {
+                            providerDao.get(playlistId)?.takeIf { it.type == ProviderType.XTREAM }
+                        } else {
+                            null
+                        }
+                        val playlistValid = latestPlaylist != null &&
+                            StremioSessionManager.verifyPlaylistCredentialDigest(
+                                recordedDigest = recordedCredDigest,
+                                serverUrl = latestPlaylist.url,
+                                username = latestPlaylist.username,
+                                password = latestPlaylist.password,
+                            ) &&
+                            MatflixConfig.buildStremioEmail(latestPlaylist.username)
+                                ?.equals(verifiedIdentity, ignoreCase = true) == true
+
+                        val latestProvider = if (playlistValid) {
+                            providerDao.get(stremioProviderId)
+                                ?.takeIf { it.type == ProviderType.STREMIO && addonUrls(it.password.orEmpty()) == null }
+                        } else {
+                            null
+                        }
+                        val providerValid = latestProvider != null &&
+                            latestProvider.password == expiredAuthKey &&
+                            evaluateStremioReconnectIdentity(latestProvider.username, verifiedIdentity) ==
+                            StremioReconnectIdentityCheck.MATCHED
+
+                        if (providerValid) {
+                            // Update the expired token strictly in place — preserving provider ID,
+                            // catalogue selections (skipLibraries), favourites, Continue Watching,
+                            // watch history, cached artwork, and manifest cache.
+                            providerDao.update(
+                                latestProvider!!.copy(
+                                    username = verifiedIdentity,
+                                    password = newKey,
+                                ),
+                            )
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
             )
         } catch (ce: CancellationException) {
             if (ce is kotlinx.coroutines.TimeoutCancellationException) {
