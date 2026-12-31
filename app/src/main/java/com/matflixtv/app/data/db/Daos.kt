@@ -135,9 +135,6 @@ abstract class CategoryDao {
     abstract suspend fun liveCountries(includeHidden: Boolean): List<String>
     @Query("SELECT DISTINCT country FROM category WHERE providerId = :providerId")
     abstract suspend fun countries(providerId: Long): List<String?>
-    /** Fingerprint of hidden/locked/parental-locked category IDs for TMDB library index invalidation. */
-    @Query("SELECT id FROM category WHERE hidden = 1 OR locked = 1 OR parentalLock = 1 ORDER BY id")
-    abstract suspend fun restrictedIds(): List<Long>
 
     @Query("DELETE FROM category WHERE id IN (:ids)")
     protected abstract suspend fun deleteIds(ids: List<Long>)
@@ -364,13 +361,6 @@ abstract class MovieDao {
               WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0
               ORDER BY m.addedAt DESC, m.id DESC LIMIT :limit OFFSET :offset""")
     abstract suspend fun titlesPage(providerIds: List<Long>, limit: Int, offset: Int): List<TitleRow>
-    /** Keyset-paginated slim projection for TMDB library matching (O(N), includes uncategorised Stremio items via LEFT JOIN). */
-    @Query("""SELECT m.id, m.providerId, m.categoryId, m.remoteId, m.name, m.year, m.addedAt FROM movie m
-              LEFT JOIN category c ON c.id = m.categoryId
-              WHERE m.providerId IN (:providerIds) AND m.id > :afterId
-              AND coalesce(c.hidden, 0) = 0 AND coalesce(c.locked, 0) = 0 AND coalesce(c.parentalLock, 0) = 0
-              ORDER BY m.id ASC LIMIT :limit""")
-    abstract suspend fun matchRowsAfter(providerIds: List<Long>, afterId: Long, limit: Int): List<VodMatchRow>
     @Update(entity = MovieEntity::class) abstract suspend fun updateFromProvider(list: List<MovieFromProvider>)
     @Query("SELECT COUNT(*) FROM movie WHERE providerId = :providerId")
     abstract suspend fun countForProvider(providerId: Long): Int
@@ -430,13 +420,6 @@ abstract class SeriesDao {
               WHERE m.providerId IN (:providerIds) AND c.hidden = 0 AND c.locked = 0 AND c.parentalLock = 0
               ORDER BY m.addedAt DESC, m.id DESC LIMIT :limit OFFSET :offset""")
     abstract suspend fun titlesPage(providerIds: List<Long>, limit: Int, offset: Int): List<TitleRow>
-    /** Keyset-paginated slim projection for TMDB library matching (O(N), includes uncategorised Stremio items via LEFT JOIN). */
-    @Query("""SELECT m.id, m.providerId, m.categoryId, m.remoteId, m.name, m.year, m.addedAt FROM series m
-              LEFT JOIN category c ON c.id = m.categoryId
-              WHERE m.providerId IN (:providerIds) AND m.id > :afterId
-              AND coalesce(c.hidden, 0) = 0 AND coalesce(c.locked, 0) = 0 AND coalesce(c.parentalLock, 0) = 0
-              ORDER BY m.id ASC LIMIT :limit""")
-    abstract suspend fun matchRowsAfter(providerIds: List<Long>, afterId: Long, limit: Int): List<VodMatchRow>
     @Update(entity = SeriesEntity::class) abstract suspend fun updateFromProvider(list: List<SeriesFromProvider>)
     @Query("SELECT COUNT(*) FROM series WHERE providerId = :providerId")
     abstract suspend fun countForProvider(providerId: Long): Int
@@ -810,17 +793,6 @@ abstract class ReminderDao {
 
 /** Automatic library: what it needs of a movie or series. */
 data class TitleRow(val id: Long, val providerId: Long, val name: String, val year: Int?, val addedAt: Long)
-
-/** Slim VOD projection for keyset-paginated TMDB library matching without loading full rows. */
-data class VodMatchRow(
-    val id: Long,
-    val providerId: Long,
-    val categoryId: Long?,
-    val remoteId: String,
-    val name: String,
-    val year: Int?,
-    val addedAt: Long,
-)
 
 @Dao
 abstract class CatchUpLinkDao {

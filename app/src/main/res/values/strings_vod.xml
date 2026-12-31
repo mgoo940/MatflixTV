@@ -310,8 +310,6 @@
     <string name="vod_person_starring">Starring</string>
     <string name="vod_person_directed_produced">Directed &amp; Produced</string>
     <string name="vod_person_loading">Loading filmography…</string>
-    <string name="vod_person_no_matches">No movies or series featuring this person are currently available in your library.</string>
-    <string name="vod_person_error">Unable to load filmography. Please try again.</string>
-    <string name="vod_person_retry">Retry</string>
+    <string name="vod_person_no_matches">No available titles in your playlists for this person</string>
     <string name="vod_skip_recap">Skip Recap</string>
 </resources>
