@@ -40,6 +40,7 @@ private data class ReleaseSectionSpec(
 
 private data class BundledReleaseSpec(
     val version: String,
+    @StringRes val headingRes: Int? = null,
     @StringRes val introRes: Int? = null,
     val sections: List<ReleaseSectionSpec>,
     @StringRes val footerRes: Int? = null,
@@ -90,9 +91,47 @@ object ReleaseNotesCatalog {
             ),
             footerRes = R.string.whats_new_1_3_2_footer,
         ),
+        "1.4.0" to BundledReleaseSpec(
+            version = "1.4.0",
+            headingRes = R.string.whats_new_1_4_0_heading,
+            introRes = R.string.whats_new_1_4_0_intro,
+            sections = listOf(
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_performance,
+                    icon = ReleaseNoteIcon.LOADING,
+                    itemsRes = R.array.whats_new_1_4_0_items_performance,
+                ),
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_movies_series,
+                    icon = ReleaseNoteIcon.MOVIES_SERIES,
+                    itemsRes = R.array.whats_new_1_4_0_items_movies_series,
+                ),
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_live_tv,
+                    icon = ReleaseNoteIcon.LIVE_TV,
+                    itemsRes = R.array.whats_new_1_4_0_items_live_tv,
+                ),
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_stremio,
+                    icon = ReleaseNoteIcon.STREMIO,
+                    itemsRes = R.array.whats_new_1_4_0_items_stremio,
+                ),
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_multi_watch,
+                    icon = ReleaseNoteIcon.GENERAL,
+                    itemsRes = R.array.whats_new_1_4_0_items_multi_watch,
+                ),
+                ReleaseSectionSpec(
+                    titleRes = R.string.whats_new_1_4_0_sec_user_experience,
+                    icon = ReleaseNoteIcon.SETUP,
+                    itemsRes = R.array.whats_new_1_4_0_items_user_experience,
+                ),
+            ),
+            footerRes = R.string.whats_new_1_4_0_footer,
+        ),
     )
 
-    /** Normalizes tags like `v1.3.2` or `1.3.2-tvtest` into the canonical release key (`1.3.2`). */
+    /** Normalizes tags like `v1.4.0` or `1.4.0-tvtest` into the canonical release key (`1.4.0`). */
     internal fun normalizeVersionKey(version: String): String =
         version.trim().trimStart('v', 'V').substringBefore('-')
 
@@ -116,7 +155,8 @@ object ReleaseNotesCatalog {
         if (sections.isEmpty()) return null
         return ReleaseNotes(
             version = normalized,
-            heading = context.getString(R.string.whats_new_heading, normalized),
+            heading = spec.headingRes?.let { context.getString(it) }
+                ?: context.getString(R.string.whats_new_heading, normalized),
             intro = spec.introRes?.let { context.getString(it) },
             sections = sections,
             footer = spec.footerRes?.let { context.getString(it) },

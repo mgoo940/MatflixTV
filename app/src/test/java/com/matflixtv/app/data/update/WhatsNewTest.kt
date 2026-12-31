@@ -310,4 +310,154 @@ class WhatsNewTest {
         assertEquals(ReleaseNoteIcon.LIVE_TV, parsed.sections[0].icon)
         assertEquals(listOf("Faster EPG sync", "Extra regional channels"), parsed.sections[0].items)
     }
+
+    @Test
+    fun freshInstall140NeverDisplaysWhatsNewEvenWhenSideloadTimestampsDiffer() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val prefs = newPrefs(scope, "fresh_install_140")
+            val updater = newUpdater(prefs, currentVersion = "1.4.0", currentVersionCode = 30, packageWasUpdated = true)
+
+            updater.checkWhatsNew()
+
+            assertNull(updater.whatsNewRelease.value)
+            assertNull(updater.whatsNew.value)
+
+            val stored = prefs.data.first()
+            assertEquals("1.4.0", stored[Updater.KEY_LAST_INSTALLED_VERSION])
+            assertEquals(30, stored[Updater.KEY_LAST_INSTALLED_VERSION_CODE])
+            assertEquals("1.4.0", stored[Updater.KEY_NOTES_SEEN])
+            assertEquals(30, stored[Updater.KEY_NOTES_SEEN_CODE])
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun upgradeFrom132To140DisplaysWhatsNewOnceAndPersistsDismissal() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val prefs = newPrefs(scope, "upgrade_132_to_140")
+            prefs.edit {
+                it[Updater.KEY_LAST_INSTALLED_VERSION] = "1.3.2"
+                it[Updater.KEY_LAST_INSTALLED_VERSION_CODE] = 29
+                it[Updater.KEY_NOTES_SEEN] = "1.3.2"
+                it[Updater.KEY_NOTES_SEEN_CODE] = 29
+            }
+
+            val updater = newUpdater(prefs, currentVersion = "1.4.0", currentVersionCode = 30, packageWasUpdated = true)
+            updater.checkWhatsNew()
+
+            val notes = updater.whatsNewRelease.value
+            assertNotNull("Expected What's New dialog after upgrade from 1.3.2 (29) to 1.4.0 (30)", notes)
+            assertEquals("1.4.0", notes!!.version)
+            assertEquals("What's New in Matflix TV 1.4", notes.heading)
+            assertEquals(6, notes.sections.size)
+
+            updater.closeWhatsNew()
+            assertNull(updater.whatsNewRelease.value)
+
+            val stored = prefs.data.first()
+            assertEquals("1.4.0", stored[Updater.KEY_NOTES_SEEN])
+            assertEquals(30, stored[Updater.KEY_NOTES_SEEN_CODE])
+
+            val relaunched = newUpdater(prefs, currentVersion = "1.4.0", currentVersionCode = 30, packageWasUpdated = true)
+            relaunched.checkWhatsNew()
+            assertNull(relaunched.whatsNewRelease.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun releaseNotes140MatchExpectedStructureAndWording() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val notes = ReleaseNotesCatalog.forVersion(context, "1.4.0")
+        assertNotNull(notes)
+        notes!!
+
+        assertEquals("What's New in Matflix TV 1.4", notes.heading)
+        assertEquals(
+            "Our biggest update yet, bringing faster performance, smarter Stremio integration and a more reliable entertainment experience.",
+            notes.intro,
+        )
+        assertEquals(
+            "Thank you for choosing Matflix TV. Enjoy a faster, smarter and smoother entertainment experience!",
+            notes.footer,
+        )
+        assertEquals(
+            listOf(
+                "Faster Performance",
+                "Movies & Series",
+                "Live TV & Catch-up",
+                "Smarter Stremio Integration",
+                "Expanded Multi-Watch",
+                "Improved User Experience",
+            ),
+            notes.sections.map { it.title },
+        )
+        assertEquals(
+            listOf(
+                "Faster playlist and TV Guide loading.",
+                "Improved channel and EPG matching.",
+                "Reduced memory usage and background processing.",
+            ),
+            notes.sections[0].items,
+        )
+        assertEquals(
+            listOf(
+                "Improved search and source selection.",
+                "Improved episode navigation and playback controls.",
+                "Ability to remove unwanted titles from Continue Watching.",
+            ),
+            notes.sections[1].items,
+        )
+        assertEquals(
+            listOf(
+                "Resume previously watched catch-up programmes.",
+                "Improved TV Guide navigation and programme visibility.",
+                "Enhanced playback and recording reliability.",
+                "Ability to remove individual channels from viewing history.",
+            ),
+            notes.sections[2].items,
+        )
+        assertEquals(
+            listOf(
+                "Automatic account linking for eligible Matflix TV accounts.",
+                "Automatic recovery of eligible expired sessions.",
+                "Continued access through supported add-ons when sessions expire.",
+                "Simplified login and automatic catalogue setup.",
+            ),
+            notes.sections[3].items,
+        )
+        assertEquals(
+            listOf(
+                "Watch movies and series alongside live TV.",
+                "Improved subscription connection limit handling.",
+                "Enhanced simultaneous playback stability.",
+            ),
+            notes.sections[4].items,
+        )
+        assertEquals(
+            listOf(
+                "Simplified onboarding.",
+                "Improved application update notifications.",
+                "Automatic duplicate playlist recovery.",
+                "Improved Fire TV and Android TV stability.",
+            ),
+            notes.sections[5].items,
+        )
+
+        val allCopy = buildString {
+            append(notes.heading).append(' ')
+            append(notes.intro.orEmpty()).append(' ')
+            notes.sections.forEach { s ->
+                append(s.title).append(' ')
+                s.items.forEach { append(it).append(' ') }
+            }
+            append(notes.footer.orEmpty())
+        }.lowercase()
+        assertFalse("1.4.0 What's New must not advertise TMDB filmography", "filmography" in allCopy)
+        assertFalse("1.4.0 What's New must not advertise TMDB recommendations", "tmdb" in allCopy)
+    }
 }

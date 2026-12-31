@@ -47,4 +47,54 @@
         <item>Optimised resource usage on Fire TV and Android TV devices.</item>
         <item>General bug fixes, reliability improvements and interface refinements.</item>
     </string-array>
+
+    <!-- Release 1.4.0 -->
+    <string name="whats_new_1_4_0_heading">What\'s New in Matflix TV 1.4</string>
+    <string name="whats_new_1_4_0_intro">Our biggest update yet, bringing faster performance, smarter Stremio integration and a more reliable entertainment experience.</string>
+    <string name="whats_new_1_4_0_footer">Thank you for choosing Matflix TV. Enjoy a faster, smarter and smoother entertainment experience!</string>
+
+    <string name="whats_new_1_4_0_sec_performance">Faster Performance</string>
+    <string-array name="whats_new_1_4_0_items_performance">
+        <item>Faster playlist and TV Guide loading.</item>
+        <item>Improved channel and EPG matching.</item>
+        <item>Reduced memory usage and background processing.</item>
+    </string-array>
+
+    <string name="whats_new_1_4_0_sec_movies_series">Movies &amp; Series</string>
+    <string-array name="whats_new_1_4_0_items_movies_series">
+        <item>Improved search and source selection.</item>
+        <item>Improved episode navigation and playback controls.</item>
+        <item>Ability to remove unwanted titles from Continue Watching.</item>
+    </string-array>
+
+    <string name="whats_new_1_4_0_sec_live_tv">Live TV &amp; Catch-up</string>
+    <string-array name="whats_new_1_4_0_items_live_tv">
+        <item>Resume previously watched catch-up programmes.</item>
+        <item>Improved TV Guide navigation and programme visibility.</item>
+        <item>Enhanced playback and recording reliability.</item>
+        <item>Ability to remove individual channels from viewing history.</item>
+    </string-array>
+
+    <string name="whats_new_1_4_0_sec_stremio">Smarter Stremio Integration</string>
+    <string-array name="whats_new_1_4_0_items_stremio">
+        <item>Automatic account linking for eligible Matflix TV accounts.</item>
+        <item>Automatic recovery of eligible expired sessions.</item>
+        <item>Continued access through supported add-ons when sessions expire.</item>
+        <item>Simplified login and automatic catalogue setup.</item>
+    </string-array>
+
+    <string name="whats_new_1_4_0_sec_multi_watch">Expanded Multi-Watch</string>
+    <string-array name="whats_new_1_4_0_items_multi_watch">
+        <item>Watch movies and series alongside live TV.</item>
+        <item>Improved subscription connection limit handling.</item>
+        <item>Enhanced simultaneous playback stability.</item>
+    </string-array>
+
+    <string name="whats_new_1_4_0_sec_user_experience">Improved User Experience</string>
+    <string-array name="whats_new_1_4_0_items_user_experience">
+        <item>Simplified onboarding.</item>
+        <item>Improved application update notifications.</item>
+        <item>Automatic duplicate playlist recovery.</item>
+        <item>Improved Fire TV and Android TV stability.</item>
+    </string-array>
 </resources>
