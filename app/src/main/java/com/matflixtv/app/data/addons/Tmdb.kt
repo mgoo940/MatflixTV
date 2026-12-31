@@ -37,6 +37,7 @@ data class TmdbScoreEntity(
 @Dao
 interface TmdbDao {
     @Query("SELECT * FROM tmdb_score WHERE `key` = :key") suspend fun get(key: String): TmdbScoreEntity?
+    @Query("SELECT * FROM tmdb_score WHERE tmdbId IN (:tmdbIds)") suspend fun byTmdbIds(tmdbIds: List<Long>): List<TmdbScoreEntity>
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun put(row: TmdbScoreEntity)
 }
 
@@ -113,6 +114,7 @@ data class TmdbCreditTitle(
     val title: String,
     val year: Int?,
     val popularity: Double,
+    val originalTitle: String? = null,
 )
 
 data class TmdbPersonCredits(
@@ -126,10 +128,19 @@ data class TmdbRecommendation(
     val title: String,
     val year: Int?,
     val popularity: Double,
+    val originalTitle: String? = null,
 )
 
 class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "https://api.themoviedb.org/".toHttpUrl()) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val tmdbHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(minOf(http.connectTimeoutMillis.takeIf { it > 0 } ?: 10_000, 10_000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(minOf(http.readTimeoutMillis.takeIf { it > 0 } ?: 12_000, 12_000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        .callTimeout(
+            minOf(http.callTimeoutMillis.takeIf { it > 0 } ?: 15_000, 15_000).toLong(),
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
+        .build()
 
     /** The first result's score (one decimal) when it has at least [MIN_VOTES] votes; throws [TmdbRefused] or an IO error. */
     suspend fun search(key: String, series: Boolean, title: String, year: Int?): TmdbMatch {
@@ -393,7 +404,7 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         // A v4 read token is a JWT ("eyJ…"); anything else is a v3 key.
         val req = if (k.startsWith("eyJ")) Request.Builder().url(url).header("Authorization", "Bearer $k")
                   else Request.Builder().url(url.newBuilder().addQueryParameter("api_key", k).build())
-        http.newCall(req.header("Accept", "application/json").build()).execute().use { r ->
+        tmdbHttp.newCall(req.header("Accept", "application/json").build()).execute().use { r ->
             when {
                 r.code == 401 -> throw TmdbRefused(TmdbStatus.REFUSED)
                 r.code == 429 -> throw TmdbRefused(TmdbStatus.BUSY)
@@ -498,12 +509,20 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
                 else -> return null
             }
             val id = o["id"]?.jsonPrimitive?.longOrNull ?: return null
-            val title = o[if (isSeries) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                ?: o[if (isSeries) "original_name" else "original_title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return null
+            val primary = o[if (isSeries) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val original = o[if (isSeries) "original_name" else "original_title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val title = primary ?: original ?: return null
+            val distinctOriginal = original?.takeIf { !it.equals(title, ignoreCase = true) }
             val year = o[if (isSeries) "first_air_date" else "release_date"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
             val pop = o["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-            return TmdbCreditTitle(tmdbId = id, series = isSeries, title = title, year = year, popularity = pop)
+            return TmdbCreditTitle(
+                tmdbId = id,
+                series = isSeries,
+                title = title,
+                year = year,
+                popularity = pop,
+                originalTitle = distinctOriginal,
+            )
         }
 
         val starringSeen = HashSet<Pair<Boolean, Long>>()
@@ -519,8 +538,10 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
             val job = o["job"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val keep = job.equals("Director", ignoreCase = true) ||
                 job.equals("Series Director", ignoreCase = true) ||
+                job.equals("Co-Director", ignoreCase = true) ||
                 job.equals("Producer", ignoreCase = true) ||
                 job.equals("Executive Producer", ignoreCase = true) ||
+                job.equals("Co-Producer", ignoreCase = true) ||
                 job.equals("Creator", ignoreCase = true) ||
                 job.equals("Showrunner", ignoreCase = true)
             if (!keep) return@mapNotNull null
@@ -531,30 +552,50 @@ class TmdbClient(private val http: OkHttpClient, private val base: HttpUrl = "ht
         return TmdbPersonCredits(starring = starring, directedProduced = directedProduced)
     }
 
-    /** Fetches TMDB recommendations for a movie or TV series, falling back to `similar` when empty. */
-    suspend fun recommendations(key: String, series: Boolean, tmdbId: Long): List<TmdbRecommendation> {
-        if (tmdbId <= 0L) return emptyList()
-        fun parse(body: String): List<TmdbRecommendation> =
-            json.parseToJsonElement(body).jsonObject["results"]?.jsonArray.orEmpty().mapNotNull { el ->
-                val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
-                val id = o["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
-                val title = o[if (series) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: return@mapNotNull null
-                val year = o[if (series) "first_air_date" else "release_date"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
-                val pop = o["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-                TmdbRecommendation(tmdbId = id, series = series, title = title, year = year, popularity = pop)
-            }
+    private fun parseRecommendations(series: Boolean, body: String): List<TmdbRecommendation> =
+        json.parseToJsonElement(body).jsonObject["results"]?.jsonArray.orEmpty().mapNotNull { el ->
+            val o = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+            val id = o["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+            val primary = o[if (series) "name" else "title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val original = o[if (series) "original_name" else "original_title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val title = primary ?: original ?: return@mapNotNull null
+            val distinctOriginal = original?.takeIf { !it.equals(title, ignoreCase = true) }
+            val year = o[if (series) "first_air_date" else "release_date"]?.jsonPrimitive?.contentOrNull?.take(4)?.toIntOrNull()
+            val pop = o["popularity"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+            TmdbRecommendation(
+                tmdbId = id,
+                series = series,
+                title = title,
+                year = year,
+                popularity = pop,
+                originalTitle = distinctOriginal,
+            )
+        }
 
+    /** Fetches TMDB `/3/{movie|tv}/{id}/recommendations`; propagates network/auth/rate-limit errors. */
+    suspend fun recommendationsPage(key: String, series: Boolean, tmdbId: Long): List<TmdbRecommendation> {
+        if (tmdbId <= 0L) return emptyList()
         val recUrl = base.newBuilder()
             .addPathSegments(if (series) "3/tv/$tmdbId/recommendations" else "3/movie/$tmdbId/recommendations")
             .build()
-        val recs = runCatching { parse(get(key, recUrl)) }.getOrDefault(emptyList())
-        if (recs.isNotEmpty()) return recs
+        return parseRecommendations(series, get(key, recUrl))
+    }
 
+    /** Fetches TMDB `/3/{movie|tv}/{id}/similar`; propagates network/auth/rate-limit errors. */
+    suspend fun similar(key: String, series: Boolean, tmdbId: Long): List<TmdbRecommendation> {
+        if (tmdbId <= 0L) return emptyList()
         val simUrl = base.newBuilder()
             .addPathSegments(if (series) "3/tv/$tmdbId/similar" else "3/movie/$tmdbId/similar")
             .build()
-        return runCatching { parse(get(key, simUrl)) }.getOrDefault(emptyList())
+        return parseRecommendations(series, get(key, simUrl))
+    }
+
+    /** Fetches TMDB recommendations for a movie or TV series, falling back to `similar` when empty. */
+    suspend fun recommendations(key: String, series: Boolean, tmdbId: Long): List<TmdbRecommendation> {
+        if (tmdbId <= 0L) return emptyList()
+        val recs = recommendationsPage(key, series, tmdbId)
+        if (recs.isNotEmpty()) return recs
+        return similar(key, series, tmdbId)
     }
 
     companion object {

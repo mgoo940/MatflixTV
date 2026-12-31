@@ -182,7 +182,7 @@ object TitleMatcher {
         return MULTI_SPACE.replace(NON_ALNUM.replace(noApostrophes.lowercase(), " ").trim(), " ")
     }
 
-    private fun stripLeadingArticle(normalized: String): String =
+    internal fun stripLeadingArticle(normalized: String): String =
         LEADING_ARTICLE.replaceFirst(normalized, "").trim()
 
     /** Shared cache key across quality/tag variants of the same movie or series (e.g. 4K, FHD, HD, HDR). */

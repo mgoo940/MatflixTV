@@ -130,21 +130,33 @@ fun VodPersonScreen(
 ) {
     val state by vm.personState.collectAsState()
     val firstPoster = remember(person.id) { FocusRequester() }
+    val retryFocus = remember(person.id) { FocusRequester() }
 
     LaunchedEffect(person.id) {
         vm.loadPerson(person)
     }
 
+    androidx.compose.runtime.DisposableEffect(person.id) {
+        onDispose { vm.cancelPersonLoad(person.id) }
+    }
+
     val current = state?.takeIf { it.person.id == person.id }
+    val status = current?.status ?: PersonFilmographyStatus.LOADING
     val starring = current?.starring.orEmpty()
     val directedProduced = current?.directedProduced.orEmpty()
-    val loading = current?.loading ?: true
     val hasAny = starring.isNotEmpty() || directedProduced.isNotEmpty()
 
-    LaunchedEffect(person.id, loading, hasAny) {
-        if (!loading && hasAny) {
-            withFrameNanos { }
-            runCatching { firstPoster.requestFocus() }
+    LaunchedEffect(person.id, status, hasAny) {
+        when (status) {
+            PersonFilmographyStatus.LOADED -> if (hasAny) {
+                withFrameNanos { }
+                runCatching { firstPoster.requestFocus() }
+            }
+            PersonFilmographyStatus.ERROR -> {
+                withFrameNanos { }
+                runCatching { retryFocus.requestFocus() }
+            }
+            else -> Unit
         }
     }
 
@@ -217,43 +229,77 @@ fun VodPersonScreen(
                 }
             }
 
-            if (loading) {
-                item(key = "loading") {
-                    Text(
-                        text = stringResource(R.string.vod_person_loading),
-                        fontSize = 13.sp,
-                        color = LocalTheme.current.colors.muted,
-                        modifier = Modifier.padding(horizontal = 50.dp),
-                    )
-                }
-            } else if (!hasAny) {
-                item(key = "empty") {
-                    Text(
-                        text = stringResource(R.string.vod_person_no_matches),
-                        fontSize = 14.sp,
-                        color = LocalTheme.current.colors.muted,
-                        modifier = Modifier.padding(horizontal = 50.dp),
-                    )
-                }
-            } else {
-                if (starring.isNotEmpty()) {
-                    item(key = "starring") {
-                        PersonTitleRow(
-                            title = stringResource(R.string.vod_person_starring),
-                            items = starring,
-                            firstRequester = firstPoster,
-                            onOpen = onOpen,
+            when (status) {
+                PersonFilmographyStatus.LOADING -> {
+                    item(key = "loading") {
+                        Text(
+                            text = stringResource(R.string.vod_person_loading),
+                            fontSize = 13.sp,
+                            color = LocalTheme.current.colors.muted,
+                            modifier = Modifier
+                                .padding(horizontal = 50.dp)
+                                .testTag("vod_person_loading"),
                         )
                     }
                 }
-                if (directedProduced.isNotEmpty()) {
-                    item(key = "directed_produced") {
-                        PersonTitleRow(
-                            title = stringResource(R.string.vod_person_directed_produced),
-                            items = directedProduced,
-                            firstRequester = if (starring.isEmpty()) firstPoster else null,
-                            onOpen = onOpen,
+                PersonFilmographyStatus.ERROR -> {
+                    item(key = "error") {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier
+                                .padding(horizontal = 50.dp)
+                                .testTag("vod_person_error"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.vod_person_error),
+                                fontSize = 14.sp,
+                                color = LocalTheme.current.colors.muted,
+                            )
+                            Btn(
+                                text = stringResource(R.string.vod_person_retry),
+                                modifier = Modifier
+                                    .focusRequester(retryFocus)
+                                    .testTag("vod_person_retry_button"),
+                            ) {
+                                vm.loadPerson(person, forceRetry = true)
+                            }
+                        }
+                    }
+                }
+                PersonFilmographyStatus.EMPTY -> {
+                    item(key = "empty") {
+                        Text(
+                            text = stringResource(R.string.vod_person_no_matches),
+                            fontSize = 14.sp,
+                            color = LocalTheme.current.colors.muted,
+                            modifier = Modifier
+                                .padding(horizontal = 50.dp)
+                                .testTag("vod_person_empty"),
                         )
+                    }
+                }
+                PersonFilmographyStatus.LOADED -> {
+                    if (starring.isNotEmpty()) {
+                        item(key = "starring") {
+                            PersonTitleRow(
+                                title = stringResource(R.string.vod_person_starring),
+                                items = starring,
+                                firstRequester = firstPoster,
+                                rowTag = "vod_person_starring_row",
+                                onOpen = onOpen,
+                            )
+                        }
+                    }
+                    if (directedProduced.isNotEmpty()) {
+                        item(key = "directed_produced") {
+                            PersonTitleRow(
+                                title = stringResource(R.string.vod_person_directed_produced),
+                                items = directedProduced,
+                                firstRequester = if (starring.isEmpty()) firstPoster else null,
+                                rowTag = "vod_person_crew_row",
+                                onOpen = onOpen,
+                            )
+                        }
                     }
                 }
             }
@@ -266,9 +312,10 @@ private fun PersonTitleRow(
     title: String,
     items: List<VodItem>,
     firstRequester: FocusRequester?,
+    rowTag: String,
     onOpen: (VodItem) -> Unit,
 ) {
-    Column {
+    Column(Modifier.testTag(rowTag)) {
         Text(
             text = title,
             fontSize = 15.sp,

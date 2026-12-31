@@ -985,10 +985,8 @@ fun VodDetailScreen(
             markBetterPostersFailure = detailBackdrop == null && detailPoster != null && detailPoster != item.poster,
         )
         if (item.kind == Kind.MOVIE) {
-            val categoryFallback by produceState(emptyList<VodItem>(), item.kind, item.categoryId) {
-                value = item.categoryId?.let { catId -> vm.inCategory(item.kind, catId).filter { it.id != item.id } }.orEmpty()
-            }
-            val moreLikeThis = tmdbRecs.ifEmpty { categoryFallback }
+            // Genuine TMDB recommendations only; hide More Like This completely when none match the library.
+            val moreLikeThis = tmdbRecs
             LazyColumn(
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 55.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(26.dp),
@@ -1049,7 +1047,7 @@ fun VodDetailScreen(
                 }
                 if (moreLikeThis.isNotEmpty()) {
                     item(key = "more_like_this") {
-                        Column {
+                        Column(Modifier.testTag("vod_more_like_this_section")) {
                             Text(
                                 stringResource(R.string.vod_more_like_this),
                                 fontSize = 14.sp,
@@ -1214,7 +1212,7 @@ fun VodDetailScreen(
                 }
                 if (tmdbRecs.isNotEmpty()) {
                     item(key = "series_more_like_this") {
-                        Column {
+                        Column(Modifier.testTag("vod_more_like_this_section")) {
                             Text(
                                 stringResource(R.string.vod_more_like_this),
                                 fontSize = 14.sp,

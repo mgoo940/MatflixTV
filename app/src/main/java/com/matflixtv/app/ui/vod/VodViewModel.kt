@@ -226,13 +226,18 @@ data class StremioPlaybackError(
     val hasOtherSources: Boolean = false,
 )
 
-/** Loaded or loading filmography for a selected actor, director, or producer, matched against playable playlists. */
+/** Explicit loading lifecycle state for the Person Filmography screen. */
+enum class PersonFilmographyStatus { LOADING, LOADED, EMPTY, ERROR }
+
+/** Loaded, empty, error, or loading filmography for a selected actor, director, or producer. */
 data class PersonFilmographyState(
     val person: com.matflixtv.app.data.addons.TmdbPerson,
-    val loading: Boolean = true,
+    val status: PersonFilmographyStatus = PersonFilmographyStatus.LOADING,
     val starring: List<VodItem> = emptyList(),
     val directedProduced: List<VodItem> = emptyList(),
-)
+) {
+    val loading: Boolean get() = status == PersonFilmographyStatus.LOADING
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VodViewModel(private val app: Application) : AndroidViewModel(app) {
@@ -883,7 +888,26 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Active Person Filmography screen state. */
     val personState = MutableStateFlow<PersonFilmographyState?>(null)
 
+    /** Test-only override to direct TMDB calls to a local MockWebServer without changing production wiring. */
+    internal var tmdbClientOverride: com.matflixtv.app.data.addons.TmdbClient? = null
+    /** Configurable overall timeout for TMDB person/recommendation loads (shortened in timeout unit tests). */
+    internal var tmdbLoadTimeoutMs: Long = PERSON_LOAD_TIMEOUT_MS
+    private val activeTmdbClient: com.matflixtv.app.data.addons.TmdbClient
+        get() = tmdbClientOverride ?: c.tmdbClient
+
+    private val tmdbMatcher = com.matflixtv.app.data.addons.VodTmdbMatcher(
+        readRowsAfter = { k, pIds, afterId, limit ->
+            if (k == Kind.SERIES) c.db.seriesDao().matchRowsAfter(pIds, afterId, limit)
+            else c.db.movieDao().matchRowsAfter(pIds, afterId, limit)
+        },
+        lookupTmdbScoresByIds = { ids -> c.db.tmdbDao().byTmdbIds(ids) },
+        lookupCachedImdbId = { k, remoteId, name, year ->
+            c.betterPosters.cachedImdbId(k, remoteId, name, year)
+        },
+    )
+
     private val extrasLock = Any()
+    private var lastTmdbKey: String? = null
     private val tmdbIdCache = object : LinkedHashMap<Pair<Kind, Long>, Long?>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, Long?>?): Boolean = size > EXTRAS_CACHE_LIMIT
     }
@@ -896,8 +920,45 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private val recommendationsCache = object : LinkedHashMap<Pair<Kind, Long>, List<VodItem>>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, List<VodItem>>?): Boolean = size > EXTRAS_CACHE_LIMIT
     }
+    private val personCache = object : LinkedHashMap<Triple<Long, String, String>, Pair<List<VodItem>, List<VodItem>>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<Long, String, String>, Pair<List<VodItem>, List<VodItem>>>?): Boolean = size > PERSON_CACHE_LIMIT
+    }
     private var extrasJob: kotlinx.coroutines.Job? = null
+    private var extrasActiveKey: Pair<Kind, Long>? = null
+    private var extrasRequestGen: Long = 0L
     private var personJob: kotlinx.coroutines.Job? = null
+    private var personActiveId: Long? = null
+    private var personRequestGen: Long = 0L
+
+    private fun invalidateTmdbCachesForKeyChange(tmdbKey: String) {
+        val changed = synchronized(extrasLock) {
+            if (lastTmdbKey == tmdbKey) {
+                false
+            } else {
+                lastTmdbKey = tmdbKey
+                tmdbIdCache.clear()
+                externalImdbCache.clear()
+                creditsCache.clear()
+                recommendationsCache.clear()
+                personCache.clear()
+                true
+            }
+        }
+        if (changed) {
+            tmdbMatcher.clear()
+            credits.value = emptyMap()
+            recommendations.value = emptyMap()
+        }
+    }
+
+    private fun invalidateCatalogueMatchCaches() {
+        synchronized(extrasLock) {
+            recommendationsCache.clear()
+            personCache.clear()
+        }
+        tmdbMatcher.clear()
+        recommendations.value = emptyMap()
+    }
 
     private suspend fun resolveTmdbId(tmdbKey: String, item: VodItem): Long? {
         if (tmdbKey.isBlank()) return null
@@ -906,26 +967,59 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             if (tmdbIdCache.containsKey(key)) return tmdbIdCache[key]
         }
         val isSeries = item.kind == Kind.SERIES
+        val parsed = com.matflixtv.app.data.addons.TitleMatcher.parse(item.name, item.year, item.remoteId)
         var found: Long? = null
-        // 1) Local TMDB score cache may already have the TMDB ID.
-        com.matflixtv.app.data.addons.tmdbKey(isSeries, item.name, item.year)?.let { dbKey ->
-            found = runCatching { c.db.tmdbDao().get(dbKey)?.tmdbId }.getOrNull()
+        var hadTransientFailure = false
+
+        // 1) Local TMDB score cache may already have a confirmed TMDB ID.
+        val dbKeys = linkedSetOf<String>()
+        com.matflixtv.app.data.addons.tmdbKey(isSeries, item.name, item.year)?.let { dbKeys += it }
+        com.matflixtv.app.data.addons.tmdbKey(isSeries, parsed.cleanTitle, parsed.year)?.let { dbKeys += it }
+        for (dbKey in dbKeys) {
+            val hit = runCatching { c.db.tmdbDao().get(dbKey)?.tmdbId }.getOrNull()
+            if (hit != null && hit > 0L) {
+                found = hit
+                break
+            }
         }
-        // 2) IMDb ID from remoteId or unified sources.
+
+        // 2) Verified IMDb ID from remoteId, unified sources, or cached BetterPosters mapping.
         if (found == null) {
             val imdb = extractImdbFromItem(item, selectedSourceItem = null, episode = "")
+                ?: c.betterPosters.cachedImdbId(item.kind, item.remoteId, item.name, parsed.year)
             if (imdb != null) {
-                found = runCatching { c.tmdbClient.findTmdbIdByImdb(tmdbKey, isSeries, imdb) }.getOrNull()
+                try {
+                    found = activeTmdbClient.findTmdbIdByImdb(tmdbKey, isSeries, imdb)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    hadTransientFailure = true
+                    Log.w("MatflixVod", "TMDB IMDb lookup failed: ${t.javaClass.simpleName}")
+                }
             }
         }
-        // 3) Conservative TMDB title+year lookup.
+
+        // 3) Conservative TMDB title + extracted release year lookup.
         if (found == null) {
-            val clean = com.matflixtv.app.data.source.subtitleQuery(item.name)
-            if (clean.isNotBlank()) {
-                found = runCatching { c.tmdbClient.searchTmdbId(tmdbKey, isSeries, clean, item.year) }.getOrNull()
+            val queryTitle = parsed.cleanTitle.ifBlank { com.matflixtv.app.data.source.subtitleQuery(item.name) }
+            if (queryTitle.isNotBlank()) {
+                try {
+                    found = activeTmdbClient.searchTmdbId(tmdbKey, isSeries, queryTitle, parsed.year ?: item.year)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    hadTransientFailure = true
+                    Log.w("MatflixVod", "TMDB title lookup failed: ${t.javaClass.simpleName}")
+                }
             }
         }
-        synchronized(extrasLock) { tmdbIdCache[key] = found }
+
+        // Never permanently cache null after a temporary network/auth/rate-limit failure.
+        if (found != null || !hadTransientFailure) {
+            synchronized(extrasLock) {
+                if (lastTmdbKey == tmdbKey) tmdbIdCache[key] = found
+            }
+        }
         return found
     }
 
@@ -951,195 +1045,426 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         synchronized(extrasLock) {
             if (externalImdbCache.containsKey(tmdbId)) return externalImdbCache[tmdbId]
         }
-        val fetched = runCatching { c.tmdbClient.externalImdbId(tmdbKey, series = true, tmdbId = tmdbId) }.getOrNull()
-        synchronized(extrasLock) { externalImdbCache[tmdbId] = fetched }
+        val fetched = try {
+            activeTmdbClient.externalImdbId(tmdbKey, series = true, tmdbId = tmdbId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null // Do not permanently cache transient failures.
+        }
+        synchronized(extrasLock) {
+            if (lastTmdbKey == tmdbKey) externalImdbCache[tmdbId] = fetched
+        }
         return fetched
     }
 
     /**
-     * Loads TMDB Cast & Crew and More Like This recommendations asynchronously for [item].
-     * Cancels any superseded detail-page lookup and fails gracefully when TMDB is off or unavailable.
+     * Loads TMDB Cast & Crew and genuine More Like This recommendations asynchronously for [item].
+     * Deduplicates concurrent requests for the same title, cancels superseded requests, supplements
+     * `/recommendations` with `/similar` when library matches are sparse, and never caches temporary
+     * TMDB failures as permanent empty lists.
      */
     fun loadExtras(item: VodItem) {
         val key = item.detailKey
         if (credits.value.containsKey(key) && recommendations.value.containsKey(key)) return
+        if (extrasActiveKey == key && extrasJob?.isActive == true) return
         extrasJob?.cancel()
+        val reqGen = ++extrasRequestGen
+        extrasActiveKey = key
         extrasJob = viewModelScope.launch {
-            val s = c.settings.settings.first()
-            if (s.tmdbKey.isBlank()) return@launch
-            val tmdbId = resolveTmdbId(s.tmdbKey, item) ?: return@launch
-            val isSeries = item.kind == Kind.SERIES
-            kotlinx.coroutines.coroutineScope {
-                val creditsDeferred = launch {
-                    if (credits.value.containsKey(key)) return@launch
-                    val fetched = runCatching { c.tmdbClient.credits(s.tmdbKey, isSeries, tmdbId) }.getOrNull() ?: return@launch
-                    synchronized(extrasLock) {
-                        creditsCache[key] = fetched
-                        credits.value = LinkedHashMap(creditsCache)
-                    }
-                }
-                val recsDeferred = launch {
-                    if (recommendations.value.containsKey(key)) return@launch
-                    val raw = runCatching { c.tmdbClient.recommendations(s.tmdbKey, isSeries, tmdbId) }.getOrDefault(emptyList())
-                    val matched = if (raw.isEmpty()) emptyList() else matchLibraryTitles(
-                        candidates = raw.map { Triple(it.series, it.title, it.year) },
-                        excludeKey = key,
-                        limit = 20,
-                    )
-                    synchronized(extrasLock) {
-                        recommendationsCache[key] = matched
-                        recommendations.value = LinkedHashMap(recommendationsCache)
-                    }
-                }
-                creditsDeferred.join()
-                recsDeferred.join()
-            }
-        }
-    }
+            try {
+                val s = c.settings.settings.first()
+                val tmdbKey = s.tmdbKey.trim()
+                invalidateTmdbCachesForKeyChange(tmdbKey)
+                if (tmdbKey.isBlank()) return@launch
 
-    /** Loads a person's combined acting and directing/producing filmography matched against enabled playable catalogues. */
-    fun loadPerson(person: com.matflixtv.app.data.addons.TmdbPerson) {
-        personJob?.cancel()
-        personState.value = PersonFilmographyState(person = person, loading = true)
-        personJob = viewModelScope.launch {
-            val s = c.settings.settings.first()
-            if (s.tmdbKey.isBlank()) {
-                personState.value = PersonFilmographyState(person = person, loading = false)
-                return@launch
+                val cachedCredits = synchronized(extrasLock) { creditsCache[key] }
+                val cachedRecs = synchronized(extrasLock) { recommendationsCache[key] }
+                if (cachedCredits != null && !credits.value.containsKey(key)) {
+                    credits.value = LinkedHashMap(synchronized(extrasLock) { LinkedHashMap(creditsCache) })
+                }
+                if (cachedRecs != null && !recommendations.value.containsKey(key)) {
+                    recommendations.value = LinkedHashMap(synchronized(extrasLock) { LinkedHashMap(recommendationsCache) })
+                }
+                if (cachedCredits != null && cachedRecs != null) return@launch
+
+                val tmdbId = withContext(Dispatchers.IO) {
+                    kotlinx.coroutines.withTimeoutOrNull(tmdbLoadTimeoutMs) {
+                        resolveTmdbId(tmdbKey, item)
+                    }
+                } ?: return@launch
+                if (extrasRequestGen != reqGen) return@launch
+
+                val isSeries = item.kind == Kind.SERIES
+                kotlinx.coroutines.coroutineScope {
+                    val creditsDeferred = launch {
+                        if (synchronized(extrasLock) { creditsCache.containsKey(key) }) return@launch
+                        val fetched = try {
+                            kotlinx.coroutines.withTimeout(tmdbLoadTimeoutMs) {
+                                activeTmdbClient.credits(tmdbKey, isSeries, tmdbId)
+                            }
+                        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                            Log.w("MatflixVod", "TMDB credits timed out")
+                            return@launch
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w("MatflixVod", "TMDB credits failed: ${t.javaClass.simpleName}")
+                            return@launch
+                        }
+                        if (extrasRequestGen != reqGen) return@launch
+                        synchronized(extrasLock) {
+                            if (lastTmdbKey != tmdbKey) return@synchronized
+                            creditsCache[key] = fetched
+                            credits.value = LinkedHashMap(creditsCache)
+                        }
+                    }
+
+                    val recsDeferred = launch {
+                        if (synchronized(extrasLock) { recommendationsCache.containsKey(key) }) return@launch
+                        val matched = loadMoreLikeThisMatches(
+                            tmdbKey = tmdbKey,
+                            settings = s,
+                            item = item,
+                            tmdbId = tmdbId,
+                        ) ?: return@launch // Transient failure: do not cache empty list!
+                        if (extrasRequestGen != reqGen) return@launch
+                        synchronized(extrasLock) {
+                            if (lastTmdbKey != tmdbKey) return@synchronized
+                            recommendationsCache[key] = matched
+                            recommendations.value = LinkedHashMap(recommendationsCache)
+                        }
+                    }
+
+                    creditsDeferred.join()
+                    recsDeferred.join()
+                }
+            } finally {
+                if (extrasRequestGen == reqGen) {
+                    extrasActiveKey = null
+                }
             }
-            val pc = runCatching { c.tmdbClient.personCredits(s.tmdbKey, person.id) }
-                .getOrElse { com.matflixtv.app.data.addons.TmdbPersonCredits(emptyList(), emptyList()) }
-            val starring = matchLibraryTitles(
-                candidates = pc.starring.map { Triple(it.series, it.title, it.year) },
-                limit = 24,
-            )
-            val crew = matchLibraryTitles(
-                candidates = pc.directedProduced.map { Triple(it.series, it.title, it.year) },
-                limit = 24,
-            )
-            personState.value = PersonFilmographyState(
-                person = person,
-                loading = false,
-                starring = starring,
-                directedProduced = crew,
-            )
         }
     }
 
     /**
-     * Matches ordered TMDB `(isSeries, title, year)` candidates against enabled, visible, unlocked playlists.
-     * Prioritises IPTV / active providers over Stremio, preserves original playlist titles & artwork,
-     * deduplicates overlapping sources, and scans paginated slim rows to stay fast and memory-safe.
+     * Fetches TMDB `/recommendations`, matches against the local library, and supplements with
+     * `/similar` whenever matched library results are empty or sparse. Returns `null` if TMDB
+     * failed transiently so the caller does not permanently cache an empty result.
      */
-    private suspend fun matchLibraryTitles(
-        candidates: List<Triple<Boolean, String, Int?>>,
-        excludeKey: Pair<Kind, Long>? = null,
-        limit: Int = 24,
-    ): List<VodItem> = withContext(Dispatchers.IO) {
-        if (candidates.isEmpty()) return@withContext emptyList()
-        val providers = providersById.value
-        val activeId = provider.value?.id
+    private suspend fun loadMoreLikeThisMatches(
+        tmdbKey: String,
+        settings: com.matflixtv.app.data.settings.AppSettings,
+        item: VodItem,
+        tmdbId: Long,
+    ): List<VodItem>? = withContext(Dispatchers.IO) {
+        val isSeries = item.kind == Kind.SERIES
+        val parsed = com.matflixtv.app.data.addons.TitleMatcher.parse(item.name, item.year, item.remoteId)
+        val itemImdb = extractImdbFromItem(item, selectedSourceItem = null, episode = "")
+            ?: c.betterPosters.cachedImdbId(item.kind, item.remoteId, item.name, parsed.year)
+        val exclude = com.matflixtv.app.data.addons.ExcludeTitleSpec(
+            detailKey = item.detailKey,
+            tmdbId = tmdbId,
+            imdbId = itemImdb,
+            normalizedTitle = parsed.normalizedTitle,
+            noArticleTitle = com.matflixtv.app.data.addons.TitleMatcher.stripLeadingArticle(parsed.normalizedTitle),
+            year = parsed.year ?: item.year,
+        )
 
-        suspend fun orderedProviderIds(k: Kind): Pair<List<Long>, Map<Long, Int>> {
-            val inUseIds = inUse(k).toSet()
-            val ids = providers.values
-                .filter { (it.id == activeId || it.id in inUseIds) && it.loads(k) }
+        var recSucceeded = false
+        val recRaw = try {
+            kotlinx.coroutines.withTimeout(tmdbLoadTimeoutMs) {
+                activeTmdbClient.recommendationsPage(tmdbKey, isSeries, tmdbId)
+            }.also { recSucceeded = true }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Log.w("MatflixVod", "TMDB recommendations timed out")
+            emptyList()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w("MatflixVod", "TMDB recommendations failed: ${t.javaClass.simpleName}")
+            emptyList()
+        }
+
+        val (movieScope, seriesScope) = buildLibraryScopes(settings)
+        val recCandidates = recRaw.map { r ->
+            com.matflixtv.app.data.addons.TmdbMatchCandidate(
+                tmdbId = r.tmdbId,
+                series = r.series,
+                title = r.title,
+                originalTitle = r.originalTitle,
+                year = r.year,
+            )
+        }
+
+        val primaryMatchedKeys = if (recCandidates.isNotEmpty()) {
+            tmdbMatcher.matchBatches(
+                batches = listOf(
+                    com.matflixtv.app.data.addons.CandidateBatch(
+                        candidates = recCandidates,
+                        exclude = exclude,
+                        limit = RECOMMENDATIONS_LIMIT,
+                    ),
+                ),
+                movieScope = movieScope,
+                seriesScope = seriesScope,
+            ).first()
+        } else {
+            emptyList()
+        }
+
+        val combinedKeys = ArrayList<Pair<Kind, Long>>(RECOMMENDATIONS_LIMIT)
+        combinedKeys.addAll(primaryMatchedKeys)
+
+        var simSucceeded = false
+        if (combinedKeys.size < MIN_RECOMMENDATIONS_BEFORE_SIMILAR) {
+            val simRaw = try {
+                kotlinx.coroutines.withTimeout(tmdbLoadTimeoutMs) {
+                    activeTmdbClient.similar(tmdbKey, isSeries, tmdbId)
+                }.also { simSucceeded = true }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                Log.w("MatflixVod", "TMDB similar timed out")
+                emptyList()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("MatflixVod", "TMDB similar failed: ${t.javaClass.simpleName}")
+                emptyList()
+            }
+
+            if (simRaw.isNotEmpty()) {
+                val alreadyPrimaryIds = recRaw.mapTo(HashSet(recRaw.size)) { it.tmdbId }
+                val simCandidates = simRaw
+                    .filter { it.tmdbId !in alreadyPrimaryIds && it.tmdbId != tmdbId }
+                    .map { r ->
+                        com.matflixtv.app.data.addons.TmdbMatchCandidate(
+                            tmdbId = r.tmdbId,
+                            series = r.series,
+                            title = r.title,
+                            originalTitle = r.originalTitle,
+                            year = r.year,
+                        )
+                    }
+                if (simCandidates.isNotEmpty()) {
+                    // Match combined ordered list (recommendations first, similar second) so
+                    // cross-source deduplication and title/year dedup work seamlessly across both.
+                    val combinedCandidates = recCandidates + simCandidates
+                    val mergedKeys = tmdbMatcher.matchBatches(
+                        batches = listOf(
+                            com.matflixtv.app.data.addons.CandidateBatch(
+                                candidates = combinedCandidates,
+                                exclude = exclude,
+                                limit = RECOMMENDATIONS_LIMIT,
+                            ),
+                        ),
+                        movieScope = movieScope,
+                        seriesScope = seriesScope,
+                    ).first()
+                    combinedKeys.clear()
+                    combinedKeys.addAll(mergedKeys)
+                }
+            }
+        }
+
+        if (!recSucceeded && !simSucceeded) {
+            return@withContext null
+        }
+        hydrateMatchedKeys(combinedKeys)
+    }
+
+    /** Cancels an in-flight filmography load when leaving [VodPersonScreen] for [personId]. */
+    fun cancelPersonLoad(personId: Long) {
+        if (personActiveId == personId) {
+            personJob?.cancel()
+            personJob = null
+            personActiveId = null
+        }
+    }
+
+    /**
+     * Loads a person's combined acting and directing/producing filmography matched against enabled,
+     * visible, unlocked VOD catalogues in a single shared library pass with bounded timeout and
+     * explicit Loaded / Empty / Error screen states.
+     */
+    fun loadPerson(person: com.matflixtv.app.data.addons.TmdbPerson, forceRetry: Boolean = false) {
+        if (!forceRetry && personActiveId == person.id && personJob?.isActive == true) return
+        personJob?.cancel()
+        val reqGen = ++personRequestGen
+        personActiveId = person.id
+        personState.value = PersonFilmographyState(person = person, status = PersonFilmographyStatus.LOADING)
+
+        personJob = viewModelScope.launch {
+            try {
+                val result = kotlinx.coroutines.withTimeout(tmdbLoadTimeoutMs) {
+                    withContext(Dispatchers.IO) {
+                        val s = c.settings.settings.first()
+                        val tmdbKey = s.tmdbKey.trim()
+                        invalidateTmdbCachesForKeyChange(tmdbKey)
+                        if (tmdbKey.isBlank()) {
+                            return@withContext PersonFilmographyState(
+                                person = person,
+                                status = PersonFilmographyStatus.ERROR,
+                            )
+                        }
+
+                        val (movieScope, seriesScope) = buildLibraryScopes(s)
+                        val cacheKey = Triple(person.id, tmdbKey, "${movieScope.fingerprint}||${seriesScope.fingerprint}")
+                        if (!forceRetry) {
+                            val cached = synchronized(extrasLock) { personCache[cacheKey] }
+                            if (cached != null) {
+                                val (st, cr) = cached
+                                return@withContext PersonFilmographyState(
+                                    person = person,
+                                    status = if (st.isEmpty() && cr.isEmpty()) PersonFilmographyStatus.EMPTY else PersonFilmographyStatus.LOADED,
+                                    starring = st,
+                                    directedProduced = cr,
+                                )
+                            }
+                        }
+
+                        val pc = activeTmdbClient.personCredits(tmdbKey, person.id)
+                        val starringBatch = com.matflixtv.app.data.addons.CandidateBatch(
+                            candidates = pc.starring.map {
+                                com.matflixtv.app.data.addons.TmdbMatchCandidate(
+                                    tmdbId = it.tmdbId,
+                                    series = it.series,
+                                    title = it.title,
+                                    originalTitle = it.originalTitle,
+                                    year = it.year,
+                                )
+                            },
+                            limit = PERSON_FILMOGRAPHY_LIMIT,
+                        )
+                        val crewBatch = com.matflixtv.app.data.addons.CandidateBatch(
+                            candidates = pc.directedProduced.map {
+                                com.matflixtv.app.data.addons.TmdbMatchCandidate(
+                                    tmdbId = it.tmdbId,
+                                    series = it.series,
+                                    title = it.title,
+                                    originalTitle = it.originalTitle,
+                                    year = it.year,
+                                )
+                            },
+                            limit = PERSON_FILMOGRAPHY_LIMIT,
+                        )
+
+                        // Single shared library pass/index lookup for BOTH starring and directing/producing!
+                        val matchedBatches = tmdbMatcher.matchBatches(
+                            batches = listOf(starringBatch, crewBatch),
+                            movieScope = movieScope,
+                            seriesScope = seriesScope,
+                        )
+                        val starringItems = hydrateMatchedKeys(matchedBatches[0])
+                        val crewItems = hydrateMatchedKeys(matchedBatches[1])
+
+                        synchronized(extrasLock) {
+                            if (lastTmdbKey == tmdbKey) {
+                                personCache[cacheKey] = starringItems to crewItems
+                            }
+                        }
+
+                        PersonFilmographyState(
+                            person = person,
+                            status = if (starringItems.isEmpty() && crewItems.isEmpty()) PersonFilmographyStatus.EMPTY else PersonFilmographyStatus.LOADED,
+                            starring = starringItems,
+                            directedProduced = crewItems,
+                        )
+                    }
+                }
+                if (personRequestGen == reqGen) {
+                    personState.value = result
+                }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                Log.w("MatflixVod", "Person filmography timed out for id=${person.id}")
+                if (personRequestGen == reqGen) {
+                    personState.value = PersonFilmographyState(
+                        person = person,
+                        status = PersonFilmographyStatus.ERROR,
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("MatflixVod", "Person filmography failed for id=${person.id}: ${t.javaClass.simpleName}")
+                if (personRequestGen == reqGen) {
+                    personState.value = PersonFilmographyState(
+                        person = person,
+                        status = PersonFilmographyStatus.ERROR,
+                    )
+                }
+            } finally {
+                if (personRequestGen == reqGen) {
+                    personActiveId = null
+                    // Defensive guarantee: never leave screen stuck on LOADING after exit.
+                    val cur = personState.value
+                    if (cur != null && cur.person.id == person.id && cur.status == PersonFilmographyStatus.LOADING) {
+                        personState.value = cur.copy(status = PersonFilmographyStatus.ERROR)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun buildLibraryScopes(
+        settings: com.matflixtv.app.data.settings.AppSettings,
+    ): Pair<com.matflixtv.app.data.addons.VodLibraryScope, com.matflixtv.app.data.addons.VodLibraryScope> {
+        val allProviders = c.db.providerDao().all()
+        val activeId = c.providerRepository.activeProviderId.first() ?: provider.value?.id
+        val restrictedCats = c.db.categoryDao().restrictedIds()
+        val lockUnrated = settings.parentalOn && settings.parentalPin != null && settings.lockUnrated
+        val searchVer = c.search.version.value
+        val providerSig = allProviders.joinToString(",") { "${it.id}:${it.enabled}:${it.type.name}:${it.lastSync ?: 0}:${it.contentOff}" }
+        val restrictedSig = restrictedCats.joinToString(",")
+
+        fun scopeFor(k: Kind): com.matflixtv.app.data.addons.VodLibraryScope {
+            val ordered = allProviders
+                .filter { p -> p.enabled && p.loads(k) }
                 .sortedWith(
                     compareBy<ProviderEntity>(
-                        { it.type == ProviderType.STREMIO }, // IPTV & media servers first, Stremio second
-                        { it.id != activeId }, // active playlist highest priority
+                        { it.type == ProviderType.STREMIO }, // Matflix TV / IPTV & media servers first, Stremio second
+                        { it.id != activeId }, // Active playlist highest priority
                         { it.id },
                     ),
                 )
-                .map { it.id }
-            return ids to ids.withIndex().associate { (idx, id) -> id to idx }
+            val orderedIds = ordered.map { it.id }
+            val stremioIds = ordered.filter { it.type == ProviderType.STREMIO }.mapTo(HashSet()) { it.id }
+            val fp = "${k.name}|$activeId|${orderedIds.joinToString(",")}|$providerSig|$restrictedSig|$lockUnrated|$searchVer"
+            return com.matflixtv.app.data.addons.VodLibraryScope(
+                kind = k,
+                orderedProviderIds = orderedIds,
+                stremioProviderIds = stremioIds,
+                lockUnrated = lockUnrated,
+                fingerprint = fp,
+            )
         }
 
-        suspend fun matchForKind(k: Kind, targets: List<Triple<Int, String, Int?>>): Map<Int, VodItem> {
-            if (targets.isEmpty()) return emptyMap()
-            val (pIds, priority) = orderedProviderIds(k)
-            if (pIds.isEmpty()) return emptyMap()
-            val isSeries = k == Kind.SERIES
+        return scopeFor(Kind.MOVIE) to scopeFor(Kind.SERIES)
+    }
 
-            // Index targets by normalized title -> list of (orderIndex, year)
-            val targetsByTitle = HashMap<String, MutableList<Pair<Int, Int?>>>(targets.size * 2)
-            for ((ord, title, year) in targets) {
-                val norm = com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(
-                    com.matflixtv.app.data.source.subtitleQuery(title).ifBlank { title },
-                )
-                if (norm.isNotEmpty()) {
-                    targetsByTitle.getOrPut(norm) { ArrayList(2) }.add(ord to year)
-                }
-            }
-            if (targetsByTitle.isEmpty()) return emptyMap()
-
-            // Track best (priority, exactYearMatch, rowId) per target orderIndex
-            val bestByOrder = HashMap<Int, Triple<Int, Boolean, Long>>()
-            val pageSize = 2_000
-            var offset = 0
-            while (true) {
-                coroutineContext.ensureActive()
-                val page = if (isSeries) c.db.seriesDao().titlesPage(pIds, pageSize, offset)
-                else c.db.movieDao().titlesPage(pIds, pageSize, offset)
-                if (page.isEmpty()) break
-                for (row in page) {
-                    if (excludeKey != null && excludeKey.first == k && excludeKey.second == row.id) continue
-                    val clean = com.matflixtv.app.data.source.subtitleQuery(row.name).ifBlank { row.name }
-                    val norm = com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(clean)
-                    val matchingTargets = targetsByTitle[norm] ?: continue
-                    val rowYear = row.year
-                    val rowPrio = priority[row.providerId] ?: Int.MAX_VALUE
-                    for ((ord, targetYear) in matchingTargets) {
-                        val yearOk = targetYear == null || rowYear == null || kotlin.math.abs(rowYear - targetYear) <= 1
-                        if (!yearOk) continue
-                        val exactYear = targetYear != null && rowYear == targetYear
-                        val prev = bestByOrder[ord]
-                        val better = prev == null ||
-                            rowPrio < prev.first ||
-                            (rowPrio == prev.first && exactYear && !prev.second)
-                        if (better) {
-                            bestByOrder[ord] = Triple(rowPrio, exactYear, row.id)
-                        }
-                    }
-                }
-                if (page.size < pageSize) break
-                offset += pageSize
-            }
-            if (bestByOrder.isEmpty()) return emptyMap()
-
-            val matchedIds = bestByOrder.values.map { it.third }.distinct()
-            val hydrated = items(k, matchedIds).associateBy { it.id }
-            val result = HashMap<Int, VodItem>(bestByOrder.size)
-            for ((ord, pick) in bestByOrder) {
-                hydrated[pick.third]?.let { result[ord] = it }
-            }
-            return result
+    private suspend fun hydrateMatchedKeys(keys: List<Pair<Kind, Long>>): List<VodItem> {
+        if (keys.isEmpty()) return emptyList()
+        val movieIds = keys.filter { it.first == Kind.MOVIE }.map { it.second }.distinct()
+        val seriesIds = keys.filter { it.first == Kind.SERIES }.map { it.second }.distinct()
+        val hydratedMovies = if (movieIds.isNotEmpty()) items(Kind.MOVIE, movieIds).associateBy { it.id } else emptyMap()
+        val hydratedSeries = if (seriesIds.isNotEmpty()) items(Kind.SERIES, seriesIds).associateBy { it.id } else emptyMap()
+        return keys.mapNotNull { (k, id) ->
+            if (k == Kind.MOVIE) hydratedMovies[id] else hydratedSeries[id]
         }
-
-        val movieTargets = ArrayList<Triple<Int, String, Int?>>()
-        val seriesTargets = ArrayList<Triple<Int, String, Int?>>()
-        candidates.forEachIndexed { idx, (isSeries, title, year) ->
-            if (isSeries) seriesTargets += Triple(idx, title, year)
-            else movieTargets += Triple(idx, title, year)
-        }
-        val movieMatches = matchForKind(Kind.MOVIE, movieTargets)
-        val seriesMatches = matchForKind(Kind.SERIES, seriesTargets)
-
-        val seenKeys = HashSet<String>()
-        val ordered = ArrayList<VodItem>(minOf(limit, movieMatches.size + seriesMatches.size))
-        for (idx in candidates.indices) {
-            val item = movieMatches[idx] ?: seriesMatches[idx] ?: continue
-            val dedupKey = "${item.kind}|${com.matflixtv.app.data.addons.TitleMatcher.normalizeTitle(com.matflixtv.app.data.source.subtitleQuery(item.name).ifBlank { item.name })}|${item.year ?: ""}"
-            if (seenKeys.add(dedupKey)) {
-                ordered += item
-                if (ordered.size >= limit) break
-            }
-        }
-        ordered
     }
 
     init {
         viewModelScope.launch { clearQueryOnScopeChange(searchScope, query) }
+        // Invalidate TMDB caches when the TMDB key changes or catalogues refresh.
+        viewModelScope.launch {
+            c.settings.settings.map { it.tmdbKey.trim() }.distinctUntilChanged().drop(1).collect { key ->
+                invalidateTmdbCachesForKeyChange(key)
+            }
+        }
+        viewModelScope.launch {
+            c.search.version.drop(1).collect {
+                invalidateCatalogueMatchCaches()
+            }
+        }
         // Leave a grid whose category vanished or belongs to a previously active provider.
         viewModelScope.launch {
             categories.collect { list ->
@@ -2148,6 +2473,11 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         /** Automatic library: genre g is the pseudo-category GENRE_BASE - g. */
         const val GENRE_BASE = -100L
         private const val EXTRAS_CACHE_LIMIT = 48
+        private const val PERSON_CACHE_LIMIT = 16
+        private const val RECOMMENDATIONS_LIMIT = 20
+        private const val MIN_RECOMMENDATIONS_BEFORE_SIMILAR = 8
+        private const val PERSON_FILMOGRAPHY_LIMIT = 24
+        private const val PERSON_LOAD_TIMEOUT_MS = 15_000L
     }
 }
 

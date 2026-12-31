@@ -21,6 +21,7 @@ class TmdbTest {
     private val rows = HashMap<String, TmdbScoreEntity>()
     private val dao = object : TmdbDao {
         override suspend fun get(key: String) = rows[key]
+        override suspend fun byTmdbIds(tmdbIds: List<Long>) = rows.values.filter { it.tmdbId != null && it.tmdbId in tmdbIds }
         override suspend fun put(row: TmdbScoreEntity) { rows[row.key] = row }
     }
     private var clock = 1_000_000L
