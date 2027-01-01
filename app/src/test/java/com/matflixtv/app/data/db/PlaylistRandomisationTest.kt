@@ -254,37 +254,55 @@ class PlaylistRandomisationTest {
         val unrelatedRepo = SettingsRepository(unrelatedStore)
         assertTrue(unrelatedRepo.settings.first().randomisePlaylistCatalogues)
 
-        // 3. Existing installations with persisted vod_sort (AZ, PLAYLIST, ADDED) and no randomise key
-        //    must preserve their explicit sort preference and keep randomisePlaylistCatalogues = false.
-        for (explicitSort in VodSort.entries) {
+        // 3. Existing 1.4.0 installations with persisted vod_sort (AZ, PLAYLIST, ADDED) and no
+        //    migration/explicit marker default to randomisePlaylistCatalogues = true and remain
+        //    eligible for one-time migration even after an unrelated startup settings update.
+        for (legacySort in VodSort.entries) {
             val upgradeStore = PreferenceDataStoreFactory.create(
                 scope = backgroundScope,
-                produceFile = { File(tmp.root, "upgrade_${explicitSort.name.lowercase()}.preferences_pb") },
+                produceFile = { File(tmp.root, "upgrade_${legacySort.name.lowercase()}.preferences_pb") },
             )
             upgradeStore.edit { p ->
-                p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = explicitSort.name
+                p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = legacySort.name
             }
             val upgradeRepo = SettingsRepository(upgradeStore)
             val firstRead = upgradeRepo.settings.first()
-            assertFalse(
-                "Existing install with vod_sort=${explicitSort.name} must not be overwritten with randomisation",
+            assertTrue(
+                "1.4.0 upgrade with vod_sort=${legacySort.name} must enable randomisation by default",
                 firstRead.randomisePlaylistCatalogues,
             )
-            assertEquals(explicitSort, firstRead.vodSort)
+            assertEquals(legacySort, firstRead.vodSort)
 
-            // Re-reading via a new SettingsRepository instance (simulating subsequent app startup) preserves it.
-            val secondRead = SettingsRepository(upgradeStore).settings.first()
-            assertFalse(secondRead.randomisePlaylistCatalogues)
-            assertEquals(explicitSort, secondRead.vodSort)
-
-            // Updating an unrelated setting preserves the user's explicit sort and locks randomise=false.
+            // An unrelated startup update before migration must NOT prematurely stamp the migration marker.
             upgradeRepo.update { it.copy(clock24h = false) }
-            val afterUnrelatedUpdate = upgradeRepo.settings.first()
-            assertFalse(afterUnrelatedUpdate.randomisePlaylistCatalogues)
-            assertEquals(explicitSort, afterUnrelatedUpdate.vodSort)
+            val afterUnrelatedUpdate = SettingsRepository(upgradeStore).settings.first()
+            assertTrue(afterUnrelatedUpdate.randomisePlaylistCatalogues)
+            assertEquals(legacySort, afterUnrelatedUpdate.vodSort)
+            assertTrue(
+                "One-time migration must still execute after an unrelated pre-migration update",
+                upgradeRepo.migrateRandomisePlaylistCataloguesV141(),
+            )
         }
 
-        // 4. Explicit UI toggle transitions persist cleanly across SettingsRepository instances.
+        // 4. Existing newer development installation with an explicit post-1.4.0 disable choice
+        //    preserves randomisePlaylistCatalogues = false and its stored sort order.
+        val explicitStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tmp.root, "explicit_disabled.preferences_pb") },
+        )
+        explicitStore.edit { p ->
+            p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = VodSort.PLAYLIST.name
+            p[androidx.datastore.preferences.core.booleanPreferencesKey("randomise_playlist_catalogues")] = false
+            p[SettingsRepository.KEY_RANDOMISE_CATALOGUES_EXPLICIT] = true
+        }
+        val explicitRepo = SettingsRepository(explicitStore)
+        assertFalse(explicitRepo.settings.first().randomisePlaylistCatalogues)
+        assertEquals(VodSort.PLAYLIST, explicitRepo.settings.first().vodSort)
+        explicitRepo.update { it.copy(clock24h = false) }
+        assertFalse(SettingsRepository(explicitStore).settings.first().randomisePlaylistCatalogues)
+        assertEquals(VodSort.PLAYLIST, SettingsRepository(explicitStore).settings.first().vodSort)
+
+        // 5. Explicit UI toggle transitions persist cleanly across SettingsRepository instances.
         freshRepo.update { applyManualVodSort(it, VodSort.ADDED) }
         assertFalse(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
         assertEquals(VodSort.ADDED, SettingsRepository(freshStore).settings.first().vodSort)
@@ -400,5 +418,40 @@ class PlaylistRandomisationTest {
         assertFalse(SettingsRepository(freshStore).migrateRandomisePlaylistCataloguesV141())
         assertFalse(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
         assertEquals(VodSort.AZ, SettingsRepository(freshStore).settings.first().vodSort)
+
+        // 3. Pre-migration passive false (written without migration or explicit-choice marker) is
+        //    migrated once to true, while Stremio catalogue ordering stays PROVIDER_DEFAULT.
+        val passiveFalseStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tmp.root, "v141_passive_false.preferences_pb") },
+        )
+        passiveFalseStore.edit { p ->
+            p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = VodSort.AZ.name
+            p[androidx.datastore.preferences.core.booleanPreferencesKey("randomise_playlist_catalogues")] = false
+        }
+        val passiveRepo = SettingsRepository(passiveFalseStore)
+        assertTrue(passiveRepo.migrateRandomisePlaylistCataloguesV141())
+        assertTrue(SettingsRepository(passiveFalseStore).settings.first().randomisePlaylistCatalogues)
+        assertFalse(SettingsRepository(passiveFalseStore).migrateRandomisePlaylistCataloguesV141())
+        assertEquals(
+            VodEffectiveOrder.PROVIDER_DEFAULT,
+            resolveEffectiveVodOrder(ProviderType.STREMIO, VodSort.AZ, true),
+        )
+
+        // 4. Explicit user disable choice on a newer dev installation is preserved untouched by migration.
+        val explicitDevStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tmp.root, "v141_explicit_dev.preferences_pb") },
+        )
+        explicitDevStore.edit { p ->
+            p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = VodSort.AZ.name
+            p[androidx.datastore.preferences.core.booleanPreferencesKey("randomise_playlist_catalogues")] = false
+            p[SettingsRepository.KEY_RANDOMISE_CATALOGUES_EXPLICIT] = true
+        }
+        val explicitDevRepo = SettingsRepository(explicitDevStore)
+        assertFalse(explicitDevRepo.migrateRandomisePlaylistCataloguesV141())
+        val afterExplicitMigration = SettingsRepository(explicitDevStore).settings.first()
+        assertFalse(afterExplicitMigration.randomisePlaylistCatalogues)
+        assertEquals(VodSort.AZ, afterExplicitMigration.vodSort)
     }
 }

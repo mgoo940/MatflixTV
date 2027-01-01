@@ -110,6 +110,7 @@
     <string name="vod_quality_dialog_title">Select playback quality</string>
     <string name="vod_quality_preferred_badge">Preferred</string>
     <string name="vod_quality_cancel">Cancel</string>
+    <string name="vod_quality_checking">Checking available qualities…</string>
     <string name="vod_btn_watch_trailer">"▶  Watch Trailer"</string>
     <string name="vod_trailer_no_app">No compatible app found to play this trailer.</string>
     <string name="vod_trailer_loading">Loading trailer…</string>

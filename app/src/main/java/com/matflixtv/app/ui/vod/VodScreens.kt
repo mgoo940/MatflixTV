@@ -889,6 +889,7 @@ fun VodDetailScreen(
     val details by vm.details.collectAsState()
     val episodeSourcesMap by vm.episodeSources.collectAsState()
     val unifiedVersion by vm.unifiedSourceVersion.collectAsState()
+    val sourceInvalidationVersion by vm.sourceInvalidationVersion.collectAsState()
     val favs by vm.favourites.collectAsState()
     val rows by vm.progress.collectAsState()
     val resolvedIds by vm.resolvedIds.collectAsState()
@@ -904,8 +905,20 @@ fun VodDetailScreen(
     val play = remember { FocusRequester() }
     val trailerBtnFocus = remember { FocusRequester() }
     var stremioStreamJob by remember(navItem.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pendingPlayJob by remember(navItem.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var checkingQualities by remember(navItem.detailKey) { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = checkingQualities) {
+        pendingPlayJob?.cancel()
+        pendingPlayJob = null
+        checkingQualities = false
+    }
     androidx.compose.runtime.DisposableEffect(navItem.detailKey) {
         onDispose {
+            pendingPlayJob?.cancel()
+            pendingPlayJob = null
+            checkingQualities = false
+            stremioStreamJob?.cancel()
+            stremioStreamJob = null
             vm.cancelStremioBrowseResolution()
             vm.cancelLocalVariantResolution()
         }
@@ -915,6 +928,9 @@ fun VodDetailScreen(
         runCatching { play.requestFocus() }
     }
     LaunchedEffect(navItem.detailKey, mergeSearch) {
+        pendingPlayJob?.cancel()
+        pendingPlayJob = null
+        checkingQualities = false
         stremioStreamJob?.cancel()
         vm.dismissStremioPlaybackError()
         val matched = if (mergeSearch && vm.isStremioCatalogItem(navItem)) {
@@ -923,8 +939,11 @@ fun VodDetailScreen(
             null
         }
         val effective = matched?.primary ?: navItem
-        if (matched == null && !vm.isStremioCatalogItem(effective)) {
-            vm.resolveLocalQualityVariants(effective)
+        if (!vm.isStremioCatalogItem(effective)) {
+            vm.resolveLocalQualityVariants(
+                item = effective,
+                stremioOriginKey = navItem.detailKey.takeIf { matched != null && it != effective.detailKey },
+            )
         }
         vm.loadDetail(effective)
         vm.loadTmdb(effective)
@@ -946,10 +965,13 @@ fun VodDetailScreen(
         }
     }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
-    // #41 Stremio + unified Choose Source menu & playback quality selector; dismissed on source invalidation.
+    // #41 Stremio + unified Choose Source menu & playback quality selector; dismissed only on genuine source invalidation.
     var sources by remember { mutableStateOf<SourcePick?>(null) }
     var qualityPick by remember { mutableStateOf<QualityPick?>(null) }
-    LaunchedEffect(unifiedVersion) {
+    LaunchedEffect(sourceInvalidationVersion) {
+        pendingPlayJob?.cancel()
+        pendingPlayJob = null
+        checkingQualities = false
         sources = null
         qualityPick = null
     }
@@ -968,45 +990,81 @@ fun VodDetailScreen(
         }
         onPlay(url, title, episode, startMs, sourceProviderId, sourceItem)
     }
+    fun launchQualityAwarePlay(block: suspend () -> Unit) {
+        if (pendingPlayJob?.isActive == true) return
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val self = coroutineContext[kotlinx.coroutines.Job]
+            val indicatorJob = launch {
+                delay(150L)
+                checkingQualities = true
+            }
+            try {
+                block()
+            } finally {
+                indicatorJob.cancel()
+                checkingQualities = false
+                if (pendingPlayJob === self) pendingPlayJob = null
+            }
+        }
+        pendingPlayJob = job
+        job.start()
+    }
     fun playMovieWithQuality(title: String, startMs: Long, providerIdFilter: Long? = null) {
-        val (options, preferredIdx) = vm.movieQualityOptions(item, providerIdFilter = providerIdFilter)
-        if (options.size >= 2) {
-            qualityPick = QualityPick(
-                title = title,
-                episode = "",
-                startMs = startMs,
-                options = options,
-                preferredIndex = preferredIdx,
-                subtitle = title,
-            )
-        } else {
-            val only = options.firstOrNull()
-            if (only != null) {
-                startPlay(only.url, title, "", startMs, only.sourceProviderId, only.sourceItem)
+        launchQualityAwarePlay {
+            val resolvedItem = vm.awaitMovieQualityDiscovery(navItem, item)
+            val resolvedTitle = resolvedItem.displayTitle().ifBlank { title }
+            val (options, preferredIdx) = vm.movieQualityOptions(resolvedItem, providerIdFilter = providerIdFilter)
+            if (options.size >= 2) {
+                qualityPick = QualityPick(
+                    title = resolvedTitle,
+                    episode = "",
+                    startMs = startMs,
+                    options = options,
+                    preferredIndex = preferredIdx,
+                    subtitle = resolvedTitle,
+                )
             } else {
-                item.streamUrl?.let { startPlay(it, title, "", startMs, null, item) }
+                val only = options.firstOrNull()
+                if (only != null) {
+                    startPlay(only.url, resolvedTitle, "", startMs, only.sourceProviderId, only.sourceItem)
+                } else {
+                    resolvedItem.streamUrl?.let { startPlay(it, resolvedTitle, "", startMs, null, resolvedItem) }
+                }
             }
         }
     }
     fun playEpisodeWithQuality(ep: Episode, title: String, startMs: Long, providerIdFilter: Long? = null) {
-        val (options, preferredIdx) = vm.episodeQualityOptions(item, ep, providerIdFilter = providerIdFilter)
-        if (options.size >= 2) {
-            qualityPick = QualityPick(
-                title = title,
-                episode = ep.remoteId,
-                startMs = startMs,
-                options = options,
-                preferredIndex = preferredIdx,
-                subtitle = context.getString(R.string.vod_season_episode, ep.season, ep.number),
+        launchQualityAwarePlay {
+            val resolvedItem = vm.awaitEpisodeQualityDiscovery(navItem, item)
+            val canonicalEp = vm.details.value[resolvedItem.detailKey]
+                ?.episodes
+                ?.firstOrNull { it.season == ep.season && it.number == ep.number }
+                ?: ep
+            val resolvedTitle = context.getString(
+                R.string.vod_episode_title,
+                resolvedItem.displayTitle().ifBlank { shownTitle },
+                canonicalEp.season,
+                canonicalEp.number,
             )
-        } else {
-            val only = options.firstOrNull()
-            if (only != null) {
-                startPlay(only.url, title, ep.remoteId, startMs, only.sourceProviderId, only.sourceItem)
+            val (options, preferredIdx) = vm.episodeQualityOptions(resolvedItem, canonicalEp, providerIdFilter = providerIdFilter)
+            if (options.size >= 2) {
+                qualityPick = QualityPick(
+                    title = resolvedTitle,
+                    episode = canonicalEp.remoteId,
+                    startMs = startMs,
+                    options = options,
+                    preferredIndex = preferredIdx,
+                    subtitle = context.getString(R.string.vod_season_episode, canonicalEp.season, canonicalEp.number),
+                )
             } else {
-                val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number)
-                val fallbackSrc = epSrc?.iptvChoices?.firstOrNull()?.sourceItem ?: epSrc?.stremioChoice?.sourceItem
-                startPlay(ep.streamUrl, title, ep.remoteId, startMs, fallbackSrc?.providerId, fallbackSrc ?: item)
+                val only = options.firstOrNull()
+                if (only != null) {
+                    startPlay(only.url, resolvedTitle, canonicalEp.remoteId, startMs, only.sourceProviderId, only.sourceItem)
+                } else {
+                    val epSrc = vm.episodeSources.value[resolvedItem.detailKey]?.get(canonicalEp.season to canonicalEp.number)
+                    val fallbackSrc = epSrc?.iptvChoices?.firstOrNull()?.sourceItem ?: epSrc?.stremioChoice?.sourceItem
+                    startPlay(canonicalEp.streamUrl, resolvedTitle, canonicalEp.remoteId, startMs, fallbackSrc?.providerId, fallbackSrc ?: resolvedItem)
+                }
             }
         }
     }
@@ -1452,6 +1510,28 @@ fun VodDetailScreen(
                     }
                 },
             )
+        }
+        if (checkingQualities) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 26.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xD90E1420))
+                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 9.dp)
+                    .testTag("vod_checking_qualities_indicator"),
+            ) {
+                com.matflixtv.app.ui.Spinner(size = 14.dp, color = LocalTheme.current.colors.accent)
+                Text(
+                    stringResource(R.string.vod_quality_checking),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                )
+            }
         }
     }
 }

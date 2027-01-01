@@ -611,6 +611,24 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
 
     /**
+     * Changes only on genuine source invalidations (settings, providers, parental policy, or VOD
+     * catalogue revisions) — never when a newly discovered quality group finishes registering.
+     */
+    val sourceInvalidationVersion: StateFlow<Long> = combine(
+        mergeSearch,
+        providersById,
+        parentalPolicySignature,
+        c.search.vodMovieRevision,
+        c.search.vodSeriesRevision,
+    ) { merge, providers, parentalSig, movieRev, seriesRev ->
+        var h = com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers.values).hashCode().toLong()
+        h = h * 31L + parentalSig.hashCode()
+        h = h * 31L + movieRev
+        h = h * 31L + seriesRev
+        h
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
+
+    /**
      * Live Stremio catalogue search for Search All Movies / Search All Series (`gridCategory == null`).
      * Explicitly category-scoped searches (`gridCategory != null`) emit `null` key so they stay strictly local.
      */
@@ -836,6 +854,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Tracks which `details` keys were enriched with unified merged episodes so they are evicted on invalidation. */
     private val mergedDetailKeys = java.util.Collections.synchronizedSet(HashSet<Pair<Kind, Long>>())
+    private val primaryDetailJobs = java.util.concurrent.ConcurrentHashMap<Pair<Kind, Long>, kotlinx.coroutines.Job>()
+    private val seriesMergeJobs = java.util.concurrent.ConcurrentHashMap<Pair<Kind, Long>, kotlinx.coroutines.Job>()
+    private val seriesMergeJobSignatures = java.util.concurrent.ConcurrentHashMap<Pair<Kind, Long>, String>()
+    private val mergedEpisodeSourceSignatures = java.util.concurrent.ConcurrentHashMap<Pair<Kind, Long>, String>()
 
     /**
      * On-demand Stremio-to-playlist matches resolved when opening a single Stremio catalogue title,
@@ -844,7 +866,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     val resolvedBrowseGroups = MutableStateFlow<Map<Pair<Kind, Long>, com.matflixtv.app.data.search.UnifiedVodGroup>>(emptyMap())
     private val stremioBrowseCache = com.matflixtv.app.data.search.StremioBrowseMatchCache(maxEntries = 128)
     private val stremioBrowseGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val stremioBrowseLock = Any()
     private var stremioBrowseJob: kotlinx.coroutines.Job? = null
+    private var stremioBrowseKey: Pair<Kind, Long>? = null
+    private var stremioBrowseDeferred: kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>? = null
     @Volatile private var stremioBrowseKind: Kind? = null
 
     /**
@@ -852,11 +877,17 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
      * disabling unified matching, or invalidating the affected VOD [kindFilter].
      */
     fun cancelStremioBrowseResolution(kindFilter: Kind? = null) {
-        if (kindFilter != null && stremioBrowseKind != kindFilter) return
-        stremioBrowseGen.incrementAndGet()
-        stremioBrowseJob?.cancel()
-        stremioBrowseJob = null
-        stremioBrowseKind = null
+        val jobToCancel = synchronized(stremioBrowseLock) {
+            if (kindFilter != null && stremioBrowseKind != kindFilter) return
+            stremioBrowseGen.incrementAndGet()
+            val job = stremioBrowseJob
+            stremioBrowseJob = null
+            stremioBrowseKind = null
+            stremioBrowseKey = null
+            stremioBrowseDeferred = null
+            job
+        }
+        jobToCancel?.cancel()
     }
 
     /** Returns true when [item] belongs to a Stremio catalogue/provider. */
@@ -879,16 +910,31 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     /**
      * On-demand single-title cross-reference for a Stremio catalogue item opened by the user.
      *
-     * Runs strictly for [item], cancels superseded requests, uses targeted per-kind VOD revisions
-     * (unaffected by live channel or EPG updates), revalidates generation, merge setting, provider
-     * availability, category visibility, and parental restrictions immediately before publishing,
-     * keeps resolved records bounded, and performs zero external metadata network calls.
+     * Runs strictly for [item], reuses any active in-flight lookup for the same item, cancels
+     * superseded requests for other items, uses targeted per-kind VOD revisions (unaffected by
+     * live channel or EPG updates), revalidates generation, merge setting, provider availability,
+     * category visibility, and parental restrictions immediately before publishing, keeps resolved
+     * records bounded, and performs zero external metadata network calls.
      */
     suspend fun resolveStremioBrowseItem(item: VodItem): com.matflixtv.app.data.search.UnifiedVodGroup? {
-        val myGen = stremioBrowseGen.incrementAndGet()
-        stremioBrowseJob?.cancel()
-        stremioBrowseJob = null
-        stremioBrowseKind = item.kind
+        var activeToReuse: kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>? = null
+        var prevJob: kotlinx.coroutines.Job? = null
+        var myGen = 0L
+        synchronized(stremioBrowseLock) {
+            val active = stremioBrowseDeferred
+            if (stremioBrowseKey == item.detailKey && active != null && active.isActive) {
+                activeToReuse = active
+            } else {
+                myGen = stremioBrowseGen.incrementAndGet()
+                prevJob = stremioBrowseJob
+                stremioBrowseJob = null
+                stremioBrowseKey = null
+                stremioBrowseDeferred = null
+                stremioBrowseKind = item.kind
+            }
+        }
+        activeToReuse?.let { return it.await() }
+        prevJob?.cancel()
 
         val providers = providersById.value
         if (!mergeSearch.value || !com.matflixtv.app.data.search.isStremioVodItem(item, providers)) {
@@ -1139,29 +1185,57 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     deferred.complete(null)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
-                deferred.cancel(ce)
+                deferred.complete(null)
                 throw ce
             } catch (t: Throwable) {
                 Log.w("MatflixVod", "Stremio browse match failed for ${item.name}", t)
                 deferred.complete(null)
+            } finally {
+                synchronized(stremioBrowseLock) {
+                    if (stremioBrowseDeferred === deferred) {
+                        stremioBrowseJob = null
+                        stremioBrowseKey = null
+                        stremioBrowseDeferred = null
+                        stremioBrowseKind = null
+                    }
+                }
             }
         }
-        stremioBrowseJob = job
+        synchronized(stremioBrowseLock) {
+            if (stremioBrowseGen.get() == myGen) {
+                stremioBrowseJob = job
+                stremioBrowseKey = item.detailKey
+                stremioBrowseDeferred = deferred
+                stremioBrowseKind = item.kind
+            } else {
+                job.cancel()
+                deferred.complete(null)
+            }
+        }
         return deferred.await()
     }
 
     private val localVariantCache = com.matflixtv.app.data.search.StremioBrowseMatchCache(maxEntries = 128)
     private val localVariantGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val localVariantLock = Any()
     private var localVariantJob: kotlinx.coroutines.Job? = null
+    private var localVariantKey: Pair<Kind, Long>? = null
+    private var localVariantDeferred: kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>? = null
     @Volatile private var localVariantKind: Kind? = null
 
     /** Cancels any in-flight on-demand cross-category local quality variant lookup. */
     fun cancelLocalVariantResolution(kindFilter: Kind? = null) {
-        if (kindFilter != null && localVariantKind != kindFilter) return
-        localVariantGen.incrementAndGet()
-        localVariantJob?.cancel()
-        localVariantJob = null
-        localVariantKind = null
+        val jobToCancel = synchronized(localVariantLock) {
+            if (kindFilter != null && localVariantKind != kindFilter) return
+            localVariantGen.incrementAndGet()
+            val job = localVariantJob
+            localVariantJob = null
+            localVariantKind = null
+            localVariantKey = null
+            localVariantDeferred = null
+            job
+        }
+        jobToCancel?.cancel()
     }
 
     private fun currentUnifiedConfigSig(): String =
@@ -1196,18 +1270,64 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
      * Runs independently of [mergeSearch] so Full HD / 4K / 4K DV / HD quality selection works across
      * all IPTV catalogues, Recently Added, Continue Watching, Favourites, Search, and matched Stremio
      * entries — even when variants live in separate playlist categories (e.g. "4K Movies" vs "Movies").
-     * Strictly preserves any existing linked Stremio sources when [mergeSearch] is enabled.
+     * Strictly preserves any existing linked Stremio sources when [mergeSearch] is enabled and keeps
+     * both [item.detailKey] and optional [stremioOriginKey] mapped to the expanded unified group.
      */
-    suspend fun resolveLocalQualityVariants(item: VodItem): com.matflixtv.app.data.search.UnifiedVodGroup? {
-        val myGen = localVariantGen.incrementAndGet()
-        localVariantJob?.cancel()
-        localVariantJob = null
-        localVariantKind = item.kind
-
+    suspend fun resolveLocalQualityVariants(
+        item: VodItem,
+        stremioOriginKey: Pair<Kind, Long>? = null,
+    ): com.matflixtv.app.data.search.UnifiedVodGroup? {
+        val originKey = stremioOriginKey?.takeIf { it != item.detailKey }
         val providers = providersById.value
         if (com.matflixtv.app.data.search.isStremioVodItem(item, providers)) return null
 
         val sigBase = com.matflixtv.app.data.search.unifiedSearchConfigSignature(mergeSearch.value, providers.values)
+
+        fun attachOriginIfNeeded(group: com.matflixtv.app.data.search.UnifiedVodGroup?): com.matflixtv.app.data.search.UnifiedVodGroup? {
+            if (group == null || originKey == null || !mergeSearch.value) return group
+            val existingOrigin = resolvedBrowseGroups.value[originKey]
+            val merged = com.matflixtv.app.data.search.mergeLocalVariantsIntoUnifiedGroup(
+                localGroup = group,
+                existingGroup = existingOrigin,
+                includeStremio = true,
+            )
+            val sets = activeProviderIdSets(item.kind)
+            val validated = if (sets != null) merged.filterActive(sets.first, sets.second) else merged
+            if (validated == null) return group
+            val currentSig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(mergeSearch.value, providersById.value.values)
+            val entries = linkedMapOf(item.detailKey to validated)
+            if (validated.stremioSources.isNotEmpty()) {
+                entries[originKey] = validated
+            }
+            c.unifiedVodSources.registerAll(entries, configSignature = currentSig)
+            if (validated.stremioSources.isNotEmpty()) {
+                resolvedBrowseGroups.update {
+                    com.matflixtv.app.data.search.putBoundedBrowseGroup(it, originKey, validated, maxEntries = 64)
+                }
+            }
+            return validated
+        }
+
+        // Reuse any active in-flight lookup for the same local title instead of cancelling/restarting it.
+        var activeToReuse: kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>? = null
+        var prevJob: kotlinx.coroutines.Job? = null
+        var myGen = 0L
+        synchronized(localVariantLock) {
+            val active = localVariantDeferred
+            if (localVariantKey == item.detailKey && active != null && active.isActive) {
+                activeToReuse = active
+            } else {
+                myGen = localVariantGen.incrementAndGet()
+                prevJob = localVariantJob
+                localVariantJob = null
+                localVariantKey = null
+                localVariantDeferred = null
+                localVariantKind = item.kind
+            }
+        }
+        activeToReuse?.let { return attachOriginIfNeeded(it.await()) }
+        prevJob?.cancel()
+
         val startVodRev = c.search.vodRevision(item.kind)
         val startParentalSig = parentalPolicySignature.value
         val parentalActive = parentalOn.value
@@ -1220,14 +1340,16 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 startParentalSig == parentalPolicySignature.value
 
         fun mergeWithExistingStremio(localGroup: com.matflixtv.app.data.search.UnifiedVodGroup): com.matflixtv.app.data.search.UnifiedVodGroup {
-            if (!mergeSearch.value) return localGroup
-            val existing = c.unifiedVodSources.get(item) ?: return localGroup
-            if (existing.stremioSources.isEmpty()) return localGroup
-            val combinedIptv = (localGroup.iptvSources + existing.iptvSources)
-                .distinctBy { it.item.providerId to it.item.remoteId }
-            return localGroup.copy(
-                iptvSources = combinedIptv,
-                stremioSources = existing.stremioSources,
+            val existingCandidates = listOfNotNull(
+                c.unifiedVodSources.get(item),
+                originKey?.let { resolvedBrowseGroups.value[it] },
+            )
+            val existing = existingCandidates.firstOrNull { it.stremioSources.isNotEmpty() }
+                ?: existingCandidates.firstOrNull()
+            return com.matflixtv.app.data.search.mergeLocalVariantsIntoUnifiedGroup(
+                localGroup = localGroup,
+                existingGroup = existing,
+                includeStremio = mergeSearch.value,
             )
         }
 
@@ -1241,16 +1363,25 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 combined
             } ?: return null
             if (validated.iptvSources.size <= 1 && validated.stremioSources.isEmpty()) return null
+            val entries = linkedMapOf(item.detailKey to validated)
+            if (originKey != null && mergeSearch.value && validated.stremioSources.isNotEmpty()) {
+                entries[originKey] = validated
+            }
             val registered = c.unifiedVodSources.registerAll(
-                mapOf(item.detailKey to validated),
+                entries,
                 configSignature = sigBase,
             )
             if (!registered || !isRequestStillValid()) return null
+            if (originKey != null && mergeSearch.value && validated.stremioSources.isNotEmpty()) {
+                resolvedBrowseGroups.update {
+                    com.matflixtv.app.data.search.putBoundedBrowseGroup(it, originKey, validated, maxEntries = 64)
+                }
+            }
             if (item.kind == Kind.SERIES && validated.iptvSources.size > 1) {
-                val existingEps = episodeSources.value[item.detailKey]
-                val maxTrackedIptv = existingEps?.values?.maxOfOrNull { it.iptvChoices.size } ?: 0
-                if (existingEps != null && maxTrackedIptv < validated.iptvSources.size) {
+                val sig = episodeMergeSignature(validated)
+                if (mergedEpisodeSourceSignatures[item.detailKey] != sig) {
                     episodeSources.update { it - item.detailKey }
+                    mergedEpisodeSourceSignatures.remove(item.detailKey)
                 }
             }
             return validated
@@ -1346,15 +1477,97 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     deferred.complete(unifiedGroupFor(item))
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
-                deferred.cancel(ce)
+                deferred.complete(unifiedGroupFor(item))
                 throw ce
             } catch (t: Throwable) {
                 Log.w("MatflixVod", "Local variant resolution failed for ${item.name}", t)
                 deferred.complete(unifiedGroupFor(item))
+            } finally {
+                synchronized(localVariantLock) {
+                    if (localVariantDeferred === deferred) {
+                        localVariantJob = null
+                        localVariantKey = null
+                        localVariantDeferred = null
+                        localVariantKind = null
+                    }
+                }
             }
         }
-        localVariantJob = job
+        synchronized(localVariantLock) {
+            if (localVariantGen.get() == myGen) {
+                localVariantJob = job
+                localVariantKey = item.detailKey
+                localVariantDeferred = deferred
+                localVariantKind = item.kind
+            } else {
+                job.cancel()
+                deferred.complete(null)
+            }
+        }
         return deferred.await()
+    }
+
+    /**
+     * Awaits any relevant in-flight Stremio browse matching and cross-category local quality variant
+     * lookup for a movie before deciding whether to open the quality selector or start playback.
+     * Reuses existing in-flight jobs and caches; bounded by [timeoutMs] with graceful fallback.
+     */
+    suspend fun awaitMovieQualityDiscovery(
+        navItem: VodItem,
+        currentItem: VodItem,
+        timeoutMs: Long = MOVIE_QUALITY_DISCOVERY_TIMEOUT_MS,
+    ): VodItem {
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            if (mergeSearch.value && isStremioCatalogItem(navItem)) {
+                resolveStremioBrowseItem(navItem)
+            }
+            val effective = resolvedBrowseItem(navItem).takeIf { it != navItem } ?: currentItem
+            if (!isStremioCatalogItem(effective)) {
+                resolveLocalQualityVariants(
+                    item = effective,
+                    stremioOriginKey = navItem.detailKey.takeIf { it != effective.detailKey },
+                )
+            }
+        }
+        return resolvedBrowseItem(navItem).takeIf { it != navItem } ?: currentItem
+    }
+
+    /**
+     * Awaits any relevant in-flight Stremio browse matching, cross-category local variant lookup,
+     * and secondary series variant episode merge for [navItem] before deciding whether to show the
+     * episode quality selector or start playback. Reuses existing in-flight jobs and caches; bounded
+     * by [timeoutMs] with graceful fallback so unavailable alternative sources never block playback.
+     */
+    suspend fun awaitEpisodeQualityDiscovery(
+        navItem: VodItem,
+        currentItem: VodItem,
+        timeoutMs: Long = EPISODE_QUALITY_DISCOVERY_TIMEOUT_MS,
+    ): VodItem {
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            if (mergeSearch.value && isStremioCatalogItem(navItem)) {
+                resolveStremioBrowseItem(navItem)
+            }
+            val effective = resolvedBrowseItem(navItem).takeIf { it != navItem } ?: currentItem
+            if (!isStremioCatalogItem(effective)) {
+                resolveLocalQualityVariants(
+                    item = effective,
+                    stremioOriginKey = navItem.detailKey.takeIf { it != effective.detailKey },
+                )
+            }
+            if (effective.kind == Kind.SERIES) {
+                val group = unifiedGroupFor(effective)
+                if (!details.value.containsKey(effective.detailKey) || needsSeriesEpisodeMerge(effective, group)) {
+                    loadDetail(effective)
+                }
+                primaryDetailJobs[effective.detailKey]?.join()
+                val latestGroup = unifiedGroupFor(effective)
+                if (needsSeriesEpisodeMerge(effective, latestGroup)) {
+                    ensureSeriesEpisodeMerge(effective)
+                }
+                seriesMergeJobs[effective.detailKey]?.join()
+            }
+        }
+        return resolvedBrowseItem(navItem).takeIf { it != navItem } ?: currentItem
     }
 
     /** Entry in the unified Choose Source selector on [VodDetailScreen]. */
@@ -1885,9 +2098,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     parentalSig = parentalSig,
                 )
             }.distinctUntilChanged().drop(1).collect { key ->
-                // Cancel any active in-flight browse or local variant matching requests before clearing caches.
+                // Cancel any active in-flight browse, local variant, or series merge jobs before clearing caches.
                 cancelStremioBrowseResolution()
                 cancelLocalVariantResolution()
+                cancelSeriesDetailJobs()
                 val configChanged = c.unifiedVodSources.invalidateForConfig(key.configSig)
                 if (!configChanged) c.unifiedVodSources.clear()
                 stremioBrowseCache.clear()
@@ -1923,6 +2137,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             c.search.vodSeriesRevision.drop(1).collect {
                 cancelStremioBrowseResolution(Kind.SERIES)
                 cancelLocalVariantResolution(Kind.SERIES)
+                cancelSeriesDetailJobs(Kind.SERIES)
                 stremioBrowseCache.invalidateKind(Kind.SERIES)
                 localVariantCache.invalidateKind(Kind.SERIES)
                 resolvedBrowseGroups.update { map ->
@@ -2052,41 +2267,128 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         return ids.mapNotNull { byId[it] }
     }
 
-    /** Loads plot/backdrop/episodes once per item; failures are logged and leave the hero without them. */
-    fun loadDetail(item: VodItem) {
-        val group = unifiedGroupFor(item)
-        val needsUnifiedSeriesMerge = item.kind == Kind.SERIES &&
-            group != null &&
-            (group.iptvSources.size > 1 || group.stremioSources.isNotEmpty()) &&
-            !episodeSources.value.containsKey(item.detailKey)
-        if (details.value.containsKey(item.detailKey) && !needsUnifiedSeriesMerge) return
-        viewModelScope.launch {
-            val p = providerOf(item) ?: return@launch
-            // M3U has no movie details, and asking would download and hold the whole playlist; Stalker has no detail call.
-            if (item.kind == Kind.MOVIE && p.type != ProviderType.XTREAM && !p.type.mediaServer) return@launch
-            val primaryDetail = details.value[item.detailKey] ?: runCatching {
-                val isStremio = p.type == ProviderType.STREMIO
-                if (item.kind == Kind.MOVIE) source(p).movieDetail(item.remoteId).let {
-                    VodDetail(
-                        it.backdrop, it.plot, it.genre, it.director, it.cast, it.durationSecs,
-                        height = it.height, trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
-                    )
-                } else source(p).seriesDetail(item.remoteId).let {
-                    VodDetail(
-                        it.backdrop, it.plot, it.genre, null, null, null, it.episodes,
-                        trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
-                    )
-                }
-            }.onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }.getOrNull()
+    private fun episodeMergeSignature(group: com.matflixtv.app.data.search.UnifiedVodGroup): String {
+        val iptvPart = group.iptvSources.joinToString(",") { "${it.item.providerId}:${it.item.remoteId}" }
+        val stremioPart = if (mergeSearch.value) {
+            group.stremioSources.joinToString(",") { "${it.item.providerId}:${it.item.remoteId}" }
+        } else {
+            ""
+        }
+        return "$iptvPart|$stremioPart"
+    }
 
-            if (primaryDetail != null) {
-                storeDetail(item, primaryDetail)
-            }
+    private fun needsSeriesEpisodeMerge(
+        item: VodItem,
+        group: com.matflixtv.app.data.search.UnifiedVodGroup?,
+    ): Boolean {
+        if (item.kind != Kind.SERIES || group == null) return false
+        val hasMultipleSources = group.iptvSources.size > 1 || (mergeSearch.value && group.stremioSources.isNotEmpty())
+        if (!hasMultipleSources) return false
+        val sig = episodeMergeSignature(group)
+        return mergedEpisodeSourceSignatures[item.detailKey] != sig || !episodeSources.value.containsKey(item.detailKey)
+    }
 
-            if (item.kind == Kind.SERIES && group != null && (group.iptvSources.size > 1 || group.stremioSources.isNotEmpty())) {
-                mergeUnifiedSeriesDetail(item, group, primaryDetail)
+    private fun cancelSeriesDetailJobs(kindFilter: Kind? = null) {
+        val primaryIter = primaryDetailJobs.entries.iterator()
+        while (primaryIter.hasNext()) {
+            val e = primaryIter.next()
+            if (kindFilter == null || e.key.first == kindFilter) {
+                e.value.cancel()
+                primaryIter.remove()
             }
         }
+        val mergeIter = seriesMergeJobs.entries.iterator()
+        while (mergeIter.hasNext()) {
+            val e = mergeIter.next()
+            if (kindFilter == null || e.key.first == kindFilter) {
+                e.value.cancel()
+                mergeIter.remove()
+            }
+        }
+        if (kindFilter == null) {
+            seriesMergeJobSignatures.clear()
+            mergedEpisodeSourceSignatures.clear()
+        } else {
+            seriesMergeJobSignatures.keys.removeAll { it.first == kindFilter }
+            mergedEpisodeSourceSignatures.keys.removeAll { it.first == kindFilter }
+        }
+    }
+
+    private fun ensureSeriesEpisodeMerge(item: VodItem): kotlinx.coroutines.Job? {
+        val group = unifiedGroupFor(item) ?: return null
+        if (!needsSeriesEpisodeMerge(item, group)) return seriesMergeJobs[item.detailKey]
+        val key = item.detailKey
+        val sig = episodeMergeSignature(group)
+        val activeJob = seriesMergeJobs[key]
+        if (activeJob != null && activeJob.isActive && seriesMergeJobSignatures[key] == sig) {
+            return activeJob
+        }
+        activeJob?.cancel()
+        val newJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val self = coroutineContext[kotlinx.coroutines.Job]
+            try {
+                mergeUnifiedSeriesDetail(item, group, details.value[key], sig)
+            } finally {
+                if (seriesMergeJobs[key] === self) {
+                    seriesMergeJobs.remove(key)
+                    seriesMergeJobSignatures.remove(key)
+                }
+            }
+        }
+        seriesMergeJobs[key] = newJob
+        seriesMergeJobSignatures[key] = sig
+        newJob.start()
+        return newJob
+    }
+
+    /** Loads plot/backdrop/episodes once per item; keeps primary episodes immediately responsive while alternative series variants merge in the background. */
+    fun loadDetail(item: VodItem) {
+        val key = item.detailKey
+        val group = unifiedGroupFor(item)
+        val needsMerge = needsSeriesEpisodeMerge(item, group)
+        if (details.value.containsKey(key)) {
+            if (needsMerge) ensureSeriesEpisodeMerge(item)
+            return
+        }
+        if (primaryDetailJobs[key]?.isActive == true) return
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val self = coroutineContext[kotlinx.coroutines.Job]
+            try {
+                val p = providerOf(item) ?: return@launch
+                // M3U has no movie details, and asking would download and hold the whole playlist; Stalker has no detail call.
+                if (item.kind == Kind.MOVIE && p.type != ProviderType.XTREAM && !p.type.mediaServer) return@launch
+                val primaryDetail = details.value[key] ?: runCatching {
+                    val isStremio = p.type == ProviderType.STREMIO
+                    if (item.kind == Kind.MOVIE) source(p).movieDetail(item.remoteId).let {
+                        VodDetail(
+                            it.backdrop, it.plot, it.genre, it.director, it.cast, it.durationSecs,
+                            height = it.height, trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
+                        )
+                    } else source(p).seriesDetail(item.remoteId).let {
+                        VodDetail(
+                            it.backdrop, it.plot, it.genre, null, null, null, it.episodes,
+                            trailer = it.trailer, trailerFromStremio = isStremio && !it.trailer.isNullOrBlank(),
+                        )
+                    }
+                }.onFailure { Log.w("MatflixVod", "Detail failed for ${item.name}", it) }.getOrNull()
+
+                if (primaryDetail != null) {
+                    storeDetail(item, primaryDetail)
+                }
+
+                // Re-read the latest unified group in case cross-category local variants finished while primary detail was loading.
+                val latestGroup = unifiedGroupFor(item)
+                if (needsSeriesEpisodeMerge(item, latestGroup)) {
+                    ensureSeriesEpisodeMerge(item)
+                }
+            } finally {
+                if (primaryDetailJobs[key] === self) {
+                    primaryDetailJobs.remove(key)
+                }
+            }
+        }
+        primaryDetailJobs[key] = job
+        job.start()
     }
 
     /** Resolves a trailer on demand for the currently opened detail page (never called during browsing or search). */
@@ -2117,17 +2419,33 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         item: VodItem,
         group: com.matflixtv.app.data.search.UnifiedVodGroup,
         primaryDetail: VodDetail?,
+        mergeSignature: String,
     ) {
+        // Place the canonical opened series variant first so mergeSeriesEpisodes always preserves its
+        // canonical Episode remoteIds for Continue Watching, resume, and watched-state continuity.
+        val orderedIptvSources = group.iptvSources.sortedBy { opt ->
+            if (opt.item.providerId == item.providerId && opt.item.remoteId == item.remoteId) 0 else 1
+        }
         val iptvEpisodeSets = mutableListOf<Pair<com.matflixtv.app.data.search.UnifiedSourceOption, List<Episode>>>()
-        for (opt in group.iptvSources) {
+        for (opt in orderedIptvSources) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val eps = if (opt.item.providerId == item.providerId && opt.item.remoteId == item.remoteId && primaryDetail != null) {
                 primaryDetail.episodes
             } else {
-                val optProvider = providerOf(opt.item) ?: continue
-                runCatching { source(optProvider).seriesDetail(opt.item.remoteId).episodes }
-                    .onFailure { Log.w("MatflixVod", "Secondary IPTV series detail failed for ${opt.item.name}", it) }
-                    .getOrNull()
-                    .orEmpty()
+                val cachedEps = details.value[opt.item.detailKey]?.episodes?.takeIf { it.isNotEmpty() }
+                if (cachedEps != null) {
+                    cachedEps
+                } else {
+                    val optProvider = providerOf(opt.item) ?: continue
+                    try {
+                        source(optProvider).seriesDetail(opt.item.remoteId).episodes
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w("MatflixVod", "Secondary IPTV series detail failed for ${opt.item.name}", t)
+                        emptyList()
+                    }
+                }
             }
             if (eps.isNotEmpty()) iptvEpisodeSets += opt to eps
         }
@@ -2136,17 +2454,21 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         var stremioPair: Pair<VodItem, List<Episode>>? = null
         if (mergeSearch.value) {
             for (stremioOpt in group.stremioSources) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val stProvider = providerOf(stremioOpt.item) ?: continue
-                val sd = runCatching {
+                val sd = try {
                     val src = source(stProvider)
                     if (src is com.matflixtv.app.data.source.StremioSource) {
                         src.seriesDetailForEnrichment(stremioOpt.item.remoteId)
                     } else {
                         src.seriesDetail(stremioOpt.item.remoteId)
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", t)
+                    null
                 }
-                    .onFailure { Log.w("MatflixVod", "Linked Stremio series detail failed for ${stremioOpt.item.name}", it) }
-                    .getOrNull()
                 if (sd != null && stremioMeta == null) stremioMeta = sd
                 if (sd != null && sd.episodes.isNotEmpty()) {
                     stremioMeta = sd
@@ -2156,6 +2478,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
 
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val merged = com.matflixtv.app.data.search.mergeSeriesEpisodes(iptvEpisodeSets, stremioPair)
         val stremioTrailer = stremioMeta?.trailer?.takeIf { it.isNotBlank() }
         val base = primaryDetail ?: VodDetail(
@@ -2181,6 +2504,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val resolved = resolvedIds.value[item.detailKey]
         mergedDetailKeys += item.detailKey
         if (resolved != null) mergedDetailKeys += (item.kind to resolved)
+        mergedEpisodeSourceSignatures[item.detailKey] = mergeSignature
+        if (resolved != null) mergedEpisodeSourceSignatures[item.kind to resolved] = mergeSignature
         episodeSources.value = buildMap {
             putAll(episodeSources.value)
             put(item.detailKey, merged.sourcesByEpisode)
@@ -3019,6 +3344,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         /** Automatic library: genre g is the pseudo-category GENRE_BASE - g. */
         const val GENRE_BASE = -100L
         private const val EXTRAS_CACHE_LIMIT = 48
+        internal const val MOVIE_QUALITY_DISCOVERY_TIMEOUT_MS = 2_500L
+        internal const val EPISODE_QUALITY_DISCOVERY_TIMEOUT_MS = 4_000L
     }
 }
 

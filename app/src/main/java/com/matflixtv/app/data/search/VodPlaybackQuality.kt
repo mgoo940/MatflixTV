@@ -503,3 +503,42 @@ fun matchLocalQualityVariants(
         stremioSources = emptyList(),
     )
 }
+
+/**
+ * Merges newly discovered cross-category local playlist variants ([localGroup]) into an optional
+ * [existingGroup] (such as a Stremio-to-playlist browse match).
+ *
+ * - Keeps [localGroup.primary] as the canonical primary item (preserving Continue Watching,
+ *   Favourites, watched state, and Matflix TV priority).
+ * - Deduplicates local sources by `(providerId, remoteId)` and orders Matflix TV IPTV first.
+ * - Strictly preserves existing Stremio sources when [includeStremio] is true so Choose Source
+ *   keeps Stremio available alongside all discovered playlist quality variants.
+ */
+fun mergeLocalVariantsIntoUnifiedGroup(
+    localGroup: UnifiedVodGroup,
+    existingGroup: UnifiedVodGroup?,
+    includeStremio: Boolean,
+): UnifiedVodGroup {
+    if (existingGroup == null) {
+        return if (includeStremio) localGroup else localGroup.copy(stremioSources = emptyList())
+    }
+    val combinedIptv = (localGroup.iptvSources + existingGroup.iptvSources)
+        .distinctBy { it.item.providerId to it.item.remoteId }
+        .sortedWith(
+            compareByDescending<UnifiedSourceOption> { qualityOriginPriority(it.origin) }
+                .thenByDescending { it.qualityRank }
+                .thenBy { it.item.id },
+        )
+    val preservedStremio = if (includeStremio) {
+        (localGroup.stremioSources + existingGroup.stremioSources)
+            .distinctBy { it.item.providerId to it.item.remoteId }
+    } else {
+        emptyList()
+    }
+    return localGroup.copy(
+        primary = localGroup.primary,
+        iptvSources = combinedIptv,
+        stremioSources = preservedStremio,
+    )
+}
+

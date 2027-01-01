@@ -226,17 +226,23 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     /**
      * One-time 1.4.1 settings migration that enables random playlist catalogue ordering for
      * installations upgrading from Matflix TV 1.4.0 (including those with previously stored
-     * alphabetical or other pre-1.4.1 VOD sorting preferences).
+     * alphabetical or other pre-1.4.1 VOD sorting preferences, or an obsolete passive `false`
+     * written before this migration marker existed).
      *
      * Persists [KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] so it runs at most once per installation,
-     * preserves any explicit post-1.4.0 randomisation choice already saved, and never re-enables
-     * randomisation after the user disables it or selects a manual sort order.
+     * preserves any explicit post-1.4.0 randomisation choice already saved (tracked via
+     * [KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] or [KEY_RANDOMISE_CATALOGUES_EXPLICIT]), and never
+     * re-enables randomisation after the user disables it or selects a manual sort order.
      */
     suspend fun migrateRandomisePlaylistCataloguesV141(): Boolean {
         var migrated = false
         prefs.edit { p ->
             if (p[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] == true) return@edit
-            if (!p.contains(randomisePlaylistCatalogues)) {
+            if (p[KEY_RANDOMISE_CATALOGUES_EXPLICIT] == true) {
+                p[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] = true
+                return@edit
+            }
+            if (p[randomisePlaylistCatalogues] != true) {
                 p[randomisePlaylistCatalogues] = true
                 migrated = true
             }
@@ -310,7 +316,13 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     }
 
     suspend fun update(change: (AppSettings) -> AppSettings) {
-        prefs.edit { p -> p.write(change(p.toSettings()).clamped()) }
+        prefs.edit { p ->
+            val before = p.toSettings()
+            val after = change(before).clamped()
+            val explicitRandomiseChoice = after.randomisePlaylistCatalogues != before.randomisePlaylistCatalogues ||
+                after.vodSort != before.vodSort
+            p.write(after, explicitRandomiseChoice = explicitRandomiseChoice)
+        }
     }
 
     private fun Preferences.toSettings(): AppSettings {
@@ -355,7 +367,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             homeHidden = this[homeHidden]?.split(',')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
             homeOrder = this[homeOrder]?.split(',')?.filter { it.isNotEmpty() }.orEmpty(),
             seenThemes = this[seenThemes].orEmpty(),
-            sportsTab = this[sportsTab] ?: d.sportsTab, vodTabs = this[vodTabs] ?: d.vodTabs, vodAllOneList = this[vodAllOneList] ?: d.vodAllOneList, playlistOrder = this[playlistOrder] ?: d.playlistOrder, vodRecentlyAdded = this[vodRecentlyAdded] ?: d.vodRecentlyAdded, removeVodTitlePrefixes = this[removeVodTitlePrefixes] ?: d.removeVodTitlePrefixes, mergeIptvStremioSearch = this[mergeIptvStremioSearch] ?: d.mergeIptvStremioSearch, randomisePlaylistCatalogues = this[randomisePlaylistCatalogues] ?: if (this[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] == true) (storedVodSort == null) else d.randomisePlaylistCatalogues, preferredPlaybackQuality = PreferredPlaybackQuality.entries.find { it.name == this[preferredPlaybackQuality] } ?: d.preferredPlaybackQuality, vodTrending = this[vodTrending] ?: d.vodTrending, vodAutoLibrary = this[vodAutoLibrary] ?: d.vodAutoLibrary, vodAutoLibraryAll = this[vodAutoLibraryAll] ?: d.vodAutoLibraryAll, spoilerFree = this[spoilerFree] ?: d.spoilerFree, sportsReminders = this[sportsReminders] ?: d.sportsReminders, matchFrameRate = this[matchFrameRate] ?: d.matchFrameRate, homeLive = this[homeLive] ?: d.homeLive, homeVod = this[homeVod] ?: d.homeVod, nameGuideAuto = this[nameGuideAuto] ?: d.nameGuideAuto, nameGuideChannels = this[nameGuideChannels] ?: d.nameGuideChannels, sports = this[sports]?.let { it + (d.sports - (this[sportsKnown] ?: SPORTS_0_7)) } ?: d.sports, sportsSport = this[sportsSport] ?: d.sportsSport,
+            sportsTab = this[sportsTab] ?: d.sportsTab, vodTabs = this[vodTabs] ?: d.vodTabs, vodAllOneList = this[vodAllOneList] ?: d.vodAllOneList, playlistOrder = this[playlistOrder] ?: d.playlistOrder, vodRecentlyAdded = this[vodRecentlyAdded] ?: d.vodRecentlyAdded, removeVodTitlePrefixes = this[removeVodTitlePrefixes] ?: d.removeVodTitlePrefixes, mergeIptvStremioSearch = this[mergeIptvStremioSearch] ?: d.mergeIptvStremioSearch, randomisePlaylistCatalogues = if (this[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] == true || this[KEY_RANDOMISE_CATALOGUES_EXPLICIT] == true) (this[randomisePlaylistCatalogues] ?: d.randomisePlaylistCatalogues) else d.randomisePlaylistCatalogues, preferredPlaybackQuality = PreferredPlaybackQuality.entries.find { it.name == this[preferredPlaybackQuality] } ?: d.preferredPlaybackQuality, vodTrending = this[vodTrending] ?: d.vodTrending, vodAutoLibrary = this[vodAutoLibrary] ?: d.vodAutoLibrary, vodAutoLibraryAll = this[vodAutoLibraryAll] ?: d.vodAutoLibraryAll, spoilerFree = this[spoilerFree] ?: d.spoilerFree, sportsReminders = this[sportsReminders] ?: d.sportsReminders, matchFrameRate = this[matchFrameRate] ?: d.matchFrameRate, homeLive = this[homeLive] ?: d.homeLive, homeVod = this[homeVod] ?: d.homeVod, nameGuideAuto = this[nameGuideAuto] ?: d.nameGuideAuto, nameGuideChannels = this[nameGuideChannels] ?: d.nameGuideChannels, sports = this[sports]?.let { it + (d.sports - (this[sportsKnown] ?: SPORTS_0_7)) } ?: d.sports, sportsSport = this[sportsSport] ?: d.sportsSport,
             sportsLeagues = this[sportsLeagues] ?: d.sportsLeagues, sportsTeams = this[sportsTeams] ?: d.sportsTeams,
             sportsPreviewFade = this[sportsPreviewFade] ?: d.sportsPreviewFade, sportsTeamResults = this[sportsTeamResults] ?: d.sportsTeamResults,
             sportsFocusPreview = this[sportsFocusPreview] ?: d.sportsFocusPreview,
@@ -478,7 +490,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         ).clamped()
     }
 
-    private fun MutablePreferences.write(s: AppSettings) {
+    private fun MutablePreferences.write(s: AppSettings, explicitRandomiseChoice: Boolean = false) {
         this[theme] = s.theme.name
         this[themeColour] = s.themeColour.name
         this[autoplay] = s.autoplayOnScroll
@@ -516,7 +528,15 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[homeOn] = s.homeOn
         this[homeOrder] = s.homeOrder.joinToString(",")
         this[seenThemes] = s.seenThemes
-        this[sportsTab] = s.sportsTab; this[vodTabs] = s.vodTabs; this[vodAllOneList] = s.vodAllOneList; this[playlistOrder] = s.playlistOrder; this[vodRecentlyAdded] = s.vodRecentlyAdded; this[removeVodTitlePrefixes] = s.removeVodTitlePrefixes; this[mergeIptvStremioSearch] = s.mergeIptvStremioSearch; this[randomisePlaylistCatalogues] = s.randomisePlaylistCatalogues; this[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] = true; this[preferredPlaybackQuality] = s.preferredPlaybackQuality.name; this[vodTrending] = s.vodTrending; this[vodAutoLibrary] = s.vodAutoLibrary; this[vodAutoLibraryAll] = s.vodAutoLibraryAll; this[spoilerFree] = s.spoilerFree; this[sportsReminders] = s.sportsReminders; this[matchFrameRate] = s.matchFrameRate; this[homeLive] = s.homeLive; this[homeVod] = s.homeVod; this[nameGuideAuto] = s.nameGuideAuto; this[nameGuideChannels] = s.nameGuideChannels; this[sports] = s.sports; this[sportsKnown] = AppSettings().sports; this[sportsSport] = s.sportsSport
+        this[sportsTab] = s.sportsTab; this[vodTabs] = s.vodTabs; this[vodAllOneList] = s.vodAllOneList; this[playlistOrder] = s.playlistOrder; this[vodRecentlyAdded] = s.vodRecentlyAdded; this[removeVodTitlePrefixes] = s.removeVodTitlePrefixes; this[mergeIptvStremioSearch] = s.mergeIptvStremioSearch
+        if (explicitRandomiseChoice) {
+            this[randomisePlaylistCatalogues] = s.randomisePlaylistCatalogues
+            this[KEY_RANDOMISE_CATALOGUES_EXPLICIT] = true
+            this[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] = true
+        } else if (this[KEY_RANDOMISE_CATALOGUES_V141_MIGRATED] == true || this[KEY_RANDOMISE_CATALOGUES_EXPLICIT] == true) {
+            this[randomisePlaylistCatalogues] = s.randomisePlaylistCatalogues
+        }
+        this[preferredPlaybackQuality] = s.preferredPlaybackQuality.name; this[vodTrending] = s.vodTrending; this[vodAutoLibrary] = s.vodAutoLibrary; this[vodAutoLibraryAll] = s.vodAutoLibraryAll; this[spoilerFree] = s.spoilerFree; this[sportsReminders] = s.sportsReminders; this[matchFrameRate] = s.matchFrameRate; this[homeLive] = s.homeLive; this[homeVod] = s.homeVod; this[nameGuideAuto] = s.nameGuideAuto; this[nameGuideChannels] = s.nameGuideChannels; this[sports] = s.sports; this[sportsKnown] = AppSettings().sports; this[sportsSport] = s.sportsSport
         this[sportsLeagues] = s.sportsLeagues; this[sportsTeams] = s.sportsTeams; this[sportsPreviewFade] = s.sportsPreviewFade; this[sportsTeamResults] = s.sportsTeamResults; this[sportsFocusPreview] = s.sportsFocusPreview
         this[themeLooks] = s.themeLooks.entries.joinToString("|") { "${it.key}=${it.value}" }
         this[liveSubtitlesOn] = s.liveSubtitlesOn
@@ -639,6 +659,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
     companion object {
         internal val KEY_POSTER_SOURCE_V132_MIGRATED = booleanPreferencesKey("poster_source_v132_migrated")
         internal val KEY_RANDOMISE_CATALOGUES_V141_MIGRATED = booleanPreferencesKey("randomise_playlist_catalogues_v141_migrated")
+        internal val KEY_RANDOMISE_CATALOGUES_EXPLICIT = booleanPreferencesKey("randomise_playlist_catalogues_explicit")
         internal val KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT = booleanPreferencesKey("remote_buttons_fresh_default_v1")
         private val KEY_UPDATER_LAST_INSTALLED_VERSION = stringPreferencesKey("last_installed_version")
         private val KEY_UPDATER_LAST_INSTALLED_VERSION_CODE = intPreferencesKey("last_installed_version_code")

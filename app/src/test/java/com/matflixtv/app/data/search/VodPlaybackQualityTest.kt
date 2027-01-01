@@ -348,4 +348,96 @@ class VodPlaybackQualityTest {
         val restoredLegacy = decodeBackup(legacyJson).settings.toAppSettings(AppSettings(preferredPlaybackQuality = PreferredPlaybackQuality.UHD_4K))
         assertEquals(PreferredPlaybackQuality.UHD_4K, restoredLegacy.preferredPlaybackQuality)
     }
+
+    @Test
+    fun stremioMatchedTitleExpandsWithCrossCategoryLocalQualityVariantsPreservingStremioSource() {
+        val providers = mapOf(1L to matflixProvider(1L), 2L to stremioProvider(2L))
+        val stremioMovie = movie(
+            id = 500L,
+            name = "Dune (2021)",
+            year = 2021,
+            providerId = 2L,
+            categoryId = 90L,
+            streamUrl = "${STREMIO_PLAY}movie:tt1160419",
+        )
+        val localFhd = movie(id = 10L, name = "EN - Dune (2021) FHD", year = 2021, providerId = 1L, categoryId = 10L)
+        val local4k = movie(id = 11L, name = "4K - Dune (2021)", year = 2021, providerId = 1L, categoryId = 11L)
+        val local4kDv = movie(id = 12L, name = "4KDV - Dune (2021)", year = 2021, providerId = 1L, categoryId = 12L)
+
+        // 1. Initial Stremio browse match links the Stremio item to the local Full HD playlist title.
+        val initialMatch = matchStremioTitleToLocalCandidates(
+            stremioItem = stremioMovie,
+            localCandidates = listOf(localFhd),
+            providers = providers,
+        )
+        assertNotNull(initialMatch)
+        assertEquals(localFhd.id, initialMatch!!.primary.id)
+        assertEquals(1, initialMatch.iptvSources.size)
+        assertEquals(1, initialMatch.stremioSources.size)
+
+        // 2. Follow-up local quality variant discovery on matched.primary discovers 4K and 4K DV across categories.
+        val expandedLocal = matchLocalQualityVariants(
+            anchor = initialMatch.primary,
+            candidates = listOf(local4k, local4kDv),
+            providers = providers,
+        )
+        assertNotNull(expandedLocal)
+
+        val unified = mergeLocalVariantsIntoUnifiedGroup(
+            localGroup = expandedLocal!!,
+            existingGroup = initialMatch,
+            includeStremio = true,
+        )
+        assertEquals(localFhd.detailKey, unified.primary.detailKey)
+        assertEquals(3, unified.iptvSources.size)
+        assertEquals(1, unified.stremioSources.size)
+        assertTrue(unified.iptvSources.all { it.origin == PlaybackOrigin.MATFLIX_TV })
+
+        val movieOptions = buildMovieQualityOptions(unified.iptvSources)
+        assertEquals(
+            listOf(VodQualityTier.FULL_HD, VodQualityTier.UHD_4K, VodQualityTier.UHD_4K_DV),
+            movieOptions.map { it.tier },
+        )
+
+        // 3. Disabling merge search strips Stremio sources while keeping all local playlist quality variants intact.
+        val localOnly = mergeLocalVariantsIntoUnifiedGroup(
+            localGroup = expandedLocal,
+            existingGroup = initialMatch,
+            includeStremio = false,
+        )
+        assertEquals(3, localOnly.iptvSources.size)
+        assertTrue(localOnly.stremioSources.isEmpty())
+    }
+
+    @Test
+    fun mergedSeriesEpisodesPreserveCanonicalPrimaryEpisodeIdsAndMatchStrictlyBySeasonNumber() {
+        val showFhd = series(id = 100L, name = "The Last of Us (2023) FHD", year = 2023, providerId = 1L, categoryId = 20L)
+        val show4k = series(id = 101L, name = "4K - The Last of Us (2023)", year = 2023, providerId = 1L, categoryId = 21L)
+
+        val fhdEp1 = Episode("ep_fhd_1", 1, 1, "When You're Lost in the Darkness", null, null, null, "http://iptv/tlou/fhd/s01e01.mkv")
+        val fhdEp2 = Episode("ep_fhd_2", 1, 2, "Infected", null, null, null, "http://iptv/tlou/fhd/s01e02.mkv")
+        val uhdEp1 = Episode("ep_4k_1", 1, 1, "When You're Lost in the Darkness", null, null, null, "http://iptv/tlou/4k/s01e01.mkv")
+        // Secondary 4K variant lacks S01E02 (simulating missing/unavailable episode in an alternative quality).
+
+        val fhdOpt = UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, showFhd, "FHD", 40, "Matflix TV")
+        val uhdOpt = UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, show4k, "4K", 50, "Matflix TV")
+
+        // Canonical primary series (showFhd) placed first preserves canonical remoteIds for Continue Watching / resume.
+        val merged = mergeSeriesEpisodes(
+            iptvSources = listOf(
+                fhdOpt to listOf(fhdEp1, fhdEp2),
+                uhdOpt to listOf(uhdEp1),
+            ),
+            stremioSource = null,
+        )
+
+        assertEquals(listOf("ep_fhd_1", "ep_fhd_2"), merged.episodes.map { it.remoteId })
+
+        val ep1Options = buildEpisodeQualityOptions(merged.sourcesByEpisode[1 to 1]!!.iptvChoices)
+        assertEquals(listOf(VodQualityTier.FULL_HD, VodQualityTier.UHD_4K), ep1Options.map { it.tier })
+
+        val ep2Options = buildEpisodeQualityOptions(merged.sourcesByEpisode[1 to 2]!!.iptvChoices)
+        assertEquals(listOf(VodQualityTier.FULL_HD), ep2Options.map { it.tier })
+        assertEquals(fhdEp2.streamUrl, ep2Options.single().url)
+    }
 }
