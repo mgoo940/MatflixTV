@@ -76,6 +76,10 @@
     <string name="vod_xmb_no_recordings">No recordings yet. Hold OK on a channel in Live TV to record it.</string>
 
     <!-- Movies and series -->
+    <string name="vod_quick_latest">Latest</string>
+    <string name="vod_quick_trending">Trending</string>
+    <string name="vod_quick_netflix">Netflix</string>
+    <string name="vod_quick_disney_plus">Disney+</string>
     <string name="vod_continue_watching">Continue Watching</string>
     <string name="vod_menu_remove_continue_watching">Remove from Continue Watching</string>
     <string name="vod_removed_continue_watching">Removed from Continue Watching</string>

@@ -382,6 +382,14 @@ abstract class MovieDao {
     @Query("""SELECT * FROM movie WHERE categoryId IN (:categoryIds)
               ORDER BY CASE :sort WHEN 'AZ' THEN name END, CASE :sort WHEN 'ADDED' THEN addedAt END DESC, id LIMIT :limit""")
     abstract suspend fun inCategories(categoryIds: List<Long>, limit: Int, sort: String): List<MovieEntity>
+    /** Session-seeded deterministic random ordering for IPTV playlist movie catalogues (pagination-safe). */
+    @Query("""SELECT * FROM movie WHERE categoryId = :categoryId
+              ORDER BY ((id * :seedA + :seedB) & 2147483647), id LIMIT :limit OFFSET :offset""")
+    abstract suspend fun inCategoryRandom(categoryId: Long, limit: Int, offset: Int, seedA: Long, seedB: Long): List<MovieEntity>
+    /** Session-seeded deterministic random ordering across multiple IPTV playlist movie categories (pagination-safe). */
+    @Query("""SELECT * FROM movie WHERE categoryId IN (:categoryIds)
+              ORDER BY ((id * :seedA + :seedB) & 2147483647), id LIMIT :limit OFFSET :offset""")
+    abstract suspend fun inCategoriesRandom(categoryIds: List<Long>, limit: Int, offset: Int, seedA: Long, seedB: Long): List<MovieEntity>
     @Query("SELECT * FROM movie WHERE id IN (:ids)") abstract suspend fun byIds(ids: List<Long>): List<MovieEntity>
     @Query(
         """SELECT m.id, m.name, NULL AS customName, NULL AS number, m.categoryId FROM movie m
@@ -440,6 +448,14 @@ abstract class SeriesDao {
     @Query("""SELECT * FROM series WHERE categoryId IN (:categoryIds)
               ORDER BY CASE :sort WHEN 'AZ' THEN name END, CASE :sort WHEN 'ADDED' THEN addedAt END DESC, id LIMIT :limit""")
     abstract suspend fun inCategories(categoryIds: List<Long>, limit: Int, sort: String): List<SeriesEntity>
+    /** Session-seeded deterministic random ordering for IPTV playlist series catalogues (pagination-safe). */
+    @Query("""SELECT * FROM series WHERE categoryId = :categoryId
+              ORDER BY ((id * :seedA + :seedB) & 2147483647), id LIMIT :limit OFFSET :offset""")
+    abstract suspend fun inCategoryRandom(categoryId: Long, limit: Int, offset: Int, seedA: Long, seedB: Long): List<SeriesEntity>
+    /** Session-seeded deterministic random ordering across multiple IPTV playlist series categories (pagination-safe). */
+    @Query("""SELECT * FROM series WHERE categoryId IN (:categoryIds)
+              ORDER BY ((id * :seedA + :seedB) & 2147483647), id LIMIT :limit OFFSET :offset""")
+    abstract suspend fun inCategoriesRandom(categoryIds: List<Long>, limit: Int, offset: Int, seedA: Long, seedB: Long): List<SeriesEntity>
     @Query("SELECT * FROM series WHERE id IN (:ids)") abstract suspend fun byIds(ids: List<Long>): List<SeriesEntity>
     @Query(
         """SELECT s.id, s.name, NULL AS customName, NULL AS number, s.categoryId FROM series s

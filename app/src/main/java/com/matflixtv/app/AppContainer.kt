@@ -38,6 +38,9 @@ import java.util.concurrent.TimeUnit
 /** Manual dependency wiring. */
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
+    /** Process-scoped random seed keeping IPTV playlist movie/series catalogue order consistent within a session. */
+    val vodRandomSeed: com.matflixtv.app.data.db.SessionVodRandomSeed =
+        com.matflixtv.app.data.db.SessionVodRandomSeed.generate()
     init { com.matflixtv.app.data.repo.ChannelMerge.store = appContext.getSharedPreferences("merge_probe", Context.MODE_PRIVATE) }
     val db: AppDatabase by lazy { AppDatabase.create(appContext) }
     val http: OkHttpClient by lazy {

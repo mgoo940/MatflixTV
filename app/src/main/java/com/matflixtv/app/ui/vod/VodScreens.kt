@@ -134,6 +134,8 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     val others by vm.otherPlaylists.collectAsState()
     val updating by vm.updating.collectAsState()
     val vodSort by vm.vodSort.collectAsState()
+    val randomiseCatalogues by vm.randomisePlaylistCatalogues.collectAsState()
+    val quickAccessTiles by vm.quickAccessTiles.collectAsState()
     var railOpen by remember { mutableStateOf(false) }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val firstItem = remember { FocusRequester() }
@@ -141,8 +143,17 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     var refocus by remember { mutableStateOf(0) }
     // Rows load asynchronously, so the first poster grabs focus itself once it exists (per tab / grid).
     val wantFirst = remember(kind, gridCat?.id) { mutableStateOf(true) }
-    // Back from a title: its row/grid scrolled back and the title focused, not the first poster (#55).
-    var back by remember(kind, gridCat?.id) { mutableStateOf(vm.reopen?.takeIf { it.kind == kind && it.gridId == gridCat?.id }) }
+    // Back from a title or a quick-access catalogue grid: restore the exact row/tile and scroll position (#55).
+    var back by remember(kind, gridCat?.id) {
+        val savedReopen = vm.reopen?.takeIf { it.kind == kind && it.gridId == gridCat?.id }
+        val quickReturn = if (savedReopen == null && gridCat == null) {
+            vm.quickAccessReturnTile?.takeIf { it.first == kind }?.second?.let { tileType ->
+                val idx = vm.quickAccessTiles.value.indexOfFirst { it.type == tileType }
+                if (idx >= 0) VodViewModel.Reopen(kind, null, QUICK_ACCESS_ROW_KEY, idx, 0, 0) else null
+            }
+        } else null
+        mutableStateOf(savedReopen ?: quickReturn)
+    }
     // Fresh per tab / category (grid ↔ rows starts at the top, as before); only Back from a title restores a position.
     val rowsState = remember(kind, gridCat?.id) { androidx.compose.foundation.lazy.LazyListState(back?.listIndex ?: 0, back?.listOffset ?: 0) }
     val gridState = remember(kind, gridCat?.id) { androidx.compose.foundation.lazy.grid.LazyGridState(back?.listIndex ?: 0, back?.listOffset ?: 0) }
@@ -165,14 +176,19 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
         toMenu = false
     }
     // Rows can move while away (Continue watching appears after playing), so the opened row is found by its key.
-    LaunchedEffect(back) {
+    LaunchedEffect(back, quickAccessTiles.isNotEmpty()) {
         val b = back?.takeIf { it.row != null && wantFirst.value } ?: return@LaunchedEffect
-        val keys = buildList<Any> { if (favs.isNotEmpty()) add("fav"); cats.forEach { add(it.category.id) }; others.forEach { o -> o.categories.forEach { add("o${it.first.id}") } } }
+        val keys = buildList<Any> {
+            if (quickAccessTiles.isNotEmpty()) add(QUICK_ACCESS_ROW_KEY)
+            if (favs.isNotEmpty()) add("fav")
+            cats.forEach { add(it.category.id) }
+            others.forEach { o -> o.categories.forEach { add("o${it.first.id}") } }
+        }
         val at = keys.indexOf(b.row)
-        if (at < 0) { back = null; vm.reopen = null; withFrameNanos { }; runCatching { firstItem.requestFocus() } } else rowsState.scrollToItem(at)
+        if (at < 0) { back = null; vm.reopen = null; vm.quickAccessReturnTile = null; withFrameNanos { }; runCatching { firstItem.requestFocus() } } else rowsState.scrollToItem(at)
     }
     val claim: @Composable () -> Unit = {
-        LaunchedEffect(Unit) { if (wantFirst.value) { withFrameNanos { }; runCatching { firstItem.requestFocus(); wantFirst.value = false; vm.reopen = null } } }
+        LaunchedEffect(Unit) { if (wantFirst.value) { withFrameNanos { }; runCatching { firstItem.requestFocus(); wantFirst.value = false; vm.reopen = null; if (gridCat == null) vm.quickAccessReturnTile = null } } }
     }
 
     val continueItems by vm.continueWatching.collectAsState()
@@ -415,34 +431,49 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                 BoxWithConstraints(Modifier.fillMaxSize()) { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowSpec) {
                 LazyColumn(Modifier.fillMaxSize(), state = rowsState, contentPadding = androidx.compose.foundation.layout.PaddingValues(
                     bottom = (maxHeight - rowHeight(poster, gap)).coerceAtLeast(0.dp))) {
+                    if (quickAccessTiles.isNotEmpty()) item(key = QUICK_ACCESS_ROW_KEY) {
+                        QuickAccessCatalogRow(
+                            tiles = quickAccessTiles,
+                            focus = firstItem.takeIf { back == null },
+                            back = back?.takeIf { it.row == QUICK_ACCESS_ROW_KEY }?.index?.let { it to firstItem },
+                            sideways = sideways,
+                            railLeft = railLeft,
+                            claim = claim,
+                            onFocused = { vm.focused.value = null },
+                            onSelect = { idx, tile ->
+                                opened(QUICK_ACCESS_ROW_KEY, idx, rows = true)
+                                vm.openQuickAccess(tile)
+                            },
+                        )
+                    }
                     if (favs.isNotEmpty()) item(key = "fav") {
-                        PosterRow(stringResource(R.string.vod_favourites_row), favs, firstItem.takeIf { back == null }, vm, onOpen, openRail, claim, poster = poster, gap = gap, sideways = sideways,
+                        PosterRow(stringResource(R.string.vod_favourites_row), favs, firstItem.takeIf { back == null && quickAccessTiles.isEmpty() }, vm, onOpen, openRail, claim, poster = poster, gap = gap, sideways = sideways,
                             back = back?.takeIf { it.row == "fav" }?.index?.let { it to firstItem }, onOpened = { opened("fav", it, rows = true) })
                     }
                     itemsIndexed(cats, key = { _, c -> c.category.id }) { i, rc ->
                         val cont = rc.category.id == VodViewModel.CONTINUE_ID
                         val items by if (cont) vm.continueWatching.collectAsState()
-                            else produceState<List<VodItem>?>(null, rc.category.kind, rc.category.id, rc.count, updating, vodSort) {
+                            else produceState<List<VodItem>?>(null, rc.category.kind, rc.category.id, rc.count, updating, vodSort, randomiseCatalogues) {
                                 value = vm.inCategory(rc.category.kind, rc.category.id, ROW_SHOWN + 1)
                             }
                         val rows by vm.progress.collectAsState()
-                        PosterRow(rc.category.name.ifEmpty { stringResource(R.string.vod_uncategorised) }, items, firstItem.takeIf { back == null && i == 0 && favs.isEmpty() }, vm, onOpen, openRail, claim,
+                        PosterRow(rc.category.name.ifEmpty { stringResource(R.string.vod_uncategorised) }, items, firstItem.takeIf { back == null && quickAccessTiles.isEmpty() && i == 0 && favs.isEmpty() }, vm, onOpen, openRail, claim,
                             progress = { if (cont) progressFraction(it, rows) else null }, poster = poster, gap = gap, sideways = sideways,
                             back = back?.takeIf { it.row == rc.category.id }?.index?.let { it to firstItem }, onOpened = { opened(rc.category.id, it, rows = true) },
-                            onMore = { vm.gridCategory.value = rc.category },
+                            onMore = { vm.quickAccessReturnTile = null; vm.gridCategory.value = rc.category },
                             onLongClick = if (cont) { idx, item -> cwMenu = idx to item } else null,
                             removalFocus = if (cont) pendingCwFocusIndex?.let { it to cwRemovalFocus } else null)
                     }
                     // All covers every playlist in use: the other playlists' categories follow, "Plex (Home) › Films".
                     others.forEach { o ->
                         items(o.categories, key = { "o${it.first.id}" }) { (cat, count) ->
-                            val items by produceState<List<VodItem>?>(null, cat.kind, cat.id, count, updating, vodSort) {
+                            val items by produceState<List<VodItem>?>(null, cat.kind, cat.id, count, updating, vodSort, randomiseCatalogues) {
                                 value = vm.inCategory(cat.kind, cat.id, ROW_SHOWN + 1)
                             }
-                            PosterRow("${o.provider.railTitle()} › ${cat.name.ifEmpty { stringResource(R.string.vod_uncategorised) }}", items, firstItem.takeIf { back == null && favs.isEmpty() && cats.isEmpty() && o === others.first() && cat == o.categories.first().first },
+                            PosterRow("${o.provider.railTitle()} › ${cat.name.ifEmpty { stringResource(R.string.vod_uncategorised) }}", items, firstItem.takeIf { back == null && quickAccessTiles.isEmpty() && favs.isEmpty() && cats.isEmpty() && o === others.first() && cat == o.categories.first().first },
                                 vm, onOpen, openRail, claim, poster = poster, gap = gap, sideways = sideways,
                                 back = back?.takeIf { it.row == "o${cat.id}" }?.index?.let { it to firstItem }, onOpened = { opened("o${cat.id}", it, rows = true) },
-                                onMore = { if (vm.openOther(cat)) onUsePlaylist(cat) })
+                                onMore = { vm.quickAccessReturnTile = null; if (vm.openOther(cat)) onUsePlaylist(cat) })
                         }
                     }
                 } } }
@@ -812,13 +843,16 @@ internal fun Btn(text: String, modifier: Modifier = Modifier, onClick: () -> Uni
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 fun VodDetailScreen(
     vm: VodViewModel,
-    item: VodItem,
+    navItem: VodItem,
     onPlay: (url: String, title: String, episode: String, startMs: Long, sourceProviderId: Long?, sourceItem: VodItem?) -> Unit,
     onOpen: (VodItem) -> Unit,
     onOpenPerson: (com.matflixtv.app.data.addons.TmdbPerson) -> Unit = {},
     onBeforePlayTrailer: () -> Unit = {},
     onReconnectStremio: ((Long) -> Unit)? = null,
 ) {
+    val mergeSearch by vm.mergeSearch.collectAsState()
+    val resolvedBrowseMap by vm.resolvedBrowseGroups.collectAsState()
+    val item = if (mergeSearch) resolvedBrowseMap[navItem.detailKey]?.primary ?: navItem else navItem
     val details by vm.details.collectAsState()
     val episodeSourcesMap by vm.episodeSources.collectAsState()
     val unifiedVersion by vm.unifiedSourceVersion.collectAsState()
@@ -836,15 +870,26 @@ fun VodDetailScreen(
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
     val trailerBtnFocus = remember { FocusRequester() }
-    var stremioStreamJob by remember(item.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    LaunchedEffect(item.detailKey) {
-        stremioStreamJob?.cancel()
-        vm.dismissStremioPlaybackError()
-        vm.loadDetail(item)
-        vm.loadTmdb(item)
-        vm.loadExtras(item)
+    var stremioStreamJob by remember(navItem.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    androidx.compose.runtime.DisposableEffect(navItem.detailKey) {
+        onDispose { vm.cancelStremioBrowseResolution() }
+    }
+    LaunchedEffect(navItem.detailKey) {
         withFrameNanos { }
         runCatching { play.requestFocus() }
+    }
+    LaunchedEffect(navItem.detailKey, mergeSearch) {
+        stremioStreamJob?.cancel()
+        vm.dismissStremioPlaybackError()
+        val matched = if (mergeSearch && vm.isStremioCatalogItem(navItem)) {
+            vm.resolveStremioBrowseItem(navItem)
+        } else {
+            null
+        }
+        val effective = matched?.primary ?: navItem
+        vm.loadDetail(effective)
+        vm.loadTmdb(effective)
+        vm.loadExtras(effective)
     }
     // Reload clean detail if unified merged series details were evicted on settings/provider invalidation.
     LaunchedEffect(item.detailKey, unifiedVersion) { vm.loadDetail(item) }

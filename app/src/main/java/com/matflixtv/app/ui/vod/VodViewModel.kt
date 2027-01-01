@@ -268,6 +268,12 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.data.settings.AppSettings().vodSort)
 
+    /** Settings › Movies & Series › Randomise playlist catalogues; exposed so rows & grids update immediately. */
+    val randomisePlaylistCatalogues: StateFlow<Boolean> = c.settings.settings
+        .map { it.randomisePlaylistCatalogues }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.data.settings.AppSettings().randomisePlaylistCatalogues)
+
     /** Every progress row of the playlists in use (movies and episodes; small), newest first. Item ids are unique across playlists. */
     val progress: StateFlow<List<ProgressEntity>> = providerId.flatMapLatest { c.db.progressDao().observeShown(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -446,11 +452,32 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         serverGrid = cat.id; gridCategory.value = cat; focused.value = null
         return false
     }
+    /** Tracks the last opened quick-access tile per kind so Back restores focus to that shortcut even after opening titles inside the grid. */
+    var quickAccessReturnTile: Pair<Kind, QuickAccessTileType>? = null
+
+    /** Opens a quick-access Stremio catalogue tile in the existing full catalogue grid without switching the active IPTV playlist. */
+    fun openQuickAccess(tile: QuickAccessTile) {
+        quickAccessReturnTile = kind.value to tile.type
+        serverGrid = tile.category.id
+        gridCategory.value = tile.category
+        focused.value = null
+    }
+
     /** #134: All shows one grid (Settings › Movies & Series › All as one list). */
     val allOneList: StateFlow<Boolean> = c.settings.settings.map { it.vodAllOneList }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, false)
-    private data class GridQuery(val kind: Kind, val category: CategoryEntity?, val allOneList: Boolean, val categories: List<RailCategory>)
-    val grid: StateFlow<List<VodItem>> = combine(kind, gridCategory, allOneList, categories) { k, cat, one, cats -> GridQuery(k, cat, one, cats) }
-        .flatMapLatest { (k, cat, one, cats) -> if (cat?.id == CONTINUE_ID) continueWatching else kotlinx.coroutines.flow.flow {
+    private data class GridQuery(
+        val kind: Kind,
+        val category: CategoryEntity?,
+        val allOneList: Boolean,
+        val categories: List<RailCategory>,
+        val vodSort: com.matflixtv.app.data.settings.VodSort,
+        val randomise: Boolean,
+    )
+    val grid: StateFlow<List<VodItem>> = combine(
+        combine(kind, gridCategory, allOneList, categories) { k, cat, one, cats -> Triple(k, cat, one to cats) },
+        combine(vodSort, randomisePlaylistCatalogues) { sort, rand -> sort to rand },
+    ) { (k, cat, oneCats), (sort, rand) -> GridQuery(k, cat, oneCats.first, oneCats.second, sort, rand) }
+        .flatMapLatest { (k, cat, one, cats, _, _) -> if (cat?.id == CONTINUE_ID) continueWatching else kotlinx.coroutines.flow.flow {
             emit(cat?.let { inCategory(k, it.id, GRID_LIMIT) } ?: if (one) inCategories(k, cats.map { it.category.id }.filter { it >= 0 }) else emptyList())
         } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -496,6 +523,36 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private val providersById: StateFlow<Map<Long, ProviderEntity>> = c.db.providerDao().observeAll()
         .map { list -> list.associateBy { it.id } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /**
+     * Locally resolved quick-access Stremio catalogue tiles (Latest, Trending, Netflix, Disney+)
+     * for the current tab ([kind]). Uses only synced Room categories/counts and cached Stremio
+     * metadata — zero extra network calls.
+     */
+    val quickAccessTiles: StateFlow<List<QuickAccessTile>> = combine(
+        combine(kind, providersById, c.providerRepository.activeProviderId) { k, provs, activeId -> Triple(k, provs, activeId) },
+        combine(otherPlaylists, categories, c.stremioSession.metaByProvider) { others, cats, meta -> Triple(others, cats, meta) },
+    ) { (k, provs, activeId), (others, cats, meta) ->
+        val catsByProvider = HashMap<Long, List<Pair<CategoryEntity, Int>>>()
+        others.forEach { o ->
+            if (o.provider.type == ProviderType.STREMIO) {
+                catsByProvider[o.provider.id] = o.categories
+            }
+        }
+        // Also support the edge case where a Stremio provider is the active provider.
+        if (activeId != null && provs[activeId]?.type == ProviderType.STREMIO) {
+            catsByProvider[activeId] = cats
+                .filter { it.category.id >= 0 && it.category.providerId == activeId }
+                .map { it.category to it.count }
+        }
+        resolveQuickAccessTiles(
+            kind = k,
+            providers = provs.values.toList(),
+            activeProviderId = activeId,
+            categoriesByProvider = catsByProvider,
+            metaByProvider = meta,
+        )
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val mergeSearch: StateFlow<Boolean> = c.settings.settings
         .map { it.mergeIptvStremioSearch }
@@ -718,6 +775,224 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Tracks which `details` keys were enriched with unified merged episodes so they are evicted on invalidation. */
     private val mergedDetailKeys = java.util.Collections.synchronizedSet(HashSet<Pair<Kind, Long>>())
+
+    /**
+     * On-demand Stremio-to-playlist matches resolved when opening a single Stremio catalogue title,
+     * keyed by the opened Stremio item's `detailKey`. Never populated by bulk-scanning catalogues.
+     */
+    val resolvedBrowseGroups = MutableStateFlow<Map<Pair<Kind, Long>, com.matflixtv.app.data.search.UnifiedVodGroup>>(emptyMap())
+    private val stremioBrowseCache = com.matflixtv.app.data.search.StremioBrowseMatchCache(maxEntries = 128)
+    private val stremioBrowseGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var stremioBrowseJob: kotlinx.coroutines.Job? = null
+
+    /** Cancels any in-flight on-demand Stremio-to-playlist resolution when leaving a detail page. */
+    fun cancelStremioBrowseResolution() {
+        stremioBrowseGen.incrementAndGet()
+        stremioBrowseJob?.cancel()
+        stremioBrowseJob = null
+    }
+
+    /** Returns true when [item] belongs to a Stremio catalogue/provider. */
+    fun isStremioCatalogItem(item: VodItem): Boolean =
+        com.matflixtv.app.data.search.isStremioVodItem(item, providersById.value)
+
+    /**
+     * Returns the matched Matflix TV / local playlist primary item for an opened Stremio catalogue item
+     * when unified matching is enabled and a reliable match was found, or [item] itself otherwise.
+     */
+    fun resolvedBrowseItem(item: VodItem): VodItem =
+        if (mergeSearch.value) resolvedBrowseGroups.value[item.detailKey]?.primary ?: item else item
+
+    /**
+     * On-demand single-title cross-reference for a Stremio catalogue item opened by the user.
+     *
+     * Runs strictly for [item], cancels superseded requests, prevents late results from updating a
+     * different title, respects disabled providers, hidden/locked/parental-locked categories, and
+     * `mergeIptvStremioSearch`, and performs zero external metadata network calls.
+     */
+    suspend fun resolveStremioBrowseItem(item: VodItem): com.matflixtv.app.data.search.UnifiedVodGroup? {
+        val myGen = stremioBrowseGen.incrementAndGet()
+        stremioBrowseJob?.cancel()
+        stremioBrowseJob = null
+
+        val providers = providersById.value
+        if (!mergeSearch.value || !com.matflixtv.app.data.search.isStremioVodItem(item, providers)) {
+            if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
+                resolvedBrowseGroups.update { it - item.detailKey }
+            }
+            return null
+        }
+
+        // Reuse an already-registered unified group if available (e.g. opened from unified search).
+        unifiedGroupFor(item)?.takeIf { it.hasIptv }?.let { existing ->
+            if (stremioBrowseGen.get() == myGen) {
+                resolvedBrowseGroups.update { it + (item.detailKey to existing) }
+            }
+            return existing
+        }
+
+        val sigBase = com.matflixtv.app.data.search.unifiedSearchConfigSignature(true, providers.values)
+        val parentalActive = parentalOn.value
+        val cacheSig = "$sigBase|v=${c.search.version.value}|p=$parentalActive"
+
+        val (hit, cachedGroup) = stremioBrowseCache.get(item.detailKey, cacheSig)
+        if (hit) {
+            if (stremioBrowseGen.get() == myGen) {
+                if (cachedGroup != null) {
+                    c.unifiedVodSources.registerAll(
+                        mapOf(cachedGroup.primary.detailKey to cachedGroup, item.detailKey to cachedGroup),
+                        configSignature = sigBase,
+                    )
+                    resolvedBrowseGroups.update { it + (item.detailKey to cachedGroup) }
+                } else if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
+                    resolvedBrowseGroups.update { it - item.detailKey }
+                }
+            }
+            return cachedGroup
+        }
+
+        val deferred = kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>()
+        val job = viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val activeId = provider.value?.id
+                val localProviderIds = providers.values
+                    .filter { it.type != ProviderType.STREMIO && (it.enabled || it.id == activeId) && it.loads(item.kind) }
+                    .sortedWith(
+                        compareBy<ProviderEntity>(
+                            { !com.matflixtv.app.data.search.isMatflixIptvProvider(it) },
+                            { it.id != activeId },
+                            { it.type.mediaServer },
+                            { it.id },
+                        ),
+                    )
+                    .map { it.id }
+
+                if (localProviderIds.isEmpty()) {
+                    if (stremioBrowseGen.get() == myGen) {
+                        stremioBrowseCache.put(item.detailKey, cacheSig, null)
+                    }
+                    deferred.complete(null)
+                    return@launch
+                }
+
+                val candidateMap = LinkedHashMap<Pair<Long, Long>, VodItem>()
+
+                // 1) Direct local remoteId lookup when the item carries an IMDb/TMDB ID that a local provider may share.
+                val rawRemoteId = item.remoteId.trim()
+                if (rawRemoteId.isNotEmpty()) {
+                    val directIds = ArrayList<Long>()
+                    for (pid in localProviderIds) {
+                        ensureActive()
+                        val rows = if (item.kind == Kind.MOVIE) c.db.movieDao().idsFor(pid, listOf(rawRemoteId))
+                        else c.db.seriesDao().idsFor(pid, listOf(rawRemoteId))
+                        rows.forEach { directIds += it.id }
+                    }
+                    if (directIds.isNotEmpty()) {
+                        items(item.kind, directIds.distinct()).forEach { v ->
+                            candidateMap.putIfAbsent(v.providerId to v.id, v)
+                        }
+                    }
+                }
+
+                // 2) Fast bounded lookup through the existing in-memory SearchRepository folded title index.
+                val queries = com.matflixtv.app.data.search.buildLocalCandidateQueries(item)
+                for (q in queries) {
+                    ensureActive()
+                    val page = c.search.inCategoryPage(
+                        providerIds = localProviderIds,
+                        kind = item.kind,
+                        categoryId = null,
+                        query = q,
+                        limit = 40,
+                    )
+                    for (v in page.items) {
+                        candidateMap.putIfAbsent(v.providerId to v.id, v)
+                        if (candidateMap.size >= 64) break
+                    }
+                    if (candidateMap.size >= 64) break
+                }
+
+                if (candidateMap.isEmpty()) {
+                    if (stremioBrowseGen.get() == myGen) {
+                        stremioBrowseCache.put(item.detailKey, cacheSig, null)
+                    }
+                    deferred.complete(null)
+                    return@launch
+                }
+
+                // 3) Respect hidden, locked, and parental-locked categories for the narrow candidate set.
+                val categoryIds = candidateMap.values.mapNotNull { it.categoryId }.distinct()
+                val blockedCatIds = HashSet<Long>()
+                for (catId in categoryIds) {
+                    ensureActive()
+                    val cat = c.db.categoryDao().get(catId)
+                    if (cat != null && (cat.hidden || cat.locked || (parentalActive && cat.parentalLock))) {
+                        blockedCatIds += catId
+                    }
+                }
+                val visibleCandidates = candidateMap.values.filter { v ->
+                    v.categoryId == null || v.categoryId !in blockedCatIds
+                }
+
+                // 4) Local-only TMDB ID cache lookup (zero network calls).
+                val isSeries = item.kind == Kind.SERIES
+                val localTmdbIds = HashMap<Pair<Kind, Long>, Long>()
+                suspend fun lookupLocalTmdb(v: VodItem) {
+                    val direct = com.matflixtv.app.data.search.extractLocalTmdbId(v.remoteId)
+                    if (direct != null) {
+                        localTmdbIds[v.detailKey] = direct
+                        return
+                    }
+                    val dbKey = com.matflixtv.app.data.addons.tmdbKey(isSeries, v.name, v.year) ?: return
+                    runCatching { c.db.tmdbDao().get(dbKey)?.tmdbId }.getOrNull()?.let { id ->
+                        localTmdbIds[v.detailKey] = id
+                    }
+                }
+                lookupLocalTmdb(item)
+                for (cand in visibleCandidates) {
+                    ensureActive()
+                    lookupLocalTmdb(cand)
+                }
+
+                val matchedGroup = com.matflixtv.app.data.search.matchStremioTitleToLocalCandidates(
+                    stremioItem = item,
+                    localCandidates = visibleCandidates,
+                    providers = providers,
+                    imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
+                    tmdbLookup = { localTmdbIds[it.detailKey] },
+                )
+
+                ensureActive()
+                if (stremioBrowseGen.get() != myGen) {
+                    deferred.complete(null)
+                    return@launch
+                }
+
+                stremioBrowseCache.put(item.detailKey, cacheSig, matchedGroup)
+                if (matchedGroup != null) {
+                    c.unifiedVodSources.registerAll(
+                        mapOf(
+                            matchedGroup.primary.detailKey to matchedGroup,
+                            item.detailKey to matchedGroup,
+                        ),
+                        configSignature = sigBase,
+                    )
+                    resolvedBrowseGroups.update { it + (item.detailKey to matchedGroup) }
+                } else if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
+                    resolvedBrowseGroups.update { it - item.detailKey }
+                }
+                deferred.complete(matchedGroup)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                deferred.cancel(ce)
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("MatflixVod", "Stremio browse match failed for ${item.name}", t)
+                deferred.complete(null)
+            }
+        }
+        stremioBrowseJob = job
+        return deferred.await()
+    }
 
     /** Entry in the unified Choose Source selector on [VodDetailScreen]. */
     data class UnifiedPlayOption(
@@ -1160,6 +1435,8 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             }.distinctUntilChanged().drop(1).collect { (merge, validProviderIds, sig) ->
                 c.unifiedVodSources.invalidateForConfig(sig)
                 if (!merge) c.unifiedVodSources.clear()
+                stremioBrowseCache.clear()
+                resolvedBrowseGroups.value = emptyMap()
                 episodeSources.value = emptyMap()
                 val staleDetailKeys = synchronized(mergedDetailKeys) {
                     val copy = mergedDetailKeys.toSet()
@@ -1198,6 +1475,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         kind.value = k
         gridCategory.value = null
         focused.value = null
+        quickAccessReturnTile = null
     }
 
     suspend fun inCategory(categoryId: Long, limit: Int = ROW_LIMIT): List<VodItem> =
@@ -1208,17 +1486,51 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         if (categoryId == TRENDING_ID) return items(k, autoFor(k).trending.take(limit))
         if (categoryId <= GENRE_BASE) return items(k, autoFor(k).genres[(GENRE_BASE - categoryId).toInt()].orEmpty().take(limit))
         if (categoryId == RECENT_ID) return inCategories(k, categories.value.map { it.category.id }.filter { it >= 0 }, minOf(limit, GRID_LIMIT), "ADDED")
-        val sort = c.settings.settings.first().vodSort.name // Settings › Movies & Series › Sort by
-        return if (k == Kind.MOVIE) c.db.movieDao().inCategory(categoryId, limit, sort).map { it.item() }
-        else c.db.seriesDao().inCategory(categoryId, limit, sort).map { it.item() }
+        val s = c.settings.settings.first()
+        val providerType = resolveCategoryProviderType(categoryId)
+        val order = com.matflixtv.app.data.db.resolveEffectiveVodOrder(
+            providerType = providerType,
+            vodSort = s.vodSort,
+            randomisePlaylistCatalogues = s.randomisePlaylistCatalogues,
+        )
+        if (order == com.matflixtv.app.data.db.VodEffectiveOrder.RANDOM) {
+            val seed = c.vodRandomSeed
+            return if (k == Kind.MOVIE) c.db.movieDao().inCategoryRandom(categoryId, limit, 0, seed.seedA, seed.seedB).map { it.item() }
+            else c.db.seriesDao().inCategoryRandom(categoryId, limit, 0, seed.seedA, seed.seedB).map { it.item() }
+        }
+        return if (k == Kind.MOVIE) c.db.movieDao().inCategory(categoryId, limit, order.name).map { it.item() }
+        else c.db.seriesDao().inCategory(categoryId, limit, order.name).map { it.item() }
+    }
+
+    private suspend fun resolveCategoryProviderType(categoryId: Long): ProviderType? {
+        val knownProviderId = categories.value.firstOrNull { it.category.id == categoryId }?.category?.providerId
+            ?: gridCategory.value?.takeIf { it.id == categoryId }?.providerId
+            ?: otherPlaylists.value.asSequence().flatMap { it.categories.asSequence() }.firstOrNull { it.first.id == categoryId }?.first?.providerId
+            ?: c.db.categoryDao().get(categoryId)?.providerId
+            ?: return provider.value?.type
+        return providersById.value[knownProviderId]?.type ?: c.db.providerDao().get(knownProviderId)?.type
     }
 
     // shortcut: All as one list covers this playlist only (the rows view adds the other playlists in use); widen if asked.
     private suspend fun inCategories(k: Kind, ids: List<Long>, limit: Int = GRID_LIMIT, sort: String? = null): List<VodItem> {
         if (ids.isEmpty()) return emptyList()
-        val by = sort ?: c.settings.settings.first().vodSort.name
-        return if (k == Kind.MOVIE) c.db.movieDao().inCategories(ids, limit, by).map { it.item() }
-        else c.db.seriesDao().inCategories(ids, limit, by).map { it.item() }
+        if (sort != null) {
+            return if (k == Kind.MOVIE) c.db.movieDao().inCategories(ids, limit, sort).map { it.item() }
+            else c.db.seriesDao().inCategories(ids, limit, sort).map { it.item() }
+        }
+        val s = c.settings.settings.first()
+        val order = com.matflixtv.app.data.db.resolveEffectiveVodOrder(
+            providerType = provider.value?.type,
+            vodSort = s.vodSort,
+            randomisePlaylistCatalogues = s.randomisePlaylistCatalogues,
+        )
+        if (order == com.matflixtv.app.data.db.VodEffectiveOrder.RANDOM) {
+            val seed = c.vodRandomSeed
+            return if (k == Kind.MOVIE) c.db.movieDao().inCategoriesRandom(ids, limit, 0, seed.seedA, seed.seedB).map { it.item() }
+            else c.db.seriesDao().inCategoriesRandom(ids, limit, 0, seed.seedA, seed.seedB).map { it.item() }
+        }
+        return if (k == Kind.MOVIE) c.db.movieDao().inCategories(ids, limit, order.name).map { it.item() }
+        else c.db.seriesDao().inCategories(ids, limit, order.name).map { it.item() }
     }
 
     private suspend fun items(k: Kind, ids: List<Long>): List<VodItem> {

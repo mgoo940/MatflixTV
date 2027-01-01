@@ -401,7 +401,7 @@ data class AppSettings(
     val logoSize: LogoSize = LogoSize.MEDIUM,
     val guideDisplay: GuideChannelDisplay = GuideChannelDisplay.BOTH,
     val posterSource: PosterSource = PosterSource.PLAYLIST_ONLY,
-    val vodSort: VodSort = VodSort.PLAYLIST,
+    val vodSort: VodSort = VodSort.AZ,
     /** Parental controls (App behaviour); [parentalPin] and [parentalWord] are hashes (Pin.hash), never the PIN itself. */
     val parentalOn: Boolean = false,
     val parentalPin: String? = null,
@@ -475,6 +475,8 @@ data class AppSettings(
     val removeVodTitlePrefixes: Boolean = false,
     /** Movies & Series › Merge IPTV & Stremio Search Results: combines matching IPTV and Stremio search titles into one card, prioritising MatflixTV. */
     val mergeIptvStremioSearch: Boolean = true,
+    /** Movies & Series › Randomise playlist catalogues: displays IPTV playlist movies and series in session-seeded random order instead of alphabetically. */
+    val randomisePlaylistCatalogues: Boolean = true,
     /** Movies & Series: this week's trending titles on TMDB that the playlists have (needs a TMDB key). */
     val vodTrending: Boolean = true,
     /** Movies & Series: genre categories filled from TMDB (needs a TMDB key). */

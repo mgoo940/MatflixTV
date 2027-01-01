@@ -1451,15 +1451,26 @@ private fun DirectTrailerSurface(
 
     val player = remember(url) {
         runCatching {
-            ExoPlayer.Builder(context.applicationContext).build().apply {
-                trackSelectionParameters = trackSelectionParameters
-                    .buildUpon()
-                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
-                    .build()
-                setMediaItem(MediaItem.fromUri(Uri.parse(url)))
-                playWhenReady = true
-                prepare()
-            }
+            val req = com.matflixtv.app.data.source.streamRequest(url, userAgent = null, login = null)
+            val http = com.matflixtv.app.player.createPlaybackHttpDataSourceFactory(
+                headers = req.headers,
+                allowCrossProtocolRedirects = true,
+            )
+            val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                androidx.media3.datasource.DefaultDataSource.Factory(context.applicationContext, http),
+            )
+            ExoPlayer.Builder(context.applicationContext)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .build()
+                .apply {
+                    trackSelectionParameters = trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                        .build()
+                    setMediaItem(MediaItem.fromUri(Uri.parse(req.url)))
+                    playWhenReady = true
+                    prepare()
+                }
         }.onFailure { err ->
             logTrailerWarn("direct_init_exception", "type=${err.javaClass.simpleName}")
         }.getOrNull()

@@ -86,7 +86,7 @@ sealed interface ServerStep {
     /** Retrieving and importing all available Stremio movie and TV series catalogues. */
     data object SettingUpStremio : ServerStep
     /** Streamlined confirmation shown after Stremio linking and catalogue import finish. */
-    data class AutoConnected(val partialNotice: String? = null) : ServerStep
+    data class AutoConnected(val partialNotice: String? = null, val isMatflixPremium: Boolean = false) : ServerStep
     data class Adding(val progress: String) : ServerStep
     data class Done(val text: String, @StringRes val titleRes: Int = R.string.set_b_plex_added) : ServerStep
     data class Failed(val text: String) : ServerStep
@@ -555,7 +555,15 @@ class StremioAddFlow(
         } else {
             null
         }
-        step.value = ServerStep.AutoConnected(partialNotice = notice)
+        val existingMeta = existingAccount?.let { c.stremioSession.metaByProvider.value[it.id] }
+        val isPremium = isMatflixPremiumStremioAccount(
+            method = method,
+            autoAssociation = autoAssociation,
+            verifiedIdentity = verifiedIdentity,
+            addons = verifiedAddons,
+            existingMeta = existingMeta,
+        )
+        step.value = ServerStep.AutoConnected(partialNotice = notice, isMatflixPremium = isPremium)
     }
 
     private suspend fun syncStremioProvider(providerId: Long): com.matflixtv.app.data.repo.SyncResult {
@@ -1376,6 +1384,7 @@ internal fun ServerFlowRows(
         if (s is ServerStep.AutoConnected) {
             com.matflixtv.app.ui.StremioConnectedConfirmationCard(
                 partialNotice = s.partialNotice,
+                isMatflixPremium = s.isMatflixPremium,
                 nextFocus = connectedNextFocus,
                 onNext = { close() },
                 modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -1425,3 +1434,37 @@ internal fun ServerFlowRows(
         }
     }
 }
+
+/**
+ * Determines purely from already-available local onboarding, session, and add-on signals
+ * whether the linked Stremio account represents a Matflix Premium linked account rather
+ * than an independent personal Stremio account. Never performs any extra network call.
+ */
+internal fun isMatflixPremiumStremioAccount(
+    method: com.matflixtv.app.data.source.StremioAuthMethod,
+    autoAssociation: com.matflixtv.app.data.source.StremioAutoAssociation?,
+    verifiedIdentity: String?,
+    addons: List<com.matflixtv.app.data.source.StremioAddon>,
+    existingMeta: com.matflixtv.app.data.source.StremioAccountMeta? = null,
+): Boolean {
+    if (method == com.matflixtv.app.data.source.StremioAuthMethod.MATFLIX_AUTO) return true
+    if (autoAssociation != null) return true
+    if (com.matflixtv.app.data.source.MatflixConfig.isMatflixStremioEmail(verifiedIdentity)) return true
+    if (existingMeta?.autoLinked == true) return true
+    if (com.matflixtv.app.data.source.MatflixConfig.isMatflixStremioEmail(existingMeta?.verifiedIdentity ?: existingMeta?.email)) {
+        return true
+    }
+    if (addons.any { addon ->
+            addon.id.contains("matflix", ignoreCase = true) ||
+                addon.name.contains("matflix", ignoreCase = true) ||
+                addon.base.contains("matflix", ignoreCase = true)
+        }
+    ) {
+        return true
+    }
+    return existingMeta?.addons?.any { summary ->
+        summary.id.contains("matflix", ignoreCase = true) ||
+            summary.name.contains("matflix", ignoreCase = true)
+    } == true
+}
+

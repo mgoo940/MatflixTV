@@ -27,6 +27,17 @@ object MatflixConfig {
         return "${trimmed.lowercase(java.util.Locale.ROOT)}@$STREMIO_EMAIL_DOMAIN"
     }
 
+    /**
+     * Returns true when [email] belongs to the centralised Matflix TV Stremio domain
+     * (e.g. `"billy@matflixstreaming.co.uk"`), without performing any network calls.
+     */
+    fun isMatflixStremioEmail(email: String?): Boolean {
+        val trimmed = email?.trim() ?: return false
+        val at = trimmed.indexOf('@')
+        if (at <= 0 || at != trimmed.lastIndexOf('@')) return false
+        return trimmed.substring(at + 1).equals(STREMIO_EMAIL_DOMAIN, ignoreCase = true)
+    }
+
     fun isMatflixServer(url: String?): Boolean {
         val normalized = normalizeUrl(url) ?: return false
         return normalized.equals(XTREAM_SERVER_URL.trimEnd('/'), ignoreCase = true)

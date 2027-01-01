@@ -220,6 +220,7 @@ fun OnboardingStremioScreen(
         } else if (current is ServerStep.AutoConnected) {
             StremioConnectedConfirmationCard(
                 partialNotice = current.partialNotice,
+                isMatflixPremium = current.isMatflixPremium,
                 nextFocus = autoNextFocus,
                 onNext = { flow.proceedFromAutoConnected() },
                 modifier = Modifier
@@ -442,6 +443,7 @@ internal fun StremioStatusLoadingCard(
 @Composable
 internal fun StremioConnectedConfirmationCard(
     partialNotice: String?,
+    isMatflixPremium: Boolean = false,
     nextFocus: FocusRequester,
     onNext: () -> Unit,
     modifier: Modifier = Modifier,
@@ -494,7 +496,10 @@ internal fun StremioConnectedConfirmationCard(
                 modifier = Modifier.testTag("onboarding_stremio_auto_connected_body_1"),
             )
             Text(
-                text = stringResource(R.string.pl_stremio_auto_connected_body_2),
+                text = stringResource(
+                    if (isMatflixPremium) R.string.pl_stremio_auto_connected_body_2_premium
+                    else R.string.pl_stremio_auto_connected_body_2,
+                ),
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = colors.muted,

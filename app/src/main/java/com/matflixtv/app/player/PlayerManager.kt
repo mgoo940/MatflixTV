@@ -1018,10 +1018,11 @@ class PlayerManager(private val context: Context) {
         val req = com.matflixtv.app.data.source.streamRequest(if (hlsForm == HlsForm.M3U8_LINK) m3u8Link(address) else address, userAgent, login)
         val asHls = hlsForm != HlsForm.NONE
         // Some providers send live streams in bursts ~10 s apart: Media3's 8 s default dropped the connection in each gap.
-        val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000).setReadTimeoutMs(READ_TIMEOUT_MS)
-        req.headers["User-Agent"]?.let { http.setUserAgent(it) }
-        (req.headers - "User-Agent").takeIf { it.isNotEmpty() }?.let { http.setDefaultRequestProperties(it) }
+        val http = createPlaybackHttpDataSourceFactory(
+            headers = req.headers,
+            explicitUserAgent = userAgent,
+            allowCrossProtocolRedirects = true,
+        ).setConnectTimeoutMs(15_000).setReadTimeoutMs(READ_TIMEOUT_MS)
         val spec = try { drm?.let(::drmSpec) } catch (e: DrmException) {
             return fail((e.uiText(context) ?: e.message!!), e, PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED)
         }
@@ -1636,10 +1637,11 @@ class PlayerManager(private val context: Context) {
         if (gen != loadGen) return
         lastFrame = null; loggedLag = null; firstFrameRendered = false; firstFrameClock.reset()
         val req = com.matflixtv.app.data.source.streamRequest(address, userAgent, login)
-        val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000).setReadTimeoutMs(READ_TIMEOUT_MS)
-        req.headers["User-Agent"]?.let { http.setUserAgent(it) }
-        (req.headers - "User-Agent").takeIf { it.isNotEmpty() }?.let { http.setDefaultRequestProperties(it) }
+        val http = createPlaybackHttpDataSourceFactory(
+            headers = req.headers,
+            explicitUserAgent = userAgent,
+            allowCrossProtocolRedirects = true,
+        ).setConnectTimeoutMs(15_000).setReadTimeoutMs(READ_TIMEOUT_MS)
         val spec = try { drm?.let(::drmSpec) } catch (_: DrmException) { null }
         closeLive()
         applyDecoder()
@@ -1891,7 +1893,10 @@ class PlayerManager(private val context: Context) {
             smb -> androidx.media3.datasource.DataSource.Factory { com.matflixtv.app.recording.SmbDataSource(smbSettings) }
             // No redirects across http/https; the key header is never put in the URL.
             // shortcut: a same-protocol redirect to another host would still carry the key (Dispatcharr serves the file itself); upgrade to an OkHttp data source with redirects off if it ever redirects.
-            web -> androidx.media3.datasource.DefaultHttpDataSource.Factory().setDefaultRequestProperties(headers).setAllowCrossProtocolRedirects(false)
+            web -> createPlaybackHttpDataSourceFactory(
+                headers = headers,
+                allowCrossProtocolRedirects = false,
+            )
             else -> DefaultDataSource.Factory(context)
         }
         val uri = if (smb || web) android.net.Uri.parse(location) else android.net.Uri.fromFile(java.io.File(location))
