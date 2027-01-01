@@ -233,6 +233,15 @@ fun Map<String, Int>.encodeChannelDelays() = entries.joinToString("\n") { "${it.
 /** Settings › Movies & Series › Sort by: one order for every movie and series list (issue #11). */
 enum class VodSort(@StringRes val labelRes: Int) { PLAYLIST(R.string.set_b_vod_sort_playlist), AZ(R.string.set_b_vod_sort_az), ADDED(R.string.set_b_vod_sort_added) }
 
+/** Settings › Movies & Series › Preferred playback quality: default quality highlighted when multiple playlist variants exist. */
+enum class PreferredPlaybackQuality(@StringRes val labelRes: Int) {
+    FULL_HD(R.string.set_b_vod_quality_fhd),
+    UHD_4K(R.string.set_b_vod_quality_4k),
+    DOLBY_VISION_4K(R.string.set_b_vod_quality_4k_dv),
+    HD(R.string.set_b_vod_quality_hd),
+    HIGHEST(R.string.set_b_vod_quality_highest),
+}
+
 data class AppSettings(
     val theme: ThemeId = ThemeId.CELESTIAL_GLASS,
     val autoplayOnScroll: Boolean = false,
@@ -477,6 +486,8 @@ data class AppSettings(
     val mergeIptvStremioSearch: Boolean = true,
     /** Movies & Series › Randomise playlist catalogues: displays IPTV playlist movies and series in session-seeded random order instead of alphabetically. */
     val randomisePlaylistCatalogues: Boolean = true,
+    /** Movies & Series › Preferred playback quality: default quality highlighted in the playback quality selector and used for fallback. */
+    val preferredPlaybackQuality: PreferredPlaybackQuality = PreferredPlaybackQuality.FULL_HD,
     /** Movies & Series: this week's trending titles on TMDB that the playlists have (needs a TMDB key). */
     val vodTrending: Boolean = true,
     /** Movies & Series: genre categories filled from TMDB (needs a TMDB key). */

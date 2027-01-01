@@ -1,6 +1,8 @@
 package com.matflixtv.app.ui.vod
 
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +31,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -58,11 +62,14 @@ enum class QuickAccessTileType(
     @StringRes val labelRes: Int,
     val accentHex: Long,
     val testTagSuffix: String,
+    @DrawableRes val logoRes: Int? = null,
 ) {
     LATEST(R.string.vod_quick_latest, 0xFF38BDF8, "latest"),
     TRENDING(R.string.vod_quick_trending, 0xFFF59E0B, "trending"),
-    NETFLIX(R.string.vod_quick_netflix, 0xFFE50914, "netflix"),
-    DISNEY_PLUS(R.string.vod_quick_disney_plus, 0xFF2584F4, "disney_plus"),
+    TOP_TODAY(R.string.vod_quick_top_today, 0xFFA855F7, "top_today"),
+    NETFLIX(R.string.vod_quick_netflix, 0xFFE50914, "netflix", R.drawable.ic_shortcut_netflix),
+    DISNEY_PLUS(R.string.vod_quick_disney_plus, 0xFF2584F4, "disney_plus", R.drawable.ic_shortcut_disney_plus),
+    APPLE_TV(R.string.vod_quick_apple_tv, 0xFFE2E8F0, "apple_tv", R.drawable.ic_shortcut_apple_tv),
 }
 
 /** A resolved quick-access shortcut linked to a concrete visible Matflix Premium Stremio catalogue. */
@@ -116,14 +123,14 @@ private val UNRELATED_THIRD_PARTY_ADDON_TOKENS = setOf(
 )
 
 /**
- * Resolves the available quick-access catalogue tiles (Latest, Trending, Netflix, Disney+) for [kind]
- * strictly from locally synced **Matflix Premium** Stremio catalogues.
+ * Resolves the available quick-access catalogue tiles (Latest, Trending, Top Today, Netflix,
+ * Disney+, Apple TV) for [kind] strictly from locally synced **Matflix Premium** Stremio catalogues.
  *
  * Performs zero network calls:
  * - Exclusively accepts add-ons reliably identified as Matflix Premium via installed manifest IDs,
  *   locally cached add-on metadata, or verified direct add-on fallback Matflix manifest URLs.
  * - Never falls back to Cinemeta, Cyberflix, AIOMetadata, Trakt, TMDB, or any other third-party add-on.
- * - Never infers Matflix Premium merely from Netflix/Disney+ catalogue names or a Matflix-linked email.
+ * - Never infers Matflix Premium merely from Netflix/Disney+/Apple TV catalogue names or a Matflix-linked email.
  * - Excludes disabled providers, disabled content kinds, skipped (`skipLibraries`), hidden, locked,
  *   parental-locked (when [parentalOn] is active), or empty catalogues.
  * - Omits unavailable tiles individually; returns an empty list when none are available so the row hides.
@@ -341,17 +348,26 @@ internal fun scoreQuickAccessMatch(
 
     // Reject if the catalogue name explicitly belongs to the opposite content type.
     if (nameWords.any { it in oppositeKindTokens } && nameWords.none { it in kindTokens }) return 0
+    if (kind == Kind.MOVIE && nameNorm.contains("tv show")) return 0
 
     val baseScore = when (tileType) {
         QuickAccessTileType.LATEST -> {
-            // Avoid accidentally matching Netflix/Disney+/Trending catalogues as Latest.
-            if (containsNetflixSignal(idNorm, nameNorm) || containsDisneySignal(idNorm, nameNorm) || "trending" in idWords || "trending" in nameWords) {
+            // Avoid accidentally matching Netflix/Disney+/Apple TV/Trending/Top 25 catalogues as Latest.
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm) ||
+                containsTopTodaySignal(idNorm, nameNorm) ||
+                "trending" in idWords ||
+                "trending" in nameWords
+            ) {
                 0
             } else {
                 val exactName = nameNorm == "latest" ||
                     nameNorm == (if (kind == Kind.MOVIE) "latest movies" else "latest series") ||
                     nameNorm == (if (kind == Kind.MOVIE) "latest films" else "latest tv series") ||
-                    nameNorm == (if (kind == Kind.MOVIE) "latest tv shows" else "latest shows")
+                    nameNorm == (if (kind == Kind.MOVIE) "latest releases" else "latest tv shows") ||
+                    (kind == Kind.SERIES && nameNorm == "latest shows")
                 val idHasLatest = "latest" in idWords || idNorm.contains("latest") || "new" in idWords || "newest" in idWords || "recent" in idWords || "newly" in idWords || "releases" in idWords
                 val nameHasLatest = "latest" in nameWords ||
                     nameNorm.startsWith("new ") ||
@@ -374,13 +390,19 @@ internal fun scoreQuickAccessMatch(
         }
 
         QuickAccessTileType.TRENDING -> {
-            if (containsNetflixSignal(idNorm, nameNorm) || containsDisneySignal(idNorm, nameNorm)) {
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm) ||
+                containsTopTodaySignal(idNorm, nameNorm)
+            ) {
                 0
             } else {
                 val exactName = nameNorm == "trending" ||
                     nameNorm == (if (kind == Kind.MOVIE) "trending movies" else "trending series") ||
                     nameNorm == (if (kind == Kind.MOVIE) "trending films" else "trending tv series") ||
-                    nameNorm == (if (kind == Kind.MOVIE) "trending now" else "trending shows")
+                    nameNorm == (if (kind == Kind.MOVIE) "trending now" else "trending tv shows") ||
+                    (kind == Kind.SERIES && nameNorm == "trending shows")
                 val idHasTrending = "trending" in idWords || idNorm.contains("trending")
                 val nameHasTrending = "trending" in nameWords || nameNorm.contains("trending")
                 when {
@@ -394,14 +416,58 @@ internal fun scoreQuickAccessMatch(
             }
         }
 
+        QuickAccessTileType.TOP_TODAY -> {
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm) ||
+                "trending" in idWords ||
+                "trending" in nameWords ||
+                "latest" in idWords ||
+                "latest" in nameWords
+            ) {
+                0
+            } else {
+                val exactTop25Name = nameNorm == "top 25" ||
+                    nameNorm == "top25" ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top 25 movies" else "top 25 series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top 25 films" else "top 25 tv shows") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top25 movies" else "top 25 tv series") ||
+                    (kind == Kind.SERIES && (nameNorm == "top 25 shows" || nameNorm == "top25 series" || nameNorm == "top25 tv shows"))
+                val exactTopTodayName = nameNorm == "top today" ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top movies today" else "top series today") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top films today" else "top tv shows today") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "top today movies" else "top today series") ||
+                    (kind == Kind.SERIES && nameNorm == "top shows today")
+                val idHasTop25 = "top25" in idWords || idNorm.contains("top25") || idNorm.contains("top 25") || ("top" in idWords && "25" in idWords)
+                val nameHasTop25 = "top25" in nameWords || nameNorm.contains("top25") || nameNorm.contains("top 25") || ("top" in nameWords && "25" in nameWords)
+                val idHasTopToday = ("top" in idWords && "today" in idWords) || idNorm.contains("toptoday") || idNorm.contains("top today")
+                val nameHasTopToday = ("top" in nameWords && "today" in nameWords) || nameNorm.contains("toptoday") || nameNorm.contains("top today")
+                when {
+                    exactTop25Name && idHasTop25 -> 170
+                    exactTop25Name -> 160
+                    exactTopTodayName && (idHasTopToday || idHasTop25) -> 155
+                    exactTopTodayName -> 145
+                    idHasTop25 && nameHasTop25 -> 150
+                    idHasTop25 -> 135
+                    nameHasTop25 -> 130
+                    idHasTopToday && nameHasTopToday -> 130
+                    idHasTopToday -> 115
+                    nameHasTopToday -> 110
+                    else -> 0
+                }
+            }
+        }
+
         QuickAccessTileType.NETFLIX -> {
-            if (containsDisneySignal(idNorm, nameNorm)) {
+            if (containsDisneySignal(idNorm, nameNorm) || containsAppleTvSignal(idNorm, nameNorm)) {
                 0
             } else {
                 val exactName = nameNorm == "netflix" ||
                     nameNorm == (if (kind == Kind.MOVIE) "netflix movies" else "netflix series") ||
-                    nameNorm == (if (kind == Kind.MOVIE) "netflix films" else "netflix shows") ||
-                    nameNorm == (if (kind == Kind.MOVIE) "netflix originals" else "netflix tv")
+                    nameNorm == (if (kind == Kind.MOVIE) "netflix films" else "netflix tv shows") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "netflix originals" else "netflix shows") ||
+                    (kind == Kind.SERIES && (nameNorm == "netflix tv" || nameNorm == "netflix tv series"))
                 val idHasNetflix = "netflix" in idWords || idNorm.contains("netflix") || "nfx" in idWords
                 val nameHasNetflix = "netflix" in nameWords || nameNorm.contains("netflix")
                 when {
@@ -416,7 +482,7 @@ internal fun scoreQuickAccessMatch(
         }
 
         QuickAccessTileType.DISNEY_PLUS -> {
-            if (containsNetflixSignal(idNorm, nameNorm)) {
+            if (containsNetflixSignal(idNorm, nameNorm) || containsAppleTvSignal(idNorm, nameNorm)) {
                 0
             } else {
                 val exactName = nameNorm == "disney" ||
@@ -425,7 +491,8 @@ internal fun scoreQuickAccessMatch(
                     nameNorm == (if (kind == Kind.MOVIE) "disney movies" else "disney series") ||
                     nameNorm == (if (kind == Kind.MOVIE) "disney plus movies" else "disney plus series") ||
                     nameNorm == (if (kind == Kind.MOVIE) "disneyplus movies" else "disneyplus series") ||
-                    nameNorm == (if (kind == Kind.MOVIE) "disney films" else "disney shows")
+                    nameNorm == (if (kind == Kind.MOVIE) "disney films" else "disney tv shows") ||
+                    (kind == Kind.SERIES && (nameNorm == "disney shows" || nameNorm == "disney plus tv shows" || nameNorm == "disney plus shows"))
                 val idHasDisney = containsDisneySignal(idNorm, "")
                 val nameHasDisney = containsDisneySignal("", nameNorm)
                 val explicitPlus = fullName.contains("disney+", ignoreCase = true) ||
@@ -438,6 +505,36 @@ internal fun scoreQuickAccessMatch(
                     idHasDisney && nameHasDisney -> 135
                     idHasDisney -> 120
                     nameHasDisney -> 115
+                    else -> 0
+                }
+            }
+        }
+
+        QuickAccessTileType.APPLE_TV -> {
+            if (containsNetflixSignal(idNorm, nameNorm) || containsDisneySignal(idNorm, nameNorm)) {
+                0
+            } else {
+                val exactName = nameNorm == "apple tv" ||
+                    nameNorm == "apple tv plus" ||
+                    nameNorm == "appletv" ||
+                    nameNorm == "appletv plus" ||
+                    nameNorm == (if (kind == Kind.MOVIE) "apple tv movies" else "apple tv series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "apple tv plus movies" else "apple tv plus series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "appletv movies" else "appletv series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "apple tv films" else "apple tv tv shows") ||
+                    (kind == Kind.SERIES && (nameNorm == "apple tv shows" || nameNorm == "apple tv plus shows" || nameNorm == "apple tv plus tv shows"))
+                val idHasApple = containsAppleTvSignal(idNorm, "")
+                val nameHasApple = containsAppleTvSignal("", nameNorm)
+                val explicitTv = nameNorm.contains("apple tv") || nameNorm.contains("appletv") ||
+                    idNorm.contains("apple tv") || idNorm.contains("appletv") || "atvp" in idWords || "atv" in idWords
+                when {
+                    exactName && idHasApple && explicitTv -> 165
+                    exactName && idHasApple -> 155
+                    exactName -> 145
+                    idHasApple && nameHasApple && explicitTv -> 145
+                    idHasApple && nameHasApple -> 135
+                    idHasApple -> 120
+                    nameHasApple -> 115
                     else -> 0
                 }
             }
@@ -458,9 +555,37 @@ private fun containsDisneySignal(idNorm: String, nameNorm: String): Boolean {
     return "disney" in words || "disneyplus" in words || "dnp" in words || idNorm.contains("disney") || nameNorm.contains("disney")
 }
 
+private fun containsAppleTvSignal(idNorm: String, nameNorm: String): Boolean {
+    val words = tokenWords(idNorm) + tokenWords(nameNorm)
+    return "apple" in words ||
+        "appletv" in words ||
+        "appletvplus" in words ||
+        "atvp" in words ||
+        "atv" in words ||
+        idNorm.contains("apple tv") ||
+        idNorm.contains("appletv") ||
+        nameNorm.contains("apple tv") ||
+        nameNorm.contains("appletv")
+}
+
+private fun containsTopTodaySignal(idNorm: String, nameNorm: String): Boolean {
+    val idWords = tokenWords(idNorm)
+    val nameWords = tokenWords(nameNorm)
+    return "top25" in idWords ||
+        "top25" in nameWords ||
+        idNorm.contains("top 25") ||
+        nameNorm.contains("top 25") ||
+        ("top" in idWords && "25" in idWords) ||
+        ("top" in nameWords && "25" in nameWords) ||
+        ("top" in idWords && "today" in idWords) ||
+        ("top" in nameWords && "today" in nameWords)
+}
+
 private fun normalizeCatalogToken(raw: String): String =
     raw.lowercase(Locale.ROOT)
         .replace("disney+", "disney plus")
+        .replace("apple tv+", "apple tv plus")
+        .replace("appletv+", "appletv plus")
         .replace(Regex("[^a-z0-9]+"), " ")
         .trim()
 
@@ -498,7 +623,7 @@ internal fun QuickAccessCatalogRow(
         LazyRow(
             state = rowState,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(start = 8.dp, end = 50.dp, top = 4.dp, bottom = 14.dp),
+            contentPadding = PaddingValues(start = 8.dp, end = 50.dp, top = 8.dp, bottom = 14.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .offset(x = (-8).dp)
@@ -528,6 +653,7 @@ private fun QuickAccessTileCard(
 ) {
     val accent = Color(tile.type.accentHex)
     val shape = RoundedCornerShape(10.dp)
+    val label = stringResource(tile.type.labelRes)
     FocusBox(
         onClick = onClick,
         onFocused = onFocused,
@@ -559,7 +685,7 @@ private fun QuickAccessTileCard(
                     scaleY = s
                 }
                 .width(184.dp)
-                .height(50.dp)
+                .height(52.dp)
                 .clip(shape)
                 .background(glassBrush)
                 .border(borderWidth, borderColor, shape),
@@ -588,18 +714,33 @@ private fun QuickAccessTileCard(
                         ),
                 )
             }
-            Text(
-                text = stringResource(tile.type.labelRes),
-                fontSize = 15.sp,
-                fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 18.dp),
-            )
+            val logoRes = tile.type.logoRes
+            if (logoRes != null) {
+                Image(
+                    painter = painterResource(logoRes),
+                    contentDescription = label,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth()
+                        .height(28.dp)
+                        .padding(start = 24.dp, end = 20.dp),
+                )
+            } else {
+                Text(
+                    text = label,
+                    fontSize = 15.sp,
+                    fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 18.dp),
+                )
+            }
         }
     }
 }
+

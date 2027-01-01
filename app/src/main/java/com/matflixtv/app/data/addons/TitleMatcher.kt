@@ -35,7 +35,11 @@ object TitleMatcher {
     private val LEADING_BAR_TAG = Regex("""^\s*\|[^|]{1,14}\|\s*""")
     private val LEADING_BRACKET_TAG = Regex("""^\s*[\[\(][^\]\)]{1,18}[\]\)]\s*""")
     private val LEADING_PREFIX = Regex(
-        """^\s*(?:[A-Z]{2,4}|4K|8K|UHD|FHD|HD|SD|3D|VIP|RAW|NEW|TOP(?:\s*250)?|CAM|HDR|DV|MULTI|VOSTFR|SUB|DUB|IMAX|IMDB|HEVC|H265|H264|X265|X264|NF|AMZN|DSNP|ATVP|HMAX|APPLE|NETFLIX|DISNEY|PRIME|MOVIES?|SERIES|SHOWS|VOD|KIDS|ANIME|DOCS?|DOCUMENTARY|BOXSET|NEW\s*RELEASES|LATEST|POPULAR|TRENDING|CINEMA|ENGLISH|BRITISH|INDIAN|HINDI|ARABIC|FRENCH|SPANISH|GERMAN|ITALIAN|TURKISH)\s*(?:\||:|-\s+|–\s+|—\s+|/\s*)\s*""",
+        """^\s*(?:[A-Z]{2,4}|4KDV|4K\s*DV|4K\s*UHD|4K\s*HDR10\+?|4K\s*HDR|4K\s*DOLBY\s*VISION|UHD\s*DV|UHD\s*HDR|FULL\s*HD|4K|8K|UHD|FHD|HD|SD|2160P|1080P|720P|480P|3D|VIP|RAW|NEW|TOP(?:\s*250)?|CAM|HDR10\+?|HDR|DV|MULTI|VOSTFR|SUB|DUB|IMAX|IMDB|HEVC|H265|H264|X265|X264|NF|AMZN|DSNP|ATVP|HMAX|APPLE|NETFLIX|DISNEY|PRIME|MOVIES?|SERIES|SHOWS|VOD|KIDS|ANIME|DOCS?|DOCUMENTARY|BOXSET|NEW\s*RELEASES|LATEST|POPULAR|TRENDING|CINEMA|ENGLISH|BRITISH|INDIAN|HINDI|ARABIC|FRENCH|SPANISH|GERMAN|ITALIAN|TURKISH)\s*(?:\||:|-\s+|–\s+|—\s+|/\s*)\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LEADING_QUALITY_SPACE = Regex(
+        """^\s*(?:4KDV|4K\s+DV|4K\s+UHD|4K\s+HDR10\+?|4K\s+HDR|4K\s+DOLBY\s+VISION|UHD\s+DV|UHD\s+HDR|FULL\s+HD|4K|8K|UHD|FHD|2160P|1080P|720P|HDR10\+?)\s+""",
         RegexOption.IGNORE_CASE,
     )
     private val LEADING_TWO_LETTER_SPACE = Regex(
@@ -44,12 +48,14 @@ object TitleMatcher {
     )
     /** Dots separating multi-character words/years in scene-style IPTV names ("The.Dark.Knight.2008"), preserving "S.W.A.T.", "Mr.", "H.265". */
     private val WORD_DOT = Regex("""(?<=[\p{L}\p{N}]{2})\.(?=[\p{L}\p{N}]{2})""")
+    private val SINGLE_TAG_TOKEN =
+        """(?:4KDV|4K\s*DV|4K\s*UHD|4K\s*HDR10\+?|4K\s*HDR|4K\s*DOLBY\s*VISION|UHD\s*DV|UHD\s*HDR|FULL\s*HD|4K|8K|UHD|FHD|HD|SD|CAM|HDCAM|TS|4320P|2160P|1080P|720P|480P|HDR10\+?|HDR|DV|DOLBY\s*VISION|DOLBY\s*ATMOS|ATMOS|HEVC|H\.?265|H\.?264|X265|X264|AV1|10BIT|60FPS|50FPS|30FPS|WEB-?DL|WEBRIP|BLU-?RAY|BDRIP|BRRIP|DVDRIP|REMUX|PROPER|REPACK|MULTI(?:\s*AUDIO)?|DUAL(?:\s*AUDIO)?|VOSTFR|SUB(?:BED)?|DUB(?:BED)?|EXTENDED(?:\s*(?:CUT|EDITION))?|DIRECTOR'?S\s*CUT|FINAL\s*CUT|THEATRICAL(?:\s*(?:CUT|EDITION))?|ULTIMATE\s*(?:CUT|EDITION)|SPECIAL\s*EDITION|ANNIVERSARY\s*EDITION|UNRATED|UNCUT|REMASTERED|IMAX|3D|HSBS|HOU|RAW|VIP|NF|AMZN|DSNP|ATVP|HMAX|UK|US|EN|FR|DE|ES|IT|NL|PT|TR|AR|PL|RU|IN|LAT|SUB\s*[A-Z]{2}|DUB\s*[A-Z]{2}|tt\d{6,9})"""
     private val BRACKETED_TAG = Regex(
-        """[\(\[\{]\s*(?:4K|8K|UHD|FHD|HD|SD|CAM|TS|2160P|1080P|720P|480P|HDR10\+?|HDR|DV|DOLBY\s*VISION|DOLBY\s*ATMOS|ATMOS|HEVC|H\.?265|H\.?264|X265|X264|AV1|10BIT|60FPS|50FPS|30FPS|WEB-?DL|WEBRIP|BLU-?RAY|BDRIP|BRRIP|DVDRIP|REMUX|PROPER|REPACK|MULTI(?:\s*AUDIO)?|DUAL(?:\s*AUDIO)?|VOSTFR|SUB(?:BED)?|DUB(?:BED)?|EXTENDED(?:\s*(?:CUT|EDITION))?|DIRECTOR'?S\s*CUT|THEATRICAL(?:\s*CUT)?|UNRATED|UNCUT|REMASTERED|IMAX|3D|HSBS|HOU|RAW|VIP|NF|AMZN|DSNP|ATVP|HMAX|UK|US|EN|FR|DE|ES|IT|NL|PT|TR|AR|PL|RU|IN|LAT|SUB\s*[A-Z]{2}|DUB\s*[A-Z]{2}|tt\d{6,9})\s*[\)\]\}]""",
+        """[\(\[\{]\s*$SINGLE_TAG_TOKEN(?:[\s|/+•·\-]+$SINGLE_TAG_TOKEN)*\s*[\)\]\}]""",
         RegexOption.IGNORE_CASE,
     )
     private val TRAILING_TAG_GROUP = Regex(
-        """(?:^|[\s\|/\-–—•·]+)(?:4K|8K|UHD|FHD|HD|SD|CAM|TS|2160P|1080P|720P|480P|HDR10\+?|HDR|DV|DOLBY\s+VISION|DOLBY\s+ATMOS|ATMOS|HEVC|H\.?265|H\.?264|X265|X264|AV1|10BIT|60FPS|50FPS|30FPS|WEB-?DL|WEBRIP|BLU-?RAY|BDRIP|BRRIP|DVDRIP|REMUX|PROPER|REPACK|MULTI(?:\s+AUDIO)?|DUAL(?:\s+AUDIO)?|VOSTFR|SUBBED|DUBBED|EXTENDED(?:\s+(?:CUT|EDITION))?|DIRECTOR'?S\s+CUT|THEATRICAL(?:\s+CUT)?|UNRATED|UNCUT|REMASTERED|IMAX|3D|HSBS|HOU|RAW|VIP|NF|AMZN|DSNP|ATVP|HMAX|MULTISUB|ENG\s+SUB|EN\s+SUB|SUB\s+EN|EN|UK|US|FR|DE|ES|IT|NL|PT|TR|AR)(?=$|[\s\|/\-–—•·]+)""",
+        """(?:^|[\s\|/\-–—•·]+)(?:4KDV|4K\s+DV|4K\s+UHD|4K\s+HDR10\+?|4K\s+HDR|4K\s+DOLBY\s+VISION|UHD\s+DV|UHD\s+HDR|FULL\s+HD|4K|8K|UHD|FHD|HD|SD|CAM|HDCAM|TS|4320P|2160P|1080P|720P|480P|HDR10\+?|HDR|DV|DOLBY\s+VISION|DOLBY\s+ATMOS|ATMOS|HEVC|H\.?265|H\.?264|X265|X264|AV1|10BIT|60FPS|50FPS|30FPS|WEB-?DL|WEBRIP|BLU-?RAY|BDRIP|BRRIP|DVDRIP|REMUX|PROPER|REPACK|MULTI(?:\s+AUDIO)?|DUAL(?:\s+AUDIO)?|VOSTFR|SUBBED|DUBBED|EXTENDED(?:\s+(?:CUT|EDITION))?|DIRECTOR'?S\s+CUT|FINAL\s+CUT|THEATRICAL(?:\s+(?:CUT|EDITION))?|ULTIMATE\s+(?:CUT|EDITION)|SPECIAL\s+EDITION|ANNIVERSARY\s+EDITION|UNRATED|UNCUT|REMASTERED|IMAX|3D|HSBS|HOU|RAW|VIP|NF|AMZN|DSNP|ATVP|HMAX|MULTISUB|ENG\s+SUB|EN\s+SUB|SUB\s+EN|EN|UK|US|FR|DE|ES|IT|NL|PT|TR|AR)(?=$|[\s\|/\-–—•·]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val TRAILING_SHORT_LANG = Regex("""(?:\s*[\|\-–—/]\s*|\s+)(?:SUB|DUB)\s*$""", RegexOption.IGNORE_CASE)
@@ -84,12 +90,16 @@ object TitleMatcher {
         var s = rawName.trim()
         var year = explicitYear?.takeIf { it in 1900..2099 }
 
-        // 1. Strip repeatable IPTV country / language / quality prefixes (e.g. "UK | ", "|EN|", "[4K] ").
+        // 1. Strip repeatable IPTV country / language / quality prefixes (e.g. "UK | ", "|EN|", "[4K] ", "4KDV ").
         repeat(4) {
             val before = s
             s = LEADING_BAR_TAG.replaceFirst(s, "")
             s = LEADING_TWO_LETTER_SPACE.replaceFirst(s, "")
             s = LEADING_PREFIX.replaceFirst(s, "")
+            val withoutQualitySpace = LEADING_QUALITY_SPACE.replaceFirst(s, "")
+            if (withoutQualitySpace != s && normalizeTitle(withoutQualitySpace).isNotEmpty()) {
+                s = withoutQualitySpace
+            }
             val withoutBracket = LEADING_BRACKET_TAG.replaceFirst(s, "")
             if (withoutBracket.isNotBlank() && withoutBracket != s) {
                 val bracketedYr = BRACKETED_YEAR.find(s.substring(0, s.length - withoutBracket.length))?.groupValues?.getOrNull(1)?.toIntOrNull()

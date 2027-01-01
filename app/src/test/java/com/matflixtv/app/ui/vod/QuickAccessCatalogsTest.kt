@@ -368,4 +368,122 @@ class QuickAccessCatalogsTest {
         )
         assertTrue(resolved.isEmpty())
     }
+
+    @Test
+    fun resolvesAllSixTilesInExactOrderWithLogosAndTop25AndAppleTvMatching() {
+        val provider = stremioProvider()
+        val meta = StremioAccountMeta(
+            providerId = provider.id,
+            email = "billy@matflixstreaming.co.uk",
+            authMethod = StremioAuthMethod.MATFLIX_AUTO,
+            autoLinked = true,
+            addons = listOf(
+                StremioAddonSummary(id = "com.linvo.cinemeta", name = "Cinemeta", types = listOf("movie", "series"), hasCatalog = true),
+                StremioAddonSummary(id = "uk.co.matflix.premium", name = "Matflix Premium", types = listOf("movie", "series"), hasCatalog = true),
+            ),
+        )
+
+        val movieCategories = listOf(
+            cat(100, remoteId = "uk.co.matflix.premium/movie/apple_tv_movies", name = "Apple TV Movies · Matflix Premium", sortOrder = 5) to 30,
+            cat(101, remoteId = "uk.co.matflix.premium/movie/disney_plus_movies", name = "Disney+ Movies · Matflix Premium", sortOrder = 4) to 55,
+            cat(102, remoteId = "uk.co.matflix.premium/movie/netflix_movies", name = "Netflix Movies · Matflix Premium", sortOrder = 3) to 60,
+            cat(103, remoteId = "uk.co.matflix.premium/movie/top_25_movies", name = "Top 25 Movies · Matflix Premium", sortOrder = 2) to 25,
+            cat(104, remoteId = "uk.co.matflix.premium/movie/trending_movies", name = "Trending Movies · Matflix Premium", sortOrder = 1) to 45,
+            cat(105, remoteId = "uk.co.matflix.premium/movie/latest_movies", name = "Latest Movies · Matflix Premium", sortOrder = 0) to 40,
+        )
+
+        val movieTiles = resolveQuickAccessTiles(
+            kind = Kind.MOVIE,
+            providers = listOf(provider),
+            activeProviderId = 1L,
+            categoriesByProvider = mapOf(provider.id to movieCategories),
+            metaByProvider = mapOf(provider.id to meta),
+        )
+
+        assertEquals(
+            listOf(
+                QuickAccessTileType.LATEST,
+                QuickAccessTileType.TRENDING,
+                QuickAccessTileType.TOP_TODAY,
+                QuickAccessTileType.NETFLIX,
+                QuickAccessTileType.DISNEY_PLUS,
+                QuickAccessTileType.APPLE_TV,
+            ),
+            movieTiles.map { it.type },
+        )
+        assertEquals(listOf(105L, 104L, 103L, 102L, 101L, 100L), movieTiles.map { it.category.id })
+
+        // Text-only shortcuts have null logoRes; brand shortcuts carry vector drawable logoRes.
+        assertEquals(null, QuickAccessTileType.LATEST.logoRes)
+        assertEquals(null, QuickAccessTileType.TRENDING.logoRes)
+        assertEquals(null, QuickAccessTileType.TOP_TODAY.logoRes)
+        assertTrue(QuickAccessTileType.NETFLIX.logoRes != null)
+        assertTrue(QuickAccessTileType.DISNEY_PLUS.logoRes != null)
+        assertTrue(QuickAccessTileType.APPLE_TV.logoRes != null)
+
+        val seriesCategories = listOf(
+            cat(201, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/latest_tv_shows", name = "Latest TV Shows · Matflix Premium") to 30,
+            cat(202, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/trending_series", name = "Trending Series · Matflix Premium") to 35,
+            cat(203, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/top_25_series", name = "Top 25 Series · Matflix Premium") to 25,
+            cat(204, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/netflix_series", name = "Netflix Series · Matflix Premium") to 50,
+            cat(205, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/disney_plus_series", name = "Disney+ Series · Matflix Premium") to 40,
+            cat(206, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/apple_tv_plus_series", name = "Apple TV+ Series · Matflix Premium") to 20,
+        )
+
+        val seriesTiles = resolveQuickAccessTiles(
+            kind = Kind.SERIES,
+            providers = listOf(provider),
+            activeProviderId = 1L,
+            categoriesByProvider = mapOf(provider.id to seriesCategories),
+            metaByProvider = mapOf(provider.id to meta),
+        )
+
+        assertEquals(
+            listOf(
+                QuickAccessTileType.LATEST,
+                QuickAccessTileType.TRENDING,
+                QuickAccessTileType.TOP_TODAY,
+                QuickAccessTileType.NETFLIX,
+                QuickAccessTileType.DISNEY_PLUS,
+                QuickAccessTileType.APPLE_TV,
+            ),
+            seriesTiles.map { it.type },
+        )
+        assertEquals(listOf(201L, 202L, 203L, 204L, 205L, 206L), seriesTiles.map { it.category.id })
+    }
+
+    @Test
+    fun neverFallsBackToThirdPartyForTopTodayOrAppleTv() {
+        val provider = stremioProvider()
+        val meta = StremioAccountMeta(
+            providerId = provider.id,
+            email = "billy@matflixstreaming.co.uk",
+            authMethod = StremioAuthMethod.MATFLIX_AUTO,
+            autoLinked = true,
+            addons = listOf(
+                StremioAddonSummary(id = "uk.co.matflix.premium", name = "Matflix Premium", types = listOf("movie"), hasCatalog = true),
+                StremioAddonSummary(id = "org.cyberflix.catalogs", name = "Cyberflix", types = listOf("movie"), hasCatalog = true),
+                StremioAddonSummary(id = "com.aiometadata.addon", name = "AIOMetadata", types = listOf("movie"), hasCatalog = true),
+            ),
+        )
+
+        // Matflix Premium omits Top 25 and Apple TV; third-party add-ons expose both.
+        val categories = listOf(
+            cat(1, remoteId = "uk.co.matflix.premium/movie/latest", name = "Latest · Matflix Premium") to 30,
+            cat(2, remoteId = "uk.co.matflix.premium/movie/netflix", name = "Netflix · Matflix Premium") to 30,
+            cat(3, remoteId = "org.cyberflix.catalogs/movie/top_25_movies", name = "Top 25 Movies · Cyberflix") to 25,
+            cat(4, remoteId = "com.aiometadata.addon/movie/apple_tv_movies", name = "Apple TV+ Movies · AIOMetadata") to 25,
+        )
+
+        val tiles = resolveQuickAccessTiles(
+            kind = Kind.MOVIE,
+            providers = listOf(provider),
+            activeProviderId = 1L,
+            categoriesByProvider = mapOf(provider.id to categories),
+            metaByProvider = mapOf(provider.id to meta),
+        )
+
+        assertEquals(listOf(QuickAccessTileType.LATEST, QuickAccessTileType.NETFLIX), tiles.map { it.type })
+        assertEquals(listOf(1L, 2L), tiles.map { it.category.id })
+    }
 }

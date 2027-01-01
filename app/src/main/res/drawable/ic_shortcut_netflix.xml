@@ -1,0 +1,35 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="118dp"
+    android:height="32dp"
+    android:viewportWidth="118"
+    android:viewportHeight="32">
+    <!-- Bold geometric NETFLIX wordmark with subtle bottom arch on transparent background -->
+    <!-- N -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M4,3 L8.2,3 L14,19.4 L14,3 L18.2,3 L18.2,28.5 L14,28.9 L8.2,12.5 L8.2,29.4 L4,29.8 Z" />
+    <!-- E -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M23,3 L35.2,3 L35.2,7 L27.2,7 L27.2,13.6 L33.6,13.6 L33.6,17.5 L27.2,17.5 L27.2,24.2 L35.2,23.8 L35.2,27.8 L23,28.4 Z" />
+    <!-- T -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M39,3 L53,3 L53,7 L48.1,7 L48.1,27.4 L43.9,27.5 L43.9,7 L39,7 Z" />
+    <!-- F -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M57,3 L69,3 L69,7 L61.2,7 L61.2,13.6 L67.6,13.6 L67.6,17.5 L61.2,17.5 L61.2,27.4 L57,27.4 Z" />
+    <!-- L -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M73,3 L77.2,3 L77.2,23.8 L85,24.2 L85,28.2 L73,27.7 Z" />
+    <!-- I -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M89.2,3 L93.6,3 L93.6,28.8 L89.2,28.5 Z" />
+    <!-- X -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M98,3 L102.7,3 L106,12.2 L109.3,3 L114,3 L108.5,16 L114.2,29.8 L109.4,29.4 L106,20.1 L102.6,29.1 L97.8,28.8 L103.5,16 Z" />
+</vector>

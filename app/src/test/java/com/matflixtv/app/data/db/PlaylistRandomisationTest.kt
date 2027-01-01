@@ -334,4 +334,71 @@ class PlaylistRandomisationTest {
         val preservedTrue = decodeBackup(legacyPartial).settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = true))
         assertTrue(preservedTrue.randomisePlaylistCatalogues)
     }
+
+    @Test
+    fun v141OneTimeMigrationEnablesRandomisationOnUpgradeFrom140AndNeverReEnablesAfterUserDisables() = runTest {
+        // 1. Existing 1.4.0 installations with persisted vod_sort (including AZ, PLAYLIST, ADDED)
+        //    receive randomisePlaylistCatalogues = true once via migrateRandomisePlaylistCataloguesV141().
+        for (legacySort in VodSort.entries) {
+            val upgradeStore = PreferenceDataStoreFactory.create(
+                scope = backgroundScope,
+                produceFile = { File(tmp.root, "v141_upgrade_${legacySort.name.lowercase()}.preferences_pb") },
+            )
+            upgradeStore.edit { p ->
+                p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = legacySort.name
+            }
+            val repo = SettingsRepository(upgradeStore)
+
+            assertTrue(
+                "First migration run on 1.4.0 upgrade (${legacySort.name}) must migrate",
+                repo.migrateRandomisePlaylistCataloguesV141(),
+            )
+            val afterMigration = repo.settings.first()
+            assertTrue(afterMigration.randomisePlaylistCatalogues)
+            assertEquals(
+                VodEffectiveOrder.RANDOM,
+                resolveEffectiveVodOrder(ProviderType.XTREAM, afterMigration.vodSort, afterMigration.randomisePlaylistCatalogues),
+            )
+
+            // Re-running migration on subsequent launches is a strict no-op.
+            assertFalse(SettingsRepository(upgradeStore).migrateRandomisePlaylistCataloguesV141())
+
+            // Disabling randomisation restores alphabetical order and must NEVER be re-enabled by future launches.
+            repo.update { applyRandomisePlaylistCatalogues(it, false) }
+            val disabled = SettingsRepository(upgradeStore).settings.first()
+            assertFalse(disabled.randomisePlaylistCatalogues)
+            assertEquals(VodSort.AZ, disabled.vodSort)
+            assertEquals(
+                VodEffectiveOrder.AZ,
+                resolveEffectiveVodOrder(ProviderType.XTREAM, disabled.vodSort, disabled.randomisePlaylistCatalogues),
+            )
+
+            assertFalse(SettingsRepository(upgradeStore).migrateRandomisePlaylistCataloguesV141())
+            val afterNextLaunch = SettingsRepository(upgradeStore).settings.first()
+            assertFalse(afterNextLaunch.randomisePlaylistCatalogues)
+            assertEquals(VodSort.AZ, afterNextLaunch.vodSort)
+
+            // Explicit manual sort choice after migration is also respected permanently.
+            repo.update { applyManualVodSort(it, VodSort.ADDED) }
+            assertFalse(SettingsRepository(upgradeStore).migrateRandomisePlaylistCataloguesV141())
+            val afterManualSort = SettingsRepository(upgradeStore).settings.first()
+            assertFalse(afterManualSort.randomisePlaylistCatalogues)
+            assertEquals(VodSort.ADDED, afterManualSort.vodSort)
+        }
+
+        // 2. Fresh install: randomisation is enabled by default, migration stamps completion marker,
+        //    and turning randomisation off persists across restarts.
+        val freshStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tmp.root, "v141_fresh.preferences_pb") },
+        )
+        val freshRepo = SettingsRepository(freshStore)
+        assertTrue(freshRepo.settings.first().randomisePlaylistCatalogues)
+        assertTrue(freshRepo.migrateRandomisePlaylistCataloguesV141())
+        assertTrue(freshRepo.settings.first().randomisePlaylistCatalogues)
+        freshRepo.update { applyRandomisePlaylistCatalogues(it, false) }
+        assertFalse(SettingsRepository(freshStore).migrateRandomisePlaylistCataloguesV141())
+        assertFalse(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
+        assertEquals(VodSort.AZ, SettingsRepository(freshStore).settings.first().vodSort)
+    }
 }

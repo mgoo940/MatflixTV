@@ -141,8 +141,9 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
     val firstItem = remember { FocusRequester() }
     val railFocus = remember { FocusRequester() }
     var refocus by remember { mutableStateOf(0) }
-    // Rows load asynchronously, so the first poster grabs focus itself once it exists (per tab / grid).
+    // Rows load asynchronously, so the first poster or shortcut grabs focus itself once it exists (per tab / grid).
     val wantFirst = remember(kind, gridCat?.id) { mutableStateOf(true) }
+    var userNavigated by remember(kind, gridCat?.id) { mutableStateOf(false) }
     // Back from a title or a quick-access catalogue grid: restore the exact row/tile and scroll position (#55).
     var back by remember(kind, gridCat?.id) {
         val savedReopen = vm.reopen?.takeIf { it.kind == kind && it.gridId == gridCat?.id }
@@ -174,6 +175,21 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
             if (runCatching { if (railOpen) railFocus.requestFocus() else if (toMenu && qCats != null) qCats.menuFocus.requestFocus() else firstItem.requestFocus() }.isSuccess) break
         }
         toMenu = false
+    }
+    // Ensure quick-access shortcuts remain visible at the very top with initial focus if they resolve
+    // a frame after entry, while never overriding intentional user navigation or Back restoration.
+    LaunchedEffect(kind, gridCat?.id, quickAccessTiles.isNotEmpty()) {
+        if (gridCat == null && back == null && !userNavigated && !railOpen && query.isEmpty() && quickAccessTiles.isNotEmpty()) {
+            rowsState.scrollToItem(0)
+            for (attempt in 0 until 5) {
+                withFrameNanos { }
+                if (userNavigated || railOpen) break
+                if (runCatching { firstItem.requestFocus() }.isSuccess) {
+                    wantFirst.value = false
+                    break
+                }
+            }
+        }
     }
     // Rows can move while away (Continue watching appears after playing), so the opened row is found by its key.
     LaunchedEffect(back, quickAccessTiles.isNotEmpty()) {
@@ -428,7 +444,24 @@ fun VodHomeScreen(vm: VodViewModel, nav: @Composable () -> Unit, onOpen: (VodIte
                 val gap = if (twoRows) 8.dp else 18.dp
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 val rowSpec = remember(density) { with(density) { rowToTop((ROW_TITLE + 12.dp).toPx()) } }
-                BoxWithConstraints(Modifier.fillMaxSize()) { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowSpec) {
+                BoxWithConstraints(
+                    Modifier
+                        .fillMaxSize()
+                        .onPreviewKeyEvent { e ->
+                            if (e.type == KeyEventType.KeyDown && (
+                                    e.key == Key.DirectionDown ||
+                                        e.key == Key.DirectionUp ||
+                                        e.key == Key.DirectionLeft ||
+                                        e.key == Key.DirectionRight ||
+                                        e.key == Key.DirectionCenter ||
+                                        e.key == Key.Enter
+                                )
+                            ) {
+                                userNavigated = true
+                            }
+                            false
+                        },
+                ) { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides rowSpec) {
                 LazyColumn(Modifier.fillMaxSize(), state = rowsState, contentPadding = androidx.compose.foundation.layout.PaddingValues(
                     bottom = (maxHeight - rowHeight(poster, gap)).coerceAtLeast(0.dp))) {
                     if (quickAccessTiles.isNotEmpty()) item(key = QUICK_ACCESS_ROW_KEY) {
@@ -585,7 +618,7 @@ internal fun VodHomeLayout(
         Box(Modifier.fillMaxWidth().padding(start = 50.dp, top = 10.dp).height(140.dp).testTag("vod_hero_slot")) {
             hero()
         }
-        Box(Modifier.weight(1f).fillMaxWidth().padding(start = 50.dp).testTag("vod_content_area")) {
+        Box(Modifier.weight(1f).fillMaxWidth().padding(start = 50.dp, top = 10.dp).testTag("vod_content_area")) {
             content()
         }
     }
@@ -872,7 +905,10 @@ fun VodDetailScreen(
     val trailerBtnFocus = remember { FocusRequester() }
     var stremioStreamJob by remember(navItem.detailKey) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     androidx.compose.runtime.DisposableEffect(navItem.detailKey) {
-        onDispose { vm.cancelStremioBrowseResolution() }
+        onDispose {
+            vm.cancelStremioBrowseResolution()
+            vm.cancelLocalVariantResolution()
+        }
     }
     LaunchedEffect(navItem.detailKey) {
         withFrameNanos { }
@@ -887,6 +923,9 @@ fun VodDetailScreen(
             null
         }
         val effective = matched?.primary ?: navItem
+        if (matched == null && !vm.isStremioCatalogItem(effective)) {
+            vm.resolveLocalQualityVariants(effective)
+        }
         vm.loadDetail(effective)
         vm.loadTmdb(effective)
         vm.loadExtras(effective)
@@ -907,9 +946,13 @@ fun VodDetailScreen(
         }
     }
     val tmdb = vm.tmdb.collectAsState().value[item.detailKey]
-    // #41 Stremio + unified Choose Source menu; dismissed immediately on source invalidation.
+    // #41 Stremio + unified Choose Source menu & playback quality selector; dismissed on source invalidation.
     var sources by remember { mutableStateOf<SourcePick?>(null) }
-    LaunchedEffect(unifiedVersion) { sources = null }
+    var qualityPick by remember { mutableStateOf<QualityPick?>(null) }
+    LaunchedEffect(unifiedVersion) {
+        sources = null
+        qualityPick = null
+    }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     fun startPlay(
         url: String,
@@ -924,6 +967,48 @@ fun VodDetailScreen(
             stremioStreamJob = null
         }
         onPlay(url, title, episode, startMs, sourceProviderId, sourceItem)
+    }
+    fun playMovieWithQuality(title: String, startMs: Long, providerIdFilter: Long? = null) {
+        val (options, preferredIdx) = vm.movieQualityOptions(item, providerIdFilter = providerIdFilter)
+        if (options.size >= 2) {
+            qualityPick = QualityPick(
+                title = title,
+                episode = "",
+                startMs = startMs,
+                options = options,
+                preferredIndex = preferredIdx,
+                subtitle = title,
+            )
+        } else {
+            val only = options.firstOrNull()
+            if (only != null) {
+                startPlay(only.url, title, "", startMs, only.sourceProviderId, only.sourceItem)
+            } else {
+                item.streamUrl?.let { startPlay(it, title, "", startMs, null, item) }
+            }
+        }
+    }
+    fun playEpisodeWithQuality(ep: Episode, title: String, startMs: Long, providerIdFilter: Long? = null) {
+        val (options, preferredIdx) = vm.episodeQualityOptions(item, ep, providerIdFilter = providerIdFilter)
+        if (options.size >= 2) {
+            qualityPick = QualityPick(
+                title = title,
+                episode = ep.remoteId,
+                startMs = startMs,
+                options = options,
+                preferredIndex = preferredIdx,
+                subtitle = context.getString(R.string.vod_season_episode, ep.season, ep.number),
+            )
+        } else {
+            val only = options.firstOrNull()
+            if (only != null) {
+                startPlay(only.url, title, ep.remoteId, startMs, only.sourceProviderId, only.sourceItem)
+            } else {
+                val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number)
+                val fallbackSrc = epSrc?.iptvChoices?.firstOrNull()?.sourceItem ?: epSrc?.stremioChoice?.sourceItem
+                startPlay(ep.streamUrl, title, ep.remoteId, startMs, fallbackSrc?.providerId, fallbackSrc ?: item)
+            }
+        }
     }
     fun openStremioStreams(
         url: String,
@@ -1053,7 +1138,7 @@ fun VodDetailScreen(
                             val row = rows.find { it.kind == item.kind && it.itemId == effectiveId && it.episode == "" }
                             val at = resumeAt(row)
                             PlayButtons(if (at > 0) stringResource(R.string.vod_btn_resume_from, duration(at)) else stringResource(R.string.vod_btn_play), play,
-                                onFromStart = if (at > 0) ({ item.streamUrl?.let { startPlay(it, shownTitle, "", 0, null, item) } }) else null) { item.streamUrl?.let { startPlay(it, shownTitle, "", at, null, item) } }
+                                onFromStart = if (at > 0) ({ playMovieWithQuality(shownTitle, 0L) }) else null) { playMovieWithQuality(shownTitle, at) }
                             if (hasUnifiedMovieSources || stremio) {
                                 Btn(stringResource(R.string.vod_btn_choose_source), Modifier.testTag("vod_choose_source_btn")) { chooseMovieSource(shownTitle, at) }
                             }
@@ -1127,10 +1212,6 @@ fun VodDetailScreen(
             val activeSourceRow = activeSourceEp?.let { ep -> seriesRows.find { it.episode == ep.remoteId } }
             val canChooseActiveSource = activeSourceEp != null &&
                 (vm.hasUnifiedSourcesForEpisode(item, activeSourceEp) || activeSourceEp.streamUrl.startsWith(com.matflixtv.app.data.source.STREMIO_PLAY))
-            fun defaultEpisodeSourceItem(ep: Episode): VodItem? {
-                val epSrc = episodeSourcesMap[item.detailKey]?.get(ep.season to ep.number) ?: return null
-                return epSrc.iptvChoices.firstOrNull()?.sourceItem ?: epSrc.stremioChoice?.sourceItem
-            }
             LazyColumn(
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 55.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
@@ -1152,12 +1233,10 @@ fun VodDetailScreen(
                                 next.resume -> stringResource(R.string.vod_btn_resume_episode, ne.season, ne.number)
                                 else -> stringResource(R.string.vod_btn_play_episode, ne.season, ne.number)
                             }, play, onFromStart = if (ne != null && next.resume) ({
-                                val src = defaultEpisodeSourceItem(ne)
-                                startPlay(ne.streamUrl, ntitle!!, ne.remoteId, 0, src?.providerId, src ?: item)
+                                playEpisodeWithQuality(ne, ntitle!!, 0L)
                             }) else null) {
                                 if (ne != null) {
-                                    val src = defaultEpisodeSourceItem(ne)
-                                    startPlay(ne.streamUrl, ntitle!!, ne.remoteId, neStart, src?.providerId, src ?: item)
+                                    playEpisodeWithQuality(ne, ntitle!!, neStart)
                                 }
                             }
                             if (canChooseActiveSource && activeSourceEp != null) {
@@ -1208,8 +1287,7 @@ fun VodDetailScreen(
                                 val r = seriesRows.find { it.episode == ep.remoteId }
                                 FocusBox(onClick = {
                                     focusedEpisode = ep
-                                    val src = defaultEpisodeSourceItem(ep)
-                                    startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, resumeAt(r), src?.providerId, src ?: item)
+                                    playEpisodeWithQuality(ep, episodeTitle(ep), resumeAt(r))
                                 },
                                     onFocused = { focusedEpisode = ep },
                                     modifier = Modifier.width(216.dp).testTag("vod_episode_card_${ep.season}_${ep.number}").onLongOk { focusedEpisode = ep; menuFor = ep }) { f ->
@@ -1285,8 +1363,7 @@ fun VodDetailScreen(
                 val items = listOfNotNull<Pair<String, () -> Unit>>(
                     if (r != null && !r.completed && r.positionMs > 0) stringResource(R.string.vod_menu_play_from_start) to {
                         menuFor = null
-                        val src = defaultEpisodeSourceItem(ep)
-                        startPlay(ep.streamUrl, episodeTitle(ep), ep.remoteId, 0, src?.providerId, src ?: item)
+                        playEpisodeWithQuality(ep, episodeTitle(ep), 0L)
                     } else null,
                     if (canChooseEpSource) stringResource(R.string.vod_btn_choose_source) to { menuFor = null; chooseEpisodeSource(ep, episodeTitle(ep), resumeAt(r)) } else null,
                     if (r?.completed == true) stringResource(R.string.vod_menu_mark_unwatched) to { menuFor = null; vm.setWatched(item, false, ep.remoteId) }
@@ -1301,14 +1378,37 @@ fun VodDetailScreen(
                 pick.options.map { opt ->
                     opt.label to {
                         sources = null
-                        if (opt.isStremioBrowser) {
-                            openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem, menuTitle = pick.menuTitle)
-                        } else {
-                            startPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
+                        when {
+                            opt.isStremioBrowser -> openStremioStreams(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem, menuTitle = pick.menuTitle)
+                            opt.opensQualityPicker -> {
+                                if (pick.episode.isEmpty()) {
+                                    playMovieWithQuality(pick.title, pick.startMs, providerIdFilter = opt.sourceProviderId)
+                                } else {
+                                    val targetEp = d?.episodes?.firstOrNull { it.remoteId == pick.episode }
+                                    if (targetEp != null) {
+                                        playEpisodeWithQuality(targetEp, pick.title, pick.startMs, providerIdFilter = opt.sourceProviderId)
+                                    } else {
+                                        startPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
+                                    }
+                                }
+                            }
+                            else -> startPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
                         }
                     }
                 },
             ) { sources = null }
+        }
+        qualityPick?.let { pick ->
+            PlaybackQualityDialog(
+                options = pick.options,
+                preferredIndex = pick.preferredIndex,
+                subtitle = pick.subtitle,
+                onSelect = { opt ->
+                    qualityPick = null
+                    startPlay(opt.url, pick.title, pick.episode, pick.startMs, opt.sourceProviderId, opt.sourceItem)
+                },
+                onDismiss = { qualityPick = null },
+            )
         }
         val stremioError by vm.stremioPlaybackError.collectAsState()
         stremioError?.let { err ->
@@ -1428,6 +1528,15 @@ private class SourcePick(
     val startMs: Long,
     val options: List<VodViewModel.UnifiedPlayOption>,
     val menuTitle: String? = null,
+)
+
+private class QualityPick(
+    val title: String,
+    val episode: String,
+    val startMs: Long,
+    val options: List<com.matflixtv.app.data.search.PlaybackQualityOption>,
+    val preferredIndex: Int,
+    val subtitle: String? = null,
 )
 
 @Composable

@@ -236,11 +236,18 @@ internal fun buildGlobalVodKindDisplay(
     val (localStremio, localIptv) = localSection.items.partition {
         providers[it.providerId]?.type == com.matflixtv.app.data.db.ProviderType.STREMIO
     }
+    val groupedLocal = com.matflixtv.app.data.search.mergeUnifiedVodResults(
+        localItems = localIptv,
+        stremioItems = emptyList(),
+        providers = providers,
+        imdbLookup = imdbLookup,
+    )
     val combinedStremio = combineSeparateStremioItems(localStremio, remoteSection.items)
-    val iptvTotal = maxOf(localIptv.size, localSection.total - localStremio.size)
+    val collapsedDuplicates = (localIptv.size - groupedLocal.section.items.size).coerceAtLeast(0)
+    val iptvTotal = maxOf(groupedLocal.section.items.size, localSection.total - localStremio.size - collapsedDuplicates)
     val stremioTotal = maxOf(combinedStremio.size, remoteSection.total)
     return GlobalVodKindDisplay(
-        primary = Section(localIptv, iptvTotal),
+        primary = Section(groupedLocal.section.items, iptvTotal),
         stremioSeparate = Section(combinedStremio, stremioTotal),
         localLoading = false,
         stremioActive = stremioEligible || stremioMatchesQuery || combinedStremio.isNotEmpty(),
@@ -248,7 +255,7 @@ internal fun buildGlobalVodKindDisplay(
         merged = false,
         showSeparateStremio = stremioEligible || stremioMatchesQuery || combinedStremio.isNotEmpty(),
         query = localState.query,
-    ) to emptyMap()
+    ) to groupedLocal.groupsByKey
 }
 
 internal fun combineSeparateStremioItems(local: List<VodItem>, remote: List<VodItem>): List<VodItem> {
@@ -401,7 +408,6 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.Default) {
             val sig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(input.merge, input.providers.values)
             c.unifiedVodSources.invalidateForConfig(sig)
-            if (!input.merge) c.unifiedVodSources.clear()
             val (display, groups) = buildGlobalVodKindDisplay(
                 localState = input.local,
                 stremioActive = input.stremio.active,
@@ -414,7 +420,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                 imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
             )
             ensureActive()
-            if (input.merge && groups.isNotEmpty()) {
+            if (groups.isNotEmpty()) {
                 c.unifiedVodSources.registerAll(groups, configSignature = sig)
             }
             display
@@ -434,7 +440,6 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.Default) {
             val sig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(input.merge, input.providers.values)
             c.unifiedVodSources.invalidateForConfig(sig)
-            if (!input.merge) c.unifiedVodSources.clear()
             val (display, groups) = buildGlobalVodKindDisplay(
                 localState = input.local,
                 stremioActive = input.stremio.active,
@@ -447,7 +452,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                 imdbLookup = { c.betterPosters.cachedImdbId(it.kind, it.remoteId, it.name, it.year) },
             )
             ensureActive()
-            if (input.merge && groups.isNotEmpty()) {
+            if (groups.isNotEmpty()) {
                 c.unifiedVodSources.registerAll(groups, configSignature = sig)
             }
             display

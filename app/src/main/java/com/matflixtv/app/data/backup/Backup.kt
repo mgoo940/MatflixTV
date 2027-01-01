@@ -165,6 +165,7 @@ data class BSettings(
     val removeVodTitlePrefixes: Boolean = DEFAULTS.removeVodTitlePrefixes,
     val mergeIptvStremioSearch: Boolean = DEFAULTS.mergeIptvStremioSearch,
     val randomisePlaylistCatalogues: Boolean = DEFAULTS.randomisePlaylistCatalogues,
+    val preferredPlaybackQuality: String = DEFAULTS.preferredPlaybackQuality.name,
     val vodTrending: Boolean = DEFAULTS.vodTrending,
     val vodAutoLibrary: Boolean = DEFAULTS.vodAutoLibrary,
     val vodAutoLibraryAll: Boolean = DEFAULTS.vodAutoLibraryAll,
@@ -493,6 +494,12 @@ data class BSettings(
                 has("vodSort") -> false
                 else -> current.randomisePlaylistCatalogues
             },
+            preferredPlaybackQuality = if (has("preferredPlaybackQuality")) {
+                com.matflixtv.app.data.settings.PreferredPlaybackQuality.entries.find { it.name == preferredPlaybackQuality }
+                    ?: d.preferredPlaybackQuality
+            } else {
+                current.preferredPlaybackQuality
+            },
             vodTrending = pick("vodTrending", vodTrending, current.vodTrending),
             vodAutoLibrary = pick("vodAutoLibrary", vodAutoLibrary, current.vodAutoLibrary),
             vodAutoLibraryAll = pick("vodAutoLibraryAll", vodAutoLibraryAll, current.vodAutoLibraryAll),
@@ -539,7 +546,7 @@ data class BSettings(
             removeNameSymbols = s.removeNameSymbols, capitaliseNames = s.capitaliseNames, mergeChannels = s.mergeChannels, mergeAcross = s.mergeAcross, mergeBy = s.mergeBy.name,
             recordingOn = s.recordingOn, recordButtons = s.recordButtons, recordTo = s.recordTo.name, shiftTo = s.shiftTo.name, startEarlyMin = s.startEarlyMin, endLateMin = s.endLateMin,
             keepAwake = s.keepAwake, smbServer = s.smbServer, smbShare = s.smbShare, smbFolder = s.smbFolder, smbUser = s.smbUser, playlistUpdateHours = s.playlistUpdateHours, serverUpdateHours = s.serverUpdateHours, mediaServerUpdateOnStart = s.mediaServerUpdateOnStart,
-            sportsTab = s.sportsTab, vodTabs = s.vodTabs, vodAllOneList = s.vodAllOneList, vodRecentlyAdded = s.vodRecentlyAdded, removeVodTitlePrefixes = s.removeVodTitlePrefixes, mergeIptvStremioSearch = s.mergeIptvStremioSearch, randomisePlaylistCatalogues = s.randomisePlaylistCatalogues, vodTrending = s.vodTrending, vodAutoLibrary = s.vodAutoLibrary, vodAutoLibraryAll = s.vodAutoLibraryAll, spoilerFree = s.spoilerFree, okFullScreen = s.okFullScreen, sportsReminders = s.sportsReminders, matchFrameRate = s.matchFrameRate, skipForwardS = s.skipForwardS, skipBackS = s.skipBackS, mediaKeysSkip = s.mediaKeysSkip, homeLive = s.homeLive, homeVod = s.homeVod, nameGuideAuto = s.nameGuideAuto, sports = s.sports.toList(), sportsSport = s.sportsSport, sportsLeagues = s.sportsLeagues.toList(),
+            sportsTab = s.sportsTab, vodTabs = s.vodTabs, vodAllOneList = s.vodAllOneList, vodRecentlyAdded = s.vodRecentlyAdded, removeVodTitlePrefixes = s.removeVodTitlePrefixes, mergeIptvStremioSearch = s.mergeIptvStremioSearch, randomisePlaylistCatalogues = s.randomisePlaylistCatalogues, preferredPlaybackQuality = s.preferredPlaybackQuality.name, vodTrending = s.vodTrending, vodAutoLibrary = s.vodAutoLibrary, vodAutoLibraryAll = s.vodAutoLibraryAll, spoilerFree = s.spoilerFree, okFullScreen = s.okFullScreen, sportsReminders = s.sportsReminders, matchFrameRate = s.matchFrameRate, skipForwardS = s.skipForwardS, skipBackS = s.skipBackS, mediaKeysSkip = s.mediaKeysSkip, homeLive = s.homeLive, homeVod = s.homeVod, nameGuideAuto = s.nameGuideAuto, sports = s.sports.toList(), sportsSport = s.sportsSport, sportsLeagues = s.sportsLeagues.toList(),
             sportsTeams = s.sportsTeams.toList(), sportsPreviewFade = s.sportsPreviewFade, sportsTeamResults = s.sportsTeamResults, sportsFocusPreview = s.sportsFocusPreview,
             lastChannelOnStartMode = s.lastChannelOnStart.name, posterSource = s.posterSource.name,
             liveRewindSource = s.liveRewindSource.name,

@@ -768,4 +768,13 @@
     <string name="pl_stremio_auto_failed_notice">We couldn\'t automatically link your Stremio account. You can connect manually or skip this step for now.</string>
     <string name="stremio_auto_reconnect_setting">Automatically Reconnect Stremio</string>
     <string name="stremio_auto_reconnect_setting_expl">Automatically reconnect your associated Matflix TV Stremio account if its session expires.</string>
+
+    <!-- Preferred playback quality -->
+    <string name="set_b_vod_preferred_quality">Preferred playback quality</string>
+    <string name="set_b_vod_preferred_quality_expl">Default quality highlighted when multiple playlist versions are available</string>
+    <string name="set_b_vod_quality_fhd">Full HD</string>
+    <string name="set_b_vod_quality_4k">4K UHD</string>
+    <string name="set_b_vod_quality_4k_dv">4K Dolby Vision</string>
+    <string name="set_b_vod_quality_hd">HD</string>
+    <string name="set_b_vod_quality_highest">Highest available quality</string>
 </resources>

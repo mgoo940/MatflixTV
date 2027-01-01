@@ -119,7 +119,10 @@ data class UnifiedVodGroup(
         val activeDirect = iptvSources.filter { it.item.providerId in validProviderIds }
         val activeStremio = stremioSources.filter { it.item.providerId in validStremioProviderIds }
         if (activeDirect.isEmpty() && activeStremio.isEmpty()) return null
-        val newPrimary = activeDirect.firstOrNull()?.item ?: activeStremio.first().item
+        val newPrimary = activeDirect.firstOrNull { it.item.detailKey == primary.detailKey }?.item
+            ?: activeDirect.firstOrNull()?.item
+            ?: activeStremio.firstOrNull { it.item.detailKey == primary.detailKey }?.item
+            ?: activeStremio.first().item
         return UnifiedVodGroup(
             primary = newPrimary,
             iptvSources = activeDirect,
@@ -316,31 +319,14 @@ class UnifiedVodSourceRegistry(private val maxEntries: Int = MAX_ENTRIES) {
     }
 }
 
-private val QUALITY_8K = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(8K|4320p)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val QUALITY_4K = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(4K|UHD|2160p)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val QUALITY_FHD = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(FHD|1080p)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val QUALITY_HD = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(HD|720p)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val QUALITY_SD = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(SD|480p)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val QUALITY_CAM = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(CAM|HDCAM|TS)(?=$|[\s\]\)\|\-–—/_.:•·])""")
-private val TAG_HDR_DV = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(DV|DOLBY\s+VISION|HDR10\+?|HDR)(?=$|[\s\]\)\|\-–—/_.:•·])""")
 private val TAG_SPECIAL = Regex("""(?i)(?:^|[\s\[\(\|\-–—/_.:•·])(IMAX|3D|HEVC|REMUX)(?=$|[\s\]\)\|\-–—/_.:•·])""")
 private val LEADING_ARTICLE_RX = Regex("""^(?:the|a|an)\s+""")
 
 /** Extracts a concise human-readable quality/format variant label from a title without mutating it. */
 fun extractVodVariantLabel(rawName: String): String? {
+    val tier = classifyVodQuality(rawName)
     val parts = mutableListOf<String>()
-    when {
-        QUALITY_8K.containsMatchIn(rawName) -> parts += "8K"
-        QUALITY_4K.containsMatchIn(rawName) -> parts += "4K"
-        QUALITY_FHD.containsMatchIn(rawName) -> parts += "FHD"
-        QUALITY_HD.containsMatchIn(rawName) -> parts += "HD"
-        QUALITY_SD.containsMatchIn(rawName) -> parts += "SD"
-        QUALITY_CAM.containsMatchIn(rawName) -> parts += "CAM"
-    }
-    TAG_HDR_DV.find(rawName)?.groupValues?.getOrNull(1)?.uppercase()?.let { tag ->
-        val norm = if (tag.startsWith("DOLBY")) "DV" else tag
-        if (norm !in parts) parts += norm
-    }
+    tier.variantShortLabel?.let { parts += it }
     TAG_SPECIAL.find(rawName)?.groupValues?.getOrNull(1)?.uppercase()?.let { tag ->
         if (tag !in parts) parts += tag
     }
@@ -349,17 +335,8 @@ fun extractVodVariantLabel(rawName: String): String? {
 
 /** Numeric quality preference rank used to order variants (highest first) while keeping stable tie-breaking. */
 fun vodQualityRank(rawName: String): Int {
-    val base = when {
-        QUALITY_8K.containsMatchIn(rawName) -> 60
-        QUALITY_4K.containsMatchIn(rawName) -> 50
-        QUALITY_FHD.containsMatchIn(rawName) -> 40
-        QUALITY_HD.containsMatchIn(rawName) -> 30
-        QUALITY_SD.containsMatchIn(rawName) -> 20
-        QUALITY_CAM.containsMatchIn(rawName) -> 10
-        else -> 25
-    }
-    val bonus = (if (TAG_HDR_DV.containsMatchIn(rawName)) 3 else 0) +
-        (if (TAG_SPECIAL.containsMatchIn(rawName)) 1 else 0)
+    val base = classifyVodQuality(rawName).rank
+    val bonus = if (TAG_SPECIAL.containsMatchIn(rawName)) 1 else 0
     return base + bonus
 }
 
@@ -369,6 +346,7 @@ internal data class VodMatchKey(
     val parsed: ParsedTitle,
     val imdbId: String?,
     val year: Int?,
+    val editionTag: String? = null,
 ) {
     val normalizedTitle: String get() = parsed.normalizedTitle
     val withoutArticle: String get() = LEADING_ARTICLE_RX.replaceFirst(parsed.normalizedTitle, "").trim()
@@ -386,6 +364,7 @@ internal fun buildVodMatchKey(
         parsed = parsed,
         imdbId = imdb?.lowercase(),
         year = parsed.year ?: item.year?.takeIf { it in 1900..2099 },
+        editionTag = extractEditionTag(item.name),
     )
 }
 
@@ -394,8 +373,10 @@ internal fun buildVodMatchKey(
  *
  * Rules:
  * 1. Movies and series never match.
- * 2. When both items have IMDb IDs, they match if and only if those IMDb IDs are identical.
- * 3. Otherwise titles must match after conservative normalisation (`TitleMatcher.parse`):
+ * 2. Distinct editions (e.g. Director's Cut, Extended, IMAX, 3D, Unrated) never merge with each other
+ *    or with standard editions.
+ * 3. When both items have IMDb IDs, they match if and only if those IMDb IDs are identical.
+ * 4. Otherwise titles must match after conservative normalisation (`TitleMatcher.parse`):
  *    - When both have release years, years must match exactly (prevents merging remakes such as Dune 1984 vs 2021).
  *    - When either item lacks a year, merging is refused if the combined result pool contains multiple distinct
  *      release years for the same normalised title (or if the title is too short/ambiguous).
@@ -406,6 +387,7 @@ internal fun isConfidentVodMatch(
     ambiguousYearlessTitles: Set<String> = emptySet(),
 ): Boolean {
     if (a.kind != b.kind) return false
+    if (a.editionTag != b.editionTag) return false
     if (a.imdbId != null && b.imdbId != null) {
         return a.imdbId == b.imdbId
     }

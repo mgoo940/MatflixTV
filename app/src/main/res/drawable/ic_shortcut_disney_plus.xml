@@ -1,0 +1,71 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="124dp"
+    android:height="40dp"
+    android:viewportWidth="124"
+    android:viewportHeight="40">
+    <!-- Overhead sweeping Disney+ arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:pathData="M24,14.5 C46,1.5 84,1.5 108,14.8" />
+    <!-- Stylized Disney lettering -->
+    <!-- D -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M13.5,16.5 L13.5,31.5 M9.5,17.2 C19.5,14.2 26.8,18.2 26.8,24.2 C26.8,29.8 20.5,32.5 10.8,31.5" />
+    <!-- i -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M31.6,15.5 a1.7,1.7 0 1,0 0,3.4 a1.7,1.7 0 1,0 0,-3.4 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.7"
+        android:strokeLineCap="round"
+        android:pathData="M31.6,21.5 L31.6,31.5" />
+    <!-- s -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M46.5,22.4 C45.2,20.8 42.2,20.6 40.2,21.6 C38.5,22.5 38.4,24.8 40.5,25.7 L44.4,26.8 C46.8,27.6 46.8,30.4 44.6,31.3 C42.4,32.2 39.2,31.8 37.8,30.3" />
+    <!-- n -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M52.5,31.5 L52.5,21.5 M52.5,24.6 C53.8,21.4 58.6,20.6 60.8,22.2 C62.2,23.2 62.6,24.9 62.6,26.8 L62.6,31.5" />
+    <!-- e -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M68.6,26.4 L78.6,26.4 C78.6,22.6 76.2,21.1 73.5,21.1 C70.2,21.1 68.1,23.6 68.1,26.5 C68.1,29.8 70.6,31.8 74.2,31.8 C76.1,31.8 77.6,31.2 78.6,30.2" />
+    <!-- y -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M83.8,21.5 L88.4,31.2 M93.6,21.5 L87.0,35.6 C86.2,37.2 84.8,37.8 83.2,37.5" />
+    <!-- + symbol -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M108.5,18.2 L108.5,31.2 M102.0,24.7 L115.0,24.7" />
+</vector>

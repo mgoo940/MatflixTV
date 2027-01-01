@@ -78,8 +78,10 @@
     <!-- Movies and series -->
     <string name="vod_quick_latest">Latest</string>
     <string name="vod_quick_trending">Trending</string>
+    <string name="vod_quick_top_today">Top Today</string>
     <string name="vod_quick_netflix">Netflix</string>
     <string name="vod_quick_disney_plus">Disney+</string>
+    <string name="vod_quick_apple_tv">Apple TV</string>
     <string name="vod_continue_watching">Continue Watching</string>
     <string name="vod_menu_remove_continue_watching">Remove from Continue Watching</string>
     <string name="vod_removed_continue_watching">Removed from Continue Watching</string>
@@ -98,12 +100,16 @@
     <string name="vod_btn_choose_source_episode">Choose Source (S%1$d · E%2$d)</string>
     <string name="vod_choose_source_episode_title">Choose Source · S%1$d E%2$d</string>
     <string name="vod_source_matflixtv">MatflixTV</string>
+    <string name="vod_source_matflixtv_browse">Matflix TV ›</string>
     <string name="vod_source_matflixtv_variant">MatflixTV · %1$s</string>
     <string name="vod_source_variant">%1$s · %2$s</string>
     <string name="vod_source_stremio">Stremio</string>
     <string name="vod_source_stremio_browse">Stremio ›</string>
     <string name="vod_source_stremio_stream">Stremio · %1$s</string>
     <string name="vod_source_loading">Loading sources…</string>
+    <string name="vod_quality_dialog_title">Select playback quality</string>
+    <string name="vod_quality_preferred_badge">Preferred</string>
+    <string name="vod_quality_cancel">Cancel</string>
     <string name="vod_btn_watch_trailer">"▶  Watch Trailer"</string>
     <string name="vod_trailer_no_app">No compatible app found to play this trailer.</string>
     <string name="vod_trailer_loading">Loading trailer…</string>

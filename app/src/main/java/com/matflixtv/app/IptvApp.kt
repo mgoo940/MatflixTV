@@ -94,6 +94,9 @@ class IptvApp : Application(), coil.ImageLoaderFactory {
             runCatching { container.settings.migratePosterSourceDefaultV132() }
                 .onFailure { android.util.Log.w("MatflixApp", "Poster source migration failed", it) }
 
+            runCatching { container.settings.migrateRandomisePlaylistCataloguesV141() }
+                .onFailure { android.util.Log.w("MatflixApp", "Playlist catalogue randomisation migration failed", it) }
+
             // 2. Seal any legacy plaintext playlist rows.
             container.updateStartupState(
                 com.matflixtv.app.ui.StartupMaintenanceState(

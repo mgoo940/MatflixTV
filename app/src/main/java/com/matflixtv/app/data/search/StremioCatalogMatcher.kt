@@ -175,8 +175,9 @@ fun matchStremioTitleToLocalCandidates(
         years.size > 1 && (years.max() - years.min()) > 1
     }.keys
 
-    // Tier 1: Verified local IMDb ID or TMDB ID match.
+    // Tier 1: Verified local IMDb ID or TMDB ID match (preserving distinct editions).
     val tier1 = parsedCandidates.filter { c ->
+        if (stremioKey.editionTag != c.key.editionTag) return@filter false
         val imdbMatch = stremioKey.imdbId != null && c.key.imdbId != null && stremioKey.imdbId == c.key.imdbId
         val imdbConflict = stremioKey.imdbId != null && c.key.imdbId != null && stremioKey.imdbId != c.key.imdbId
         val tmdbMatch = !imdbConflict && stremioTmdbId != null && c.tmdbId != null && stremioTmdbId == c.tmdbId
@@ -189,6 +190,7 @@ fun matchStremioTitleToLocalCandidates(
         tier1
     } else {
         parsedCandidates.filter { c ->
+            if (stremioKey.editionTag != c.key.editionTag) return@filter false
             // If both sides have verified differing IMDb/TMDB IDs, never match.
             if (stremioKey.imdbId != null && c.key.imdbId != null && stremioKey.imdbId != c.key.imdbId) return@filter false
             if (stremioTmdbId != null && c.tmdbId != null && stremioTmdbId != c.tmdbId) return@filter false
@@ -214,6 +216,7 @@ fun matchStremioTitleToLocalCandidates(
         tier2
     } else if (stremioAlt.length >= 4 && stremioAlt !in ambiguousYearlessAlts) {
         val altHits = parsedCandidates.filter { c ->
+            if (stremioKey.editionTag != c.key.editionTag) return@filter false
             if (stremioKey.imdbId != null && c.key.imdbId != null && stremioKey.imdbId != c.key.imdbId) return@filter false
             if (stremioTmdbId != null && c.tmdbId != null && stremioTmdbId != c.tmdbId) return@filter false
             if (c.altTitle != stremioAlt) return@filter false

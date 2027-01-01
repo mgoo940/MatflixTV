@@ -605,6 +605,15 @@ private fun VodGroupRows(
         vm.update { it.copy(vodAutoLibrary = on) }; vm.startAutoLibrary(s.copy(vodAutoLibrary = on)) }
     if (s.vodAutoLibrary) SwitchRow(stringResource(R.string.set_b_auto_library_all), stringResource(R.string.set_b_auto_library_all_expl), s.vodAutoLibraryAll) { on -> vm.update { it.copy(vodAutoLibraryAll = on) } }
     SettingsHeading(R.string.set_h_vod_playing)
+    ChoiceRow(
+        stringResource(R.string.set_b_vod_preferred_quality),
+        stringResource(R.string.set_b_vod_preferred_quality_expl),
+        com.matflixtv.app.data.settings.PreferredPlaybackQuality.entries,
+        s.preferredPlaybackQuality,
+        { stringResource(it.labelRes) },
+        Modifier.testTag("vodPreferredPlaybackQualityChoice"),
+        default = AppSettings().preferredPlaybackQuality,
+    ) { q -> vm.update { it.copy(preferredPlaybackQuality = q) } }
     SwitchRow(stringResource(R.string.set_b_autoplay_next), stringResource(R.string.set_b_autoplay_next_expl), s.autoplayNext) { on -> vm.update { it.copy(autoplayNext = on) } }
     ChoiceRow(
         stringResource(R.string.set_b_next_episode_timing),
