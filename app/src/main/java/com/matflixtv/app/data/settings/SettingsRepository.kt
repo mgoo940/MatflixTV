@@ -292,6 +292,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
 
     private fun Preferences.toSettings(): AppSettings {
         val d = AppSettings()
+        val storedVodSort = VodSort.entries.find { it.name == this[vodSort] }
         return AppSettings(
             theme = themeIdOf(this[theme]),
             themeColour = ThemeColour.entries.find { it.name == this[themeColour] } ?: d.themeColour,
@@ -331,7 +332,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
             homeHidden = this[homeHidden]?.split(',')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
             homeOrder = this[homeOrder]?.split(',')?.filter { it.isNotEmpty() }.orEmpty(),
             seenThemes = this[seenThemes].orEmpty(),
-            sportsTab = this[sportsTab] ?: d.sportsTab, vodTabs = this[vodTabs] ?: d.vodTabs, vodAllOneList = this[vodAllOneList] ?: d.vodAllOneList, playlistOrder = this[playlistOrder] ?: d.playlistOrder, vodRecentlyAdded = this[vodRecentlyAdded] ?: d.vodRecentlyAdded, removeVodTitlePrefixes = this[removeVodTitlePrefixes] ?: d.removeVodTitlePrefixes, mergeIptvStremioSearch = this[mergeIptvStremioSearch] ?: d.mergeIptvStremioSearch, randomisePlaylistCatalogues = this[randomisePlaylistCatalogues] ?: d.randomisePlaylistCatalogues, vodTrending = this[vodTrending] ?: d.vodTrending, vodAutoLibrary = this[vodAutoLibrary] ?: d.vodAutoLibrary, vodAutoLibraryAll = this[vodAutoLibraryAll] ?: d.vodAutoLibraryAll, spoilerFree = this[spoilerFree] ?: d.spoilerFree, sportsReminders = this[sportsReminders] ?: d.sportsReminders, matchFrameRate = this[matchFrameRate] ?: d.matchFrameRate, homeLive = this[homeLive] ?: d.homeLive, homeVod = this[homeVod] ?: d.homeVod, nameGuideAuto = this[nameGuideAuto] ?: d.nameGuideAuto, nameGuideChannels = this[nameGuideChannels] ?: d.nameGuideChannels, sports = this[sports]?.let { it + (d.sports - (this[sportsKnown] ?: SPORTS_0_7)) } ?: d.sports, sportsSport = this[sportsSport] ?: d.sportsSport,
+            sportsTab = this[sportsTab] ?: d.sportsTab, vodTabs = this[vodTabs] ?: d.vodTabs, vodAllOneList = this[vodAllOneList] ?: d.vodAllOneList, playlistOrder = this[playlistOrder] ?: d.playlistOrder, vodRecentlyAdded = this[vodRecentlyAdded] ?: d.vodRecentlyAdded, removeVodTitlePrefixes = this[removeVodTitlePrefixes] ?: d.removeVodTitlePrefixes, mergeIptvStremioSearch = this[mergeIptvStremioSearch] ?: d.mergeIptvStremioSearch, randomisePlaylistCatalogues = this[randomisePlaylistCatalogues] ?: (storedVodSort == null), vodTrending = this[vodTrending] ?: d.vodTrending, vodAutoLibrary = this[vodAutoLibrary] ?: d.vodAutoLibrary, vodAutoLibraryAll = this[vodAutoLibraryAll] ?: d.vodAutoLibraryAll, spoilerFree = this[spoilerFree] ?: d.spoilerFree, sportsReminders = this[sportsReminders] ?: d.sportsReminders, matchFrameRate = this[matchFrameRate] ?: d.matchFrameRate, homeLive = this[homeLive] ?: d.homeLive, homeVod = this[homeVod] ?: d.homeVod, nameGuideAuto = this[nameGuideAuto] ?: d.nameGuideAuto, nameGuideChannels = this[nameGuideChannels] ?: d.nameGuideChannels, sports = this[sports]?.let { it + (d.sports - (this[sportsKnown] ?: SPORTS_0_7)) } ?: d.sports, sportsSport = this[sportsSport] ?: d.sportsSport,
             sportsLeagues = this[sportsLeagues] ?: d.sportsLeagues, sportsTeams = this[sportsTeams] ?: d.sportsTeams,
             sportsPreviewFade = this[sportsPreviewFade] ?: d.sportsPreviewFade, sportsTeamResults = this[sportsTeamResults] ?: d.sportsTeamResults,
             sportsFocusPreview = this[sportsFocusPreview] ?: d.sportsFocusPreview,
@@ -354,7 +355,7 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
                     stored
                 }
             } ?: d.posterSource,
-            vodSort = VodSort.entries.find { it.name == this[vodSort] } ?: d.vodSort,
+            vodSort = storedVodSort ?: d.vodSort,
             parentalOn = this[parentalOn] ?: d.parentalOn,
             parentalPin = this[parentalPin], parentalWord = this[parentalWord],
             ageLimit = com.matflixtv.app.data.parental.AgeLimit.entries.find { it.name == this[ageLimit] } ?: d.ageLimit,

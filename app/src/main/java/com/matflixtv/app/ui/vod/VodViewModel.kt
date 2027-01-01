@@ -212,6 +212,34 @@ internal fun formatUnifiedDirectOptionLabel(
     return formatVariant(base, suffix)
 }
 
+/**
+ * Revalidates a resolved local (non-Stremio) playback target immediately before starting playback
+ * so a deleted title, disabled/removed provider, or newly hidden/locked category cannot be played
+ * from a stale browse or unified match.
+ */
+internal suspend fun isLocalPlaybackTargetStillValid(
+    db: com.matflixtv.app.data.db.AppDatabase,
+    targetItem: VodItem,
+    activeProviderId: Long?,
+): Boolean {
+    val prov = db.providerDao().get(targetItem.providerId) ?: return false
+    if (prov.type == ProviderType.STREMIO) return false
+    if (!prov.enabled && prov.id != activeProviderId) return false
+    if (!prov.loads(targetItem.kind)) return false
+    val exists = when (targetItem.kind) {
+        Kind.MOVIE -> db.movieDao().byIds(listOf(targetItem.id)).isNotEmpty()
+        Kind.SERIES -> db.seriesDao().byIds(listOf(targetItem.id)).isNotEmpty()
+        Kind.LIVE -> true
+    }
+    if (!exists) return false
+    val catId = targetItem.categoryId
+    if (catId != null) {
+        val cat = db.categoryDao().get(catId)
+        if (cat != null && (cat.hidden || cat.locked)) return false
+    }
+    return true
+}
+
 /** Classified Stremio stream resolution / playback failure shown to the user with actionable recovery options. */
 data class StremioPlaybackError(
     val reason: com.matflixtv.app.data.source.StremioStreamFailureReason,
@@ -525,14 +553,15 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     /**
-     * Locally resolved quick-access Stremio catalogue tiles (Latest, Trending, Netflix, Disney+)
+     * Locally resolved quick-access Matflix Premium catalogue tiles (Latest, Trending, Netflix, Disney+)
      * for the current tab ([kind]). Uses only synced Room categories/counts and cached Stremio
      * metadata — zero extra network calls.
      */
     val quickAccessTiles: StateFlow<List<QuickAccessTile>> = combine(
         combine(kind, providersById, c.providerRepository.activeProviderId) { k, provs, activeId -> Triple(k, provs, activeId) },
         combine(otherPlaylists, categories, c.stremioSession.metaByProvider) { others, cats, meta -> Triple(others, cats, meta) },
-    ) { (k, provs, activeId), (others, cats, meta) ->
+        c.settings.settings.map { it.parentalOn }.distinctUntilChanged(),
+    ) { (k, provs, activeId), (others, cats, meta), parental ->
         val catsByProvider = HashMap<Long, List<Pair<CategoryEntity, Int>>>()
         others.forEach { o ->
             if (o.provider.type == ProviderType.STREMIO) {
@@ -551,6 +580,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             activeProviderId = activeId,
             categoriesByProvider = catsByProvider,
             metaByProvider = meta,
+            parentalOn = parental,
         )
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -559,13 +589,20 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, com.matflixtv.app.data.settings.AppSettings().mergeIptvStremioSearch)
 
-    /** Increments/changes whenever unified source availability is invalidated by settings or provider changes. */
+    private val parentalPolicySignature: StateFlow<String> = c.settings.settings
+        .map { "${it.parentalOn}|${it.parentalPin != null}|${it.lockUnrated}|${it.ageLimit.name}" }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "false|false|false|A12")
+
+    /** Increments/changes whenever unified source availability is invalidated by settings, parental, or provider changes. */
     val unifiedSourceVersion: StateFlow<Long> = combine(
         c.unifiedVodSources.generation,
         mergeSearch,
         providersById,
-    ) { gen, merge, providers ->
-        gen * 31L + com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers.values).hashCode()
+        parentalPolicySignature,
+    ) { gen, merge, providers, parentalSig ->
+        (gen * 31L + com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers.values).hashCode()) * 31L +
+            parentalSig.hashCode()
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, 0L)
 
     /**
@@ -784,12 +821,18 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     private val stremioBrowseCache = com.matflixtv.app.data.search.StremioBrowseMatchCache(maxEntries = 128)
     private val stremioBrowseGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var stremioBrowseJob: kotlinx.coroutines.Job? = null
+    @Volatile private var stremioBrowseKind: Kind? = null
 
-    /** Cancels any in-flight on-demand Stremio-to-playlist resolution when leaving a detail page. */
-    fun cancelStremioBrowseResolution() {
+    /**
+     * Cancels any in-flight on-demand Stremio-to-playlist resolution when leaving a detail page,
+     * disabling unified matching, or invalidating the affected VOD [kindFilter].
+     */
+    fun cancelStremioBrowseResolution(kindFilter: Kind? = null) {
+        if (kindFilter != null && stremioBrowseKind != kindFilter) return
         stremioBrowseGen.incrementAndGet()
         stremioBrowseJob?.cancel()
         stremioBrowseJob = null
+        stremioBrowseKind = null
     }
 
     /** Returns true when [item] belongs to a Stremio catalogue/provider. */
@@ -798,22 +841,30 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /**
      * Returns the matched Matflix TV / local playlist primary item for an opened Stremio catalogue item
-     * when unified matching is enabled and a reliable match was found, or [item] itself otherwise.
+     * when unified matching is enabled and the resolved match is still backed by active providers,
+     * or [item] itself otherwise.
      */
-    fun resolvedBrowseItem(item: VodItem): VodItem =
-        if (mergeSearch.value) resolvedBrowseGroups.value[item.detailKey]?.primary ?: item else item
+    fun resolvedBrowseItem(item: VodItem): VodItem {
+        if (!mergeSearch.value) return item
+        val group = resolvedBrowseGroups.value[item.detailKey] ?: return item
+        val sets = activeProviderIdSets(item.kind) ?: return group.primary
+        val active = group.filterActive(sets.first, sets.second)
+        return if (active != null && active.hasIptv && item.providerId in sets.second) active.primary else item
+    }
 
     /**
      * On-demand single-title cross-reference for a Stremio catalogue item opened by the user.
      *
-     * Runs strictly for [item], cancels superseded requests, prevents late results from updating a
-     * different title, respects disabled providers, hidden/locked/parental-locked categories, and
-     * `mergeIptvStremioSearch`, and performs zero external metadata network calls.
+     * Runs strictly for [item], cancels superseded requests, uses targeted per-kind VOD revisions
+     * (unaffected by live channel or EPG updates), revalidates generation, merge setting, provider
+     * availability, category visibility, and parental restrictions immediately before publishing,
+     * keeps resolved records bounded, and performs zero external metadata network calls.
      */
     suspend fun resolveStremioBrowseItem(item: VodItem): com.matflixtv.app.data.search.UnifiedVodGroup? {
         val myGen = stremioBrowseGen.incrementAndGet()
         stremioBrowseJob?.cancel()
         stremioBrowseJob = null
+        stremioBrowseKind = item.kind
 
         val providers = providersById.value
         if (!mergeSearch.value || !com.matflixtv.app.data.search.isStremioVodItem(item, providers)) {
@@ -823,32 +874,87 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             return null
         }
 
-        // Reuse an already-registered unified group if available (e.g. opened from unified search).
-        unifiedGroupFor(item)?.takeIf { it.hasIptv }?.let { existing ->
-            if (stremioBrowseGen.get() == myGen) {
-                resolvedBrowseGroups.update { it + (item.detailKey to existing) }
+        val sigBase = com.matflixtv.app.data.search.unifiedSearchConfigSignature(true, providers.values)
+        val startVodRev = c.search.vodRevision(item.kind)
+        val startParentalSig = parentalPolicySignature.value
+        val parentalActive = parentalOn.value
+        val cacheSig = "$sigBase|rev=$startVodRev|p=$startParentalSig"
+
+        fun isRequestStillValid(): Boolean =
+            com.matflixtv.app.data.search.StremioBrowseValidationContext(
+                expectedGen = myGen,
+                currentGen = stremioBrowseGen.get(),
+                mergeEnabled = mergeSearch.value,
+                expectedConfigSig = sigBase,
+                currentConfigSig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(
+                    mergeSearch.value,
+                    providersById.value.values,
+                ),
+                expectedVodRev = startVodRev,
+                currentVodRev = c.search.vodRevision(item.kind),
+                expectedParentalSig = startParentalSig,
+                currentParentalSig = parentalPolicySignature.value,
+            ).isStillValid()
+
+        suspend fun revalidateCandidateGroup(
+            candidate: com.matflixtv.app.data.search.UnifiedVodGroup,
+        ): com.matflixtv.app.data.search.UnifiedVodGroup? {
+            if (!isRequestStillValid()) return null
+            val sets = activeProviderIdSets(item.kind)
+            val filtered = if (sets != null) {
+                if (item.providerId !in sets.second) return null
+                candidate.filterActive(sets.first, sets.second)
+            } else {
+                candidate
+            } ?: return null
+            if (!filtered.hasIptv) return null
+            val primaryCatId = filtered.primary.categoryId
+            if (primaryCatId != null) {
+                val cat = c.db.categoryDao().get(primaryCatId)
+                if (cat != null && (cat.hidden || cat.locked || (parentalOn.value && cat.parentalLock))) {
+                    return null
+                }
             }
-            return existing
+            return if (isRequestStillValid()) filtered else null
         }
 
-        val sigBase = com.matflixtv.app.data.search.unifiedSearchConfigSignature(true, providers.values)
-        val parentalActive = parentalOn.value
-        val cacheSig = "$sigBase|v=${c.search.version.value}|p=$parentalActive"
+        // Reuse an already-registered unified group if still valid (e.g. opened from unified search).
+        unifiedGroupFor(item)?.takeIf { it.hasIptv }?.let { existing ->
+            val validated = revalidateCandidateGroup(existing)
+            if (validated != null && isRequestStillValid()) {
+                resolvedBrowseGroups.update {
+                    com.matflixtv.app.data.search.putBoundedBrowseGroup(it, item.detailKey, validated, maxEntries = 64)
+                }
+                return validated
+            }
+        }
 
         val (hit, cachedGroup) = stremioBrowseCache.get(item.detailKey, cacheSig)
         if (hit) {
-            if (stremioBrowseGen.get() == myGen) {
-                if (cachedGroup != null) {
-                    c.unifiedVodSources.registerAll(
-                        mapOf(cachedGroup.primary.detailKey to cachedGroup, item.detailKey to cachedGroup),
+            if (!isRequestStillValid()) return null
+            if (cachedGroup != null) {
+                val validated = revalidateCandidateGroup(cachedGroup)
+                if (validated != null && isRequestStillValid()) {
+                    val registered = c.unifiedVodSources.registerAll(
+                        mapOf(validated.primary.detailKey to validated, item.detailKey to validated),
                         configSignature = sigBase,
                     )
-                    resolvedBrowseGroups.update { it + (item.detailKey to cachedGroup) }
-                } else if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
+                    if (registered && isRequestStillValid()) {
+                        resolvedBrowseGroups.update {
+                            com.matflixtv.app.data.search.putBoundedBrowseGroup(it, item.detailKey, validated, maxEntries = 64)
+                        }
+                        return validated
+                    }
+                }
+                stremioBrowseCache.remove(item.detailKey)
+                resolvedBrowseGroups.update { it - item.detailKey }
+                return null
+            } else {
+                if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
                     resolvedBrowseGroups.update { it - item.detailKey }
                 }
+                return null
             }
-            return cachedGroup
         }
 
         val deferred = kotlinx.coroutines.CompletableDeferred<com.matflixtv.app.data.search.UnifiedVodGroup?>()
@@ -868,7 +974,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     .map { it.id }
 
                 if (localProviderIds.isEmpty()) {
-                    if (stremioBrowseGen.get() == myGen) {
+                    if (isRequestStillValid()) {
                         stremioBrowseCache.put(item.detailKey, cacheSig, null)
                     }
                     deferred.complete(null)
@@ -883,6 +989,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     val directIds = ArrayList<Long>()
                     for (pid in localProviderIds) {
                         ensureActive()
+                        if (!isRequestStillValid()) {
+                            deferred.complete(null)
+                            return@launch
+                        }
                         val rows = if (item.kind == Kind.MOVIE) c.db.movieDao().idsFor(pid, listOf(rawRemoteId))
                         else c.db.seriesDao().idsFor(pid, listOf(rawRemoteId))
                         rows.forEach { directIds += it.id }
@@ -898,6 +1008,10 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 val queries = com.matflixtv.app.data.search.buildLocalCandidateQueries(item)
                 for (q in queries) {
                     ensureActive()
+                    if (!isRequestStillValid()) {
+                        deferred.complete(null)
+                        return@launch
+                    }
                     val page = c.search.inCategoryPage(
                         providerIds = localProviderIds,
                         kind = item.kind,
@@ -913,7 +1027,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 if (candidateMap.isEmpty()) {
-                    if (stremioBrowseGen.get() == myGen) {
+                    if (isRequestStillValid()) {
                         stremioBrowseCache.put(item.detailKey, cacheSig, null)
                     }
                     deferred.complete(null)
@@ -962,26 +1076,44 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                     tmdbLookup = { localTmdbIds[it.detailKey] },
                 )
 
+                // Final pre-publish revalidation: generation, merge toggle, provider availability,
+                // targeted VOD revision, category visibility, and parental restrictions must all still hold.
                 ensureActive()
-                if (stremioBrowseGen.get() != myGen) {
+                if (!isRequestStillValid()) {
                     deferred.complete(null)
                     return@launch
                 }
 
-                stremioBrowseCache.put(item.detailKey, cacheSig, matchedGroup)
-                if (matchedGroup != null) {
-                    c.unifiedVodSources.registerAll(
+                val validatedGroup = matchedGroup?.let { revalidateCandidateGroup(it) }
+                if (!isRequestStillValid()) {
+                    deferred.complete(null)
+                    return@launch
+                }
+
+                if (validatedGroup != null) {
+                    val registered = c.unifiedVodSources.registerAll(
                         mapOf(
-                            matchedGroup.primary.detailKey to matchedGroup,
-                            item.detailKey to matchedGroup,
+                            validatedGroup.primary.detailKey to validatedGroup,
+                            item.detailKey to validatedGroup,
                         ),
                         configSignature = sigBase,
                     )
-                    resolvedBrowseGroups.update { it + (item.detailKey to matchedGroup) }
-                } else if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
-                    resolvedBrowseGroups.update { it - item.detailKey }
+                    if (registered && isRequestStillValid()) {
+                        stremioBrowseCache.put(item.detailKey, cacheSig, validatedGroup)
+                        resolvedBrowseGroups.update {
+                            com.matflixtv.app.data.search.putBoundedBrowseGroup(it, item.detailKey, validatedGroup, maxEntries = 64)
+                        }
+                        deferred.complete(validatedGroup)
+                    } else {
+                        deferred.complete(null)
+                    }
+                } else {
+                    stremioBrowseCache.put(item.detailKey, cacheSig, null)
+                    if (resolvedBrowseGroups.value.containsKey(item.detailKey)) {
+                        resolvedBrowseGroups.update { it - item.detailKey }
+                    }
+                    deferred.complete(null)
                 }
-                deferred.complete(matchedGroup)
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 deferred.cancel(ce)
                 throw ce
@@ -1423,18 +1555,27 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 gridCategory.value?.let { g -> if (g.id != serverGrid && list.none { it.category.id == g.id }) gridCategory.value = null }
             }
         }
-        // Invalidate cached unified source groups, merged episode availability, and merged series details
-        // whenever merge search is disabled, Stremio is disconnected/disabled, or any provider changes.
+        // Invalidate cached unified source groups, browse matches, merged episode availability, and merged series details
+        // whenever merge search is disabled, Stremio is disconnected/replaced, parental controls change, or any provider changes.
         viewModelScope.launch {
-            combine(mergeSearch, providersById) { merge, providers ->
-                Triple(
-                    merge,
-                    providers.keys.toSet(),
-                    com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers.values),
+            data class UnifiedInvalidationKey(
+                val merge: Boolean,
+                val validProviderIds: Set<Long>,
+                val configSig: String,
+                val parentalSig: String,
+            )
+            combine(mergeSearch, providersById, parentalPolicySignature) { merge, providers, parentalSig ->
+                UnifiedInvalidationKey(
+                    merge = merge,
+                    validProviderIds = providers.keys.toSet(),
+                    configSig = com.matflixtv.app.data.search.unifiedSearchConfigSignature(merge, providers.values),
+                    parentalSig = parentalSig,
                 )
-            }.distinctUntilChanged().drop(1).collect { (merge, validProviderIds, sig) ->
-                c.unifiedVodSources.invalidateForConfig(sig)
-                if (!merge) c.unifiedVodSources.clear()
+            }.distinctUntilChanged().drop(1).collect { key ->
+                // Cancel any active in-flight Stremio browse matching request before clearing caches.
+                cancelStremioBrowseResolution()
+                val configChanged = c.unifiedVodSources.invalidateForConfig(key.configSig)
+                if (!key.merge || !configChanged) c.unifiedVodSources.clear()
                 stremioBrowseCache.clear()
                 resolvedBrowseGroups.value = emptyMap()
                 episodeSources.value = emptyMap()
@@ -1446,7 +1587,40 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (staleDetailKeys.isNotEmpty()) {
                     details.value = details.value - staleDetailKeys
                 }
-                sources.keys.retainAll(validProviderIds)
+                sources.keys.retainAll(key.validProviderIds)
+            }
+        }
+        // Targeted invalidation on movie catalogue or category changes (unaffected by live channel / EPG writes).
+        viewModelScope.launch {
+            c.search.vodMovieRevision.drop(1).collect {
+                cancelStremioBrowseResolution(Kind.MOVIE)
+                stremioBrowseCache.invalidateKind(Kind.MOVIE)
+                resolvedBrowseGroups.update { map ->
+                    if (map.keys.any { it.first == Kind.MOVIE }) map.filterKeys { it.first != Kind.MOVIE } else map
+                }
+                c.unifiedVodSources.invalidateKind(Kind.MOVIE)
+            }
+        }
+        // Targeted invalidation on series catalogue or category changes (unaffected by live channel / EPG writes).
+        viewModelScope.launch {
+            c.search.vodSeriesRevision.drop(1).collect {
+                cancelStremioBrowseResolution(Kind.SERIES)
+                stremioBrowseCache.invalidateKind(Kind.SERIES)
+                resolvedBrowseGroups.update { map ->
+                    if (map.keys.any { it.first == Kind.SERIES }) map.filterKeys { it.first != Kind.SERIES } else map
+                }
+                c.unifiedVodSources.invalidateKind(Kind.SERIES)
+                episodeSources.update { map ->
+                    if (map.keys.any { it.first == Kind.SERIES }) map.filterKeys { it.first != Kind.SERIES } else map
+                }
+                val staleSeriesDetails = synchronized(mergedDetailKeys) {
+                    val matches = mergedDetailKeys.filter { it.first == Kind.SERIES }.toSet()
+                    mergedDetailKeys.removeAll(matches)
+                    matches
+                }
+                if (staleSeriesDetails.isNotEmpty()) {
+                    details.value = details.value - staleSeriesDetails
+                }
             }
         }
         // Non-sensitive diagnostic summary whenever active provider, kind, category visibility, or display counts change.
@@ -1926,6 +2100,25 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
             val effectiveSourceItem = sourceItem ?: resolveSourceItemForPlayback(url, item, episode, sourceProviderId)
             val effectiveProviderId = sourceProviderId ?: effectiveSourceItem?.providerId
+            // Pre-playback revalidation for resolved local sources: prevent playing a removed title,
+            // disabled/removed provider, or newly hidden/locked category from a stale match.
+            if (!isStremioUrl && effectiveSourceItem != null && effectiveSourceItem.id > 0L) {
+                val stillValid = isLocalPlaybackTargetStillValid(
+                    db = c.db,
+                    targetItem = effectiveSourceItem,
+                    activeProviderId = provider.value?.id,
+                )
+                if (!stillValid) {
+                    item?.let {
+                        stremioBrowseCache.remove(it.detailKey)
+                        resolvedBrowseGroups.update { map -> map - it.detailKey }
+                        c.unifiedVodSources.remove(it.detailKey)
+                    }
+                    stremioBrowseCache.remove(effectiveSourceItem.detailKey)
+                    c.unifiedVodSources.remove(effectiveSourceItem.detailKey)
+                    return@launch
+                }
+            }
             val p = effectiveProviderId?.let { c.db.providerDao().get(it) }
                 ?: (if (isStremioUrl) resolveStremioProviderFor(item) else null)
                 ?: item?.let { providerOf(it) }?.takeIf { isStremioUrl || it.type != ProviderType.STREMIO }

@@ -42,10 +42,12 @@ import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.ProviderEntity
 import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.model.Kind
-import com.matflixtv.app.data.source.MatflixConfig
 import com.matflixtv.app.data.source.StremioAccountMeta
 import com.matflixtv.app.data.source.StremioAddonSummary
+import com.matflixtv.app.data.source.StremioSessionManager
+import com.matflixtv.app.data.source.addonUrls
 import com.matflixtv.app.ui.FocusBox
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 
 /** Stable LazyColumn item key for the quick-access catalogue tiles row. */
@@ -63,7 +65,7 @@ enum class QuickAccessTileType(
     DISNEY_PLUS(R.string.vod_quick_disney_plus, 0xFF2584F4, "disney_plus"),
 }
 
-/** A resolved quick-access shortcut linked to a concrete visible Stremio catalogue. */
+/** A resolved quick-access shortcut linked to a concrete visible Matflix Premium Stremio catalogue. */
 data class QuickAccessTile(
     val type: QuickAccessTileType,
     val category: CategoryEntity,
@@ -88,16 +90,42 @@ internal fun parseStremioCatalogKey(remoteId: String): ParsedStremioCatalogKey? 
     return ParsedStremioCatalogKey(addonId, type, catalogId)
 }
 
+/** Known third-party Stremio add-on tokens that must never be misidentified as Matflix Premium. */
+private val UNRELATED_THIRD_PARTY_ADDON_TOKENS = setOf(
+    "cinemeta",
+    "cyberflix",
+    "aiometadata",
+    "aiolists",
+    "aiolist",
+    "aiostreams",
+    "trakt",
+    "tmdb",
+    "streamingcatalogs",
+    "rpdb",
+    "mdblist",
+    "opensubtitles",
+    "torrentio",
+    "mediafusion",
+    "comet",
+    "jackettio",
+    "knightcrawler",
+    "orion",
+    "annatar",
+    "peerflix",
+    "debridio",
+)
+
 /**
  * Resolves the available quick-access catalogue tiles (Latest, Trending, Netflix, Disney+) for [kind]
- * using only locally synced Stremio providers, visible categories, counts, and cached add-on metadata.
+ * strictly from locally synced **Matflix Premium** Stremio catalogues.
  *
  * Performs zero network calls:
- * - Supports both authenticated Stremio accounts and direct add-on fallback configurations.
- * - Matches catalogues by add-on metadata, catalogue identifiers, content type, and display names
- *   (prioritising Matflix Premium catalogues over generic add-ons such as Cinemeta).
+ * - Exclusively accepts add-ons reliably identified as Matflix Premium via installed manifest IDs,
+ *   locally cached add-on metadata, or verified direct add-on fallback Matflix manifest URLs.
+ * - Never falls back to Cinemeta, Cyberflix, AIOMetadata, Trakt, TMDB, or any other third-party add-on.
+ * - Never infers Matflix Premium merely from Netflix/Disney+ catalogue names or a Matflix-linked email.
  * - Excludes disabled providers, disabled content kinds, skipped (`skipLibraries`), hidden, locked,
- *   or empty catalogues.
+ *   parental-locked (when [parentalOn] is active), or empty catalogues.
  * - Omits unavailable tiles individually; returns an empty list when none are available so the row hides.
  */
 fun resolveQuickAccessTiles(
@@ -106,6 +134,7 @@ fun resolveQuickAccessTiles(
     activeProviderId: Long?,
     categoriesByProvider: Map<Long, List<Pair<CategoryEntity, Int>>>,
     metaByProvider: Map<Long, StremioAccountMeta> = emptyMap(),
+    parentalOn: Boolean = false,
 ): List<QuickAccessTile> {
     if (kind != Kind.MOVIE && kind != Kind.SERIES) return emptyList()
     val expectedStremioType = if (kind == Kind.MOVIE) "movie" else "series"
@@ -122,11 +151,8 @@ fun resolveQuickAccessTiles(
         val provider: ProviderEntity,
         val category: CategoryEntity,
         val count: Int,
-        val parsed: ParsedStremioCatalogKey?,
-        val addonSummary: StremioAddonSummary?,
-        val isMatflixPremiumAddon: Boolean,
+        val parsed: ParsedStremioCatalogKey,
         val catalogNameClean: String,
-        val addonNameClean: String,
     )
 
     val allCandidates = ArrayList<Candidate>()
@@ -134,54 +160,42 @@ fun resolveQuickAccessTiles(
         val skip = provider.skipLibraries.split(',').filter { it.isNotEmpty() }.toSet()
         val meta = metaByProvider[provider.id]
         val addonById = meta?.addons.orEmpty().associateBy { it.id.lowercase(Locale.ROOT) }
-        val accountIsMatflix = meta?.autoLinked == true ||
-            MatflixConfig.isMatflixStremioEmail(meta?.verifiedIdentity ?: meta?.email ?: provider.username)
+        val directUrls = provider.password?.let(::addonUrls).orEmpty()
         val cats = categoriesByProvider[provider.id].orEmpty()
-
-        // Detect add-ons on this provider that expose Matflix Premium streaming catalogue signatures
-        // (e.g. Netflix/Disney+ catalogues) even if the add-on's display name is customised.
-        val addonsWithStreamingCatalogs = HashSet<String>()
-        for ((cat, _) in cats) {
-            val parsed = parseStremioCatalogKey(cat.remoteId) ?: continue
-            val idLow = parsed.catalogId.lowercase(Locale.ROOT)
-            val nameLow = cat.name.lowercase(Locale.ROOT)
-            if (containsNetflixSignal(idLow, nameLow) || containsDisneySignal(idLow, nameLow)) {
-                addonsWithStreamingCatalogs += parsed.addonId.lowercase(Locale.ROOT)
-            }
-        }
 
         for ((cat, count) in cats) {
             if (cat.kind != kind) continue
-            if (cat.hidden || cat.locked) continue
+            if (cat.hidden || cat.locked || (parentalOn && cat.parentalLock)) continue
             if (count <= 0) continue
             if (cat.remoteId in skip) continue
 
-            val parsed = parseStremioCatalogKey(cat.remoteId)
-            // Enforce strict content-type alignment when encoded in remoteId.
-            if (parsed != null && parsed.type != expectedStremioType) continue
+            // Require a valid Stremio catalogue key (`<addonId>/<type>/<catalogId>`) with matching content type.
+            val parsed = parseStremioCatalogKey(cat.remoteId) ?: continue
+            if (parsed.type != expectedStremioType) continue
 
-            val addonIdLow = parsed?.addonId?.lowercase(Locale.ROOT).orEmpty()
+            val addonIdLow = parsed.addonId.lowercase(Locale.ROOT)
             val summary = addonById[addonIdLow]
             val rawName = cat.name.trim()
             val catalogNamePart = rawName.substringBefore(" · ").trim()
-            val addonNamePart = rawName.substringAfter(" · ", "").trim().ifEmpty { summary?.name.orEmpty() }
-            val isPremium = isMatflixPremiumAddonSignal(
-                addonId = addonIdLow,
-                addonName = addonNamePart,
-                summary = summary,
-                accountIsMatflix = accountIsMatflix,
-                hasStreamingCatalogs = addonIdLow in addonsWithStreamingCatalogs,
-            )
+            val addonNamePart = rawName.substringAfter(" · ", "").trim()
+
+            // Strictly restrict quick-access tiles to reliably identified Matflix Premium catalogues only.
+            if (!isVerifiedMatflixPremiumAddon(
+                    addonId = parsed.addonId,
+                    addonName = addonNamePart,
+                    summary = summary,
+                    directAddonUrls = directUrls,
+                )
+            ) {
+                continue
+            }
 
             allCandidates += Candidate(
                 provider = provider,
                 category = cat,
                 count = count,
                 parsed = parsed,
-                addonSummary = summary,
-                isMatflixPremiumAddon = isPremium,
                 catalogNameClean = catalogNamePart,
-                addonNameClean = addonNamePart,
             )
         }
     }
@@ -198,11 +212,9 @@ fun resolveQuickAccessTiles(
             val matchScore = scoreQuickAccessMatch(
                 tileType = tileType,
                 kind = kind,
-                catalogId = candidate.parsed?.catalogId.orEmpty(),
+                catalogId = candidate.parsed.catalogId,
                 catalogName = candidate.catalogNameClean,
                 fullName = candidate.category.name,
-                addonId = candidate.parsed?.addonId.orEmpty(),
-                isMatflixPremiumAddon = candidate.isMatflixPremiumAddon,
             )
             if (matchScore <= 0) continue
 
@@ -228,22 +240,87 @@ fun resolveQuickAccessTiles(
     }
 }
 
-internal fun isMatflixPremiumAddonSignal(
+/**
+ * Returns true ONLY when the specific add-on owning a catalogue is reliably identified as
+ * Matflix Premium using installed manifest identifiers, locally cached add-on metadata, or
+ * a verified Matflix direct add-on manifest URL.
+ *
+ * Explicitly rejects Cinemeta, Cyberflix, AIOMetadata, Trakt, TMDB, and other third-party add-ons,
+ * and never infers Matflix Premium from generic catalogue names or the user's Stremio account email.
+ */
+internal fun isVerifiedMatflixPremiumAddon(
     addonId: String,
     addonName: String,
     summary: StremioAddonSummary?,
-    accountIsMatflix: Boolean,
-    hasStreamingCatalogs: Boolean,
+    directAddonUrls: List<String> = emptyList(),
 ): Boolean {
-    val combined = listOf(addonId, addonName, summary?.id.orEmpty(), summary?.name.orEmpty())
-        .joinToString(" ")
-        .lowercase(Locale.ROOT)
-    if (combined.contains("matflix")) return true
-    if (combined.contains("premium") && !combined.contains("cinemeta")) return true
-    val isGenericCinemeta = addonId.contains("cinemeta") || addonName.lowercase(Locale.ROOT).contains("cinemeta")
-    if (!isGenericCinemeta && hasStreamingCatalogs) return true
-    if (!isGenericCinemeta && accountIsMatflix && (combined.contains("catalog") || combined.contains("streaming") || combined.contains("aiolist") || combined.contains("trakt") || combined.contains("tmdb") || combined.contains("cyberflix"))) {
-        return true
+    val idLow = addonId.trim().lowercase(Locale.ROOT)
+    val summaryIdLow = summary?.id?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val nameLow = addonName.trim().lowercase(Locale.ROOT)
+    val summaryNameLow = summary?.name?.trim()?.lowercase(Locale.ROOT).orEmpty()
+
+    if (idLow.isEmpty() && summaryIdLow.isEmpty() && nameLow.isEmpty() && summaryNameLow.isEmpty()) {
+        return false
+    }
+
+    // Cinemeta must never be misclassified as Matflix Premium under any circumstances.
+    if (idLow.contains("cinemeta") || summaryIdLow.contains("cinemeta") || nameLow.contains("cinemeta") || summaryNameLow.contains("cinemeta")) {
+        return false
+    }
+
+    // 1. Reliable installed manifest ID / add-on metadata explicitly identifies Matflix.
+    if (containsMatflixIdentifier(idLow) || containsMatflixIdentifier(summaryIdLow)) return true
+    if (containsMatflixBrandName(summaryNameLow) || containsMatflixBrandName(nameLow)) return true
+
+    // Never classify known third-party add-ons as Matflix Premium.
+    if (matchesUnrelatedThirdPartyAddon(idLow, summaryIdLow, nameLow, summaryNameLow)) {
+        return false
+    }
+
+    // 2. Direct add-on fallback: match cached add-on manifest URL digest against a Matflix manifest URL.
+    if (directAddonUrls.isNotEmpty()) {
+        val matflixDirectUrls = directAddonUrls.filter(::isMatflixManifestUrl)
+        if (matflixDirectUrls.isNotEmpty()) {
+            val digest = summary?.urlDigest?.trim().orEmpty()
+            if (digest.isNotEmpty() && matflixDirectUrls.any { StremioSessionManager.tokenDigest(it) == digest }) {
+                return true
+            }
+            // When the direct fallback provider contains ONLY a single Matflix manifest URL (no ambiguity
+            // with other direct add-ons), its synced catalogues belong to that Matflix add-on.
+            if (directAddonUrls.size == 1) {
+                return true
+            }
+        }
+    }
+
+    return false
+}
+
+internal fun isMatflixManifestUrl(url: String): Boolean {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return false
+    val host = trimmed.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return false
+    return host == "matflixstreaming.co.uk" ||
+        host.endsWith(".matflixstreaming.co.uk") ||
+        host == "matflixtv.xyz" ||
+        host.endsWith(".matflixtv.xyz") ||
+        host.contains("matflix")
+}
+
+private fun containsMatflixIdentifier(normalized: String): Boolean =
+    normalized.isNotEmpty() && "matflix" in normalized
+
+private fun containsMatflixBrandName(normalized: String): Boolean =
+    normalized.isNotEmpty() && "matflix" in normalized
+
+private fun matchesUnrelatedThirdPartyAddon(vararg values: String): Boolean {
+    for (v in values) {
+        if (v.isEmpty()) continue
+        val compact = v.replace(Regex("[^a-z0-9]+"), "")
+        val words = tokenWords(normalizeCatalogToken(v))
+        for (thirdParty in UNRELATED_THIRD_PARTY_ADDON_TOKENS) {
+            if (thirdParty in words || compact.contains(thirdParty)) return true
+        }
     }
     return false
 }
@@ -254,12 +331,9 @@ internal fun scoreQuickAccessMatch(
     catalogId: String,
     catalogName: String,
     fullName: String,
-    addonId: String,
-    isMatflixPremiumAddon: Boolean,
 ): Int {
     val idNorm = normalizeCatalogToken(catalogId)
     val nameNorm = normalizeCatalogToken(catalogName)
-    val fullNorm = normalizeCatalogToken(fullName)
     val idWords = tokenWords(idNorm)
     val nameWords = tokenWords(nameNorm)
     val kindTokens = if (kind == Kind.MOVIE) setOf("movie", "movies", "film", "films") else setOf("series", "show", "shows", "tv")
@@ -371,14 +445,7 @@ internal fun scoreQuickAccessMatch(
     }
 
     if (baseScore <= 0) return 0
-
-    var total = baseScore
-    // Strongly prefer Matflix Premium add-on catalogues over generic add-ons like Cinemeta.
-    if (isMatflixPremiumAddon) total += 200
-    if (addonId.lowercase(Locale.ROOT).contains("cinemeta")) total -= 60
-    if (nameWords.any { it in kindTokens }) total += 10
-    if (fullNorm.contains("matflix")) total += 40
-    return total
+    return if (nameWords.any { it in kindTokens }) baseScore + 10 else baseScore
 }
 
 private fun containsNetflixSignal(idNorm: String, nameNorm: String): Boolean {

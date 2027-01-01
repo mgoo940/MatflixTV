@@ -1,5 +1,6 @@
 package com.matflixtv.app.data.db
 
+import com.matflixtv.app.data.settings.AppSettings
 import com.matflixtv.app.data.settings.VodSort
 import kotlin.random.Random
 
@@ -61,10 +62,9 @@ fun isPlaylistCatalogueProvider(providerType: ProviderType?): Boolean =
  *   Netflix, Disney+, and other intentionally ranked Stremio results).
  * - **Media servers** (Plex, Jellyfin, Emby, SMB) respect [vodSort] and are never randomised.
  * - **IPTV playlists** (Xtream, M3U, Stalker, Dispatcharr):
- *   - Explicit `VodSort.ADDED` is always respected.
  *   - When [randomisePlaylistCatalogues] is enabled, uses [VodEffectiveOrder.RANDOM].
- *   - When [randomisePlaylistCatalogues] is disabled, reverts to [VodEffectiveOrder.AZ] (or
- *     explicit [VodEffectiveOrder.PLAYLIST] if chosen).
+ *   - When [randomisePlaylistCatalogues] is disabled, respects [vodSort] ([VodEffectiveOrder.ADDED],
+ *     [VodEffectiveOrder.PLAYLIST], or [VodEffectiveOrder.AZ]).
  */
 fun resolveEffectiveVodOrder(
     providerType: ProviderType?,
@@ -80,9 +80,30 @@ fun resolveEffectiveVodOrder(
         }
     }
     return when {
-        vodSort == VodSort.ADDED -> VodEffectiveOrder.ADDED
         randomisePlaylistCatalogues -> VodEffectiveOrder.RANDOM
+        vodSort == VodSort.ADDED -> VodEffectiveOrder.ADDED
         vodSort == VodSort.PLAYLIST -> VodEffectiveOrder.PLAYLIST
         else -> VodEffectiveOrder.AZ
     }
 }
+
+/**
+ * Applies an explicit manual VOD sort selection, turning off playlist catalogue randomisation so
+ * the Settings UI and effective catalogue ordering remain strictly consistent for all [VodSort] modes.
+ */
+fun applyManualVodSort(settings: AppSettings, sort: VodSort): AppSettings =
+    settings.copy(
+        vodSort = sort,
+        randomisePlaylistCatalogues = false,
+    )
+
+/**
+ * Applies a change to the "Randomise playlist catalogues" toggle:
+ * - Turning off reverts IPTV playlist catalogues to alphabetical ([VodSort.AZ]).
+ * - Turning on immediately activates session-seeded randomisation for IPTV playlist catalogues.
+ */
+fun applyRandomisePlaylistCatalogues(settings: AppSettings, enabled: Boolean): AppSettings =
+    settings.copy(
+        randomisePlaylistCatalogues = enabled,
+        vodSort = if (!enabled) VodSort.AZ else settings.vodSort,
+    )

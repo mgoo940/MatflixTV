@@ -1,6 +1,7 @@
 package com.matflixtv.app.data.db
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import com.matflixtv.app.data.backup.BSettings
 import com.matflixtv.app.data.backup.Backup
 import com.matflixtv.app.data.backup.decodeBackup
@@ -142,8 +143,8 @@ class PlaylistRandomisationTest {
     }
 
     @Test
-    fun resolveEffectiveVodOrderRandomisesIptvOnlyAndPreservesStremioAndManualSort() {
-        // IPTV defaults to randomised when enabled, reverts to A-Z when disabled.
+    fun resolveEffectiveVodOrderAndSettingsTransitionsAreConsistentAcrossAllModes() {
+        // IPTV randomises whenever randomisePlaylistCatalogues is enabled; respects vodSort when disabled.
         assertEquals(
             VodEffectiveOrder.RANDOM,
             resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.AZ, randomisePlaylistCatalogues = true),
@@ -153,6 +154,10 @@ class PlaylistRandomisationTest {
             resolveEffectiveVodOrder(ProviderType.M3U, VodSort.PLAYLIST, randomisePlaylistCatalogues = true),
         )
         assertEquals(
+            VodEffectiveOrder.RANDOM,
+            resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.ADDED, randomisePlaylistCatalogues = true),
+        )
+        assertEquals(
             VodEffectiveOrder.AZ,
             resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.AZ, randomisePlaylistCatalogues = false),
         )
@@ -160,10 +165,43 @@ class PlaylistRandomisationTest {
             VodEffectiveOrder.PLAYLIST,
             resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.PLAYLIST, randomisePlaylistCatalogues = false),
         )
-        // Explicit Recently Added manual sort is respected even if randomise flag is true.
         assertEquals(
             VodEffectiveOrder.ADDED,
-            resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.ADDED, randomisePlaylistCatalogues = true),
+            resolveEffectiveVodOrder(ProviderType.XTREAM, VodSort.ADDED, randomisePlaylistCatalogues = false),
+        )
+
+        // Manual VOD sort choices consistently disable randomisation across ALL three sort options.
+        val starting = AppSettings()
+        assertTrue(starting.randomisePlaylistCatalogues)
+        for (sort in VodSort.entries) {
+            val updated = applyManualVodSort(starting, sort)
+            assertFalse("Choosing $sort must turn randomisePlaylistCatalogues off", updated.randomisePlaylistCatalogues)
+            assertEquals(sort, updated.vodSort)
+            val expectedOrder = when (sort) {
+                VodSort.AZ -> VodEffectiveOrder.AZ
+                VodSort.PLAYLIST -> VodEffectiveOrder.PLAYLIST
+                VodSort.ADDED -> VodEffectiveOrder.ADDED
+            }
+            assertEquals(
+                expectedOrder,
+                resolveEffectiveVodOrder(ProviderType.XTREAM, updated.vodSort, updated.randomisePlaylistCatalogues),
+            )
+        }
+
+        // Turning randomisation back on immediately restores RANDOM even from ADDED; turning off reverts to AZ.
+        val afterAdded = applyManualVodSort(starting, VodSort.ADDED)
+        val reEnabled = applyRandomisePlaylistCatalogues(afterAdded, true)
+        assertTrue(reEnabled.randomisePlaylistCatalogues)
+        assertEquals(
+            VodEffectiveOrder.RANDOM,
+            resolveEffectiveVodOrder(ProviderType.XTREAM, reEnabled.vodSort, reEnabled.randomisePlaylistCatalogues),
+        )
+        val disabledAgain = applyRandomisePlaylistCatalogues(reEnabled, false)
+        assertFalse(disabledAgain.randomisePlaylistCatalogues)
+        assertEquals(VodSort.AZ, disabledAgain.vodSort)
+        assertEquals(
+            VodEffectiveOrder.AZ,
+            resolveEffectiveVodOrder(ProviderType.XTREAM, disabledAgain.vodSort, disabledAgain.randomisePlaylistCatalogues),
         )
 
         // Stremio catalogues are NEVER randomised or alphabetised (Latest, Trending, Netflix, Disney+ keep native order).
@@ -185,35 +223,115 @@ class PlaylistRandomisationTest {
             VodEffectiveOrder.AZ,
             resolveEffectiveVodOrder(ProviderType.PLEX, VodSort.AZ, randomisePlaylistCatalogues = true),
         )
+        assertEquals(
+            VodEffectiveOrder.ADDED,
+            resolveEffectiveVodOrder(ProviderType.PLEX, VodSort.ADDED, randomisePlaylistCatalogues = true),
+        )
     }
 
     @Test
-    fun settingDefaultsToTruePersistsInDataStoreAndPreservesBackwardCompatibleBackups() = runTest {
+    fun freshInstallDefaultsToRandomisedWhileExistingPersistedVodSortPreferencesArePreserved() = runTest {
         assertTrue(AppSettings().randomisePlaylistCatalogues)
 
-        val store = PreferenceDataStoreFactory.create(
+        // 1. Fresh install (empty DataStore) -> randomisePlaylistCatalogues defaults to true.
+        val freshStore = PreferenceDataStoreFactory.create(
             scope = backgroundScope,
-            produceFile = { File(tmp.root, "vod_random_prefs.preferences_pb") },
+            produceFile = { File(tmp.root, "fresh_prefs.preferences_pb") },
         )
-        val repo = SettingsRepository(store)
+        val freshRepo = SettingsRepository(freshStore)
+        val freshSettings = freshRepo.settings.first()
+        assertTrue(freshSettings.randomisePlaylistCatalogues)
+        assertEquals(VodSort.AZ, freshSettings.vodSort)
 
-        // Fresh install or 1.4.0 upgrade (absent DataStore key) defaults to enabled.
-        assertTrue(repo.settings.first().randomisePlaylistCatalogues)
+        // 2. Existing installation with only unrelated preferences (no vod_sort key) -> receives randomise default true.
+        val unrelatedStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tmp.root, "unrelated_prefs.preferences_pb") },
+        )
+        unrelatedStore.edit { p ->
+            p[androidx.datastore.preferences.core.booleanPreferencesKey("clock_24h")] = false
+        }
+        val unrelatedRepo = SettingsRepository(unrelatedStore)
+        assertTrue(unrelatedRepo.settings.first().randomisePlaylistCatalogues)
 
-        // Disabling persists immediately.
-        repo.update { it.copy(randomisePlaylistCatalogues = false) }
-        assertFalse(repo.settings.first().randomisePlaylistCatalogues)
+        // 3. Existing installations with persisted vod_sort (AZ, PLAYLIST, ADDED) and no randomise key
+        //    must preserve their explicit sort preference and keep randomisePlaylistCatalogues = false.
+        for (explicitSort in VodSort.entries) {
+            val upgradeStore = PreferenceDataStoreFactory.create(
+                scope = backgroundScope,
+                produceFile = { File(tmp.root, "upgrade_${explicitSort.name.lowercase()}.preferences_pb") },
+            )
+            upgradeStore.edit { p ->
+                p[androidx.datastore.preferences.core.stringPreferencesKey("vod_sort")] = explicitSort.name
+            }
+            val upgradeRepo = SettingsRepository(upgradeStore)
+            val firstRead = upgradeRepo.settings.first()
+            assertFalse(
+                "Existing install with vod_sort=${explicitSort.name} must not be overwritten with randomisation",
+                firstRead.randomisePlaylistCatalogues,
+            )
+            assertEquals(explicitSort, firstRead.vodSort)
 
-        // Backup round-trip includes explicit false value.
-        val exported = encodeBackup(Backup(playlists = emptyList(), settings = BSettings.of(repo.settings.first())))
-        val decoded = decodeBackup(exported)
-        val restored = decoded.settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = true))
-        assertFalse(restored.randomisePlaylistCatalogues)
+            // Re-reading via a new SettingsRepository instance (simulating subsequent app startup) preserves it.
+            val secondRead = SettingsRepository(upgradeStore).settings.first()
+            assertFalse(secondRead.randomisePlaylistCatalogues)
+            assertEquals(explicitSort, secondRead.vodSort)
 
-        // Older 1.4.0 backup missing `randomisePlaylistCatalogues` preserves the device's existing preference.
-        val legacyJson = """{"version":1,"playlists":[],"settings":{"vodTabs":true}}"""
-        val legacyDecoded = decodeBackup(legacyJson)
-        val preserved = legacyDecoded.settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = false))
-        assertFalse(preserved.randomisePlaylistCatalogues)
+            // Updating an unrelated setting preserves the user's explicit sort and locks randomise=false.
+            upgradeRepo.update { it.copy(clock24h = false) }
+            val afterUnrelatedUpdate = upgradeRepo.settings.first()
+            assertFalse(afterUnrelatedUpdate.randomisePlaylistCatalogues)
+            assertEquals(explicitSort, afterUnrelatedUpdate.vodSort)
+        }
+
+        // 4. Explicit UI toggle transitions persist cleanly across SettingsRepository instances.
+        freshRepo.update { applyManualVodSort(it, VodSort.ADDED) }
+        assertFalse(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
+        assertEquals(VodSort.ADDED, SettingsRepository(freshStore).settings.first().vodSort)
+
+        freshRepo.update { applyRandomisePlaylistCatalogues(it, true) }
+        assertTrue(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
+
+        freshRepo.update { applyRandomisePlaylistCatalogues(it, false) }
+        assertFalse(SettingsRepository(freshStore).settings.first().randomisePlaylistCatalogues)
+        assertEquals(VodSort.AZ, SettingsRepository(freshStore).settings.first().vodSort)
+    }
+
+    @Test
+    fun backupRestorePreservesExplicitSortPreferencesAndNewRandomiseFlag() {
+        // 1. 1.4.1+ backup preserves explicit false and explicit true values.
+        val exportedOff = encodeBackup(
+            Backup(playlists = emptyList(), settings = BSettings.of(AppSettings(vodSort = VodSort.PLAYLIST, randomisePlaylistCatalogues = false))),
+        )
+        val restoredOff = decodeBackup(exportedOff).settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = true))
+        assertFalse(restoredOff.randomisePlaylistCatalogues)
+        assertEquals(VodSort.PLAYLIST, restoredOff.vodSort)
+
+        val exportedOn = encodeBackup(
+            Backup(playlists = emptyList(), settings = BSettings.of(AppSettings(vodSort = VodSort.AZ, randomisePlaylistCatalogues = true))),
+        )
+        val restoredOn = decodeBackup(exportedOn).settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = false))
+        assertTrue(restoredOn.randomisePlaylistCatalogues)
+
+        // 2. Legacy 1.4.0 backup containing explicit vodSort (without randomisePlaylistCatalogues)
+        //    restores randomisePlaylistCatalogues = false even onto a fresh device where current=true.
+        for (legacySort in VodSort.entries) {
+            val legacyWithVodSort = """{"version":1,"playlists":[],"settings":{"vodTabs":true,"vodSort":"${legacySort.name}"}}"""
+            val restoredLegacy = decodeBackup(legacyWithVodSort).settings.toAppSettings(
+                AppSettings(randomisePlaylistCatalogues = true),
+            )
+            assertFalse(
+                "Legacy backup with explicit vodSort=${legacySort.name} must disable randomisation",
+                restoredLegacy.randomisePlaylistCatalogues,
+            )
+            assertEquals(legacySort, restoredLegacy.vodSort)
+        }
+
+        // 3. Legacy partial backup missing BOTH randomisePlaylistCatalogues and vodSort preserves device state.
+        val legacyPartial = """{"version":1,"playlists":[],"settings":{"vodTabs":true}}"""
+        val preservedFalse = decodeBackup(legacyPartial).settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = false))
+        assertFalse(preservedFalse.randomisePlaylistCatalogues)
+        val preservedTrue = decodeBackup(legacyPartial).settings.toAppSettings(AppSettings(randomisePlaylistCatalogues = true))
+        assertTrue(preservedTrue.randomisePlaylistCatalogues)
     }
 }

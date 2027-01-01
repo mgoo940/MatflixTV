@@ -175,52 +175,106 @@ fun unifiedSearchConfigSignature(
             .append(p.type.name).append(':')
             .append(p.enabled).append(':')
             .append(p.contentOff).append(':')
-            .append(!p.password.isNullOrBlank()).append(':')
+            .append(p.skipLibraries).append(':')
+            .append(p.username.orEmpty()).append(':')
+            .append(p.password?.hashCode() ?: 0).append(':')
             .append(p.name).append(':')
             .append(p.url)
     }
 }
 
 /**
- * Lightweight in-memory registry mapping active unified search results to their [UnifiedVodGroup]
- * so [com.matflixtv.app.ui.vod.VodDetailScreen] and [com.matflixtv.app.ui.vod.VodViewModel] can
- * offer unified source selection without creating duplicate Room entries or changing navigation routes.
+ * Lightweight bounded in-memory registry mapping active unified search and on-demand browse results
+ * to their [UnifiedVodGroup] so [com.matflixtv.app.ui.vod.VodDetailScreen] and
+ * [com.matflixtv.app.ui.vod.VodViewModel] can offer unified source selection without creating
+ * duplicate Room entries or changing navigation routes.
  *
- * Exposes [generation] and [invalidateForConfig] so stale merged groups are never reused after
- * disabling unified search, disconnecting Stremio, or removing providers.
+ * Supports bounded LRU eviction, config-signature guarded registration, and targeted per-[Kind]
+ * invalidation so stale merged groups are never reused after disabling unified matching, replacing
+ * Stremio, removing/disabling providers, changing parental settings, or refreshing a VOD catalogue.
  */
-class UnifiedVodSourceRegistry {
+class UnifiedVodSourceRegistry(private val maxEntries: Int = MAX_ENTRIES) {
     private val lock = Any()
-    private val byDetailKey = ConcurrentHashMap<Pair<Kind, Long>, UnifiedVodGroup>()
-    private val byRemoteKey = ConcurrentHashMap<String, UnifiedVodGroup>()
+    private val byDetailKey = object : LinkedHashMap<Pair<Kind, Long>, UnifiedVodGroup>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Kind, Long>, UnifiedVodGroup>?): Boolean {
+            if (size > maxEntries) {
+                eldest?.value?.let { evicted ->
+                    val rk = remoteKey(evicted.primary)
+                    if (byRemoteKey[rk] === evicted) byRemoteKey.remove(rk)
+                }
+                return true
+            }
+            return false
+        }
+    }
+    private val byRemoteKey = HashMap<String, UnifiedVodGroup>()
     private val _generation = MutableStateFlow(0L)
     val generation: StateFlow<Long> = _generation.asStateFlow()
 
     @Volatile private var lastConfigSignature: String? = null
 
-    fun registerAll(groups: Map<Pair<Kind, Long>, UnifiedVodGroup>, configSignature: String? = null) {
-        if (groups.isEmpty()) return
+    fun registerAll(groups: Map<Pair<Kind, Long>, UnifiedVodGroup>, configSignature: String? = null): Boolean {
+        if (groups.isEmpty()) return false
         synchronized(lock) {
             if (configSignature != null && lastConfigSignature != null && lastConfigSignature != configSignature) {
-                return
-            }
-            if (byDetailKey.size > MAX_ENTRIES) {
-                byDetailKey.clear()
-                byRemoteKey.clear()
+                return false
             }
             groups.forEach { (key, group) ->
                 byDetailKey[key] = group
                 byRemoteKey[remoteKey(group.primary)] = group
             }
+            return true
         }
     }
 
-    fun get(item: VodItem): UnifiedVodGroup? =
+    fun get(item: VodItem): UnifiedVodGroup? = synchronized(lock) {
         byDetailKey[item.detailKey] ?: byRemoteKey[remoteKey(item)]
+    }
+
+    /** Removes a single stale detail key and its matching primary remote key if present. */
+    fun remove(detailKey: Pair<Kind, Long>) {
+        synchronized(lock) {
+            val removed = byDetailKey.remove(detailKey)
+            if (removed != null) {
+                val rk = remoteKey(removed.primary)
+                if (byRemoteKey[rk] === removed) byRemoteKey.remove(rk)
+                _generation.value = _generation.value + 1L
+            }
+        }
+    }
+
+    /**
+     * Targeted invalidation for a single VOD [kind] (e.g. movie catalogue refresh does not evict
+     * series groups). Returns true when at least one entry of [kind] was removed.
+     */
+    fun invalidateKind(kind: Kind): Boolean {
+        synchronized(lock) {
+            var removedAny = false
+            val detailIt = byDetailKey.entries.iterator()
+            while (detailIt.hasNext()) {
+                if (detailIt.next().key.first == kind) {
+                    detailIt.remove()
+                    removedAny = true
+                }
+            }
+            val remoteIt = byRemoteKey.entries.iterator()
+            while (remoteIt.hasNext()) {
+                if (remoteIt.next().value.primary.kind == kind) {
+                    remoteIt.remove()
+                    removedAny = true
+                }
+            }
+            if (removedAny) {
+                _generation.value = _generation.value + 1L
+            }
+            return removedAny
+        }
+    }
 
     /**
      * Invalidates all cached unified groups whenever [signature] changes (e.g. merge toggle switched,
-     * Stremio disconnected/disabled, or any provider removed). Returns true if cache was invalidated.
+     * Stremio disconnected/replaced, parental controls changed, or any provider removed).
+     * Returns true if cache was invalidated.
      */
     fun invalidateForConfig(signature: String): Boolean {
         synchronized(lock) {
@@ -253,12 +307,12 @@ class UnifiedVodSourceRegistry {
     }
 
     /** Redacted count of cached unified source groups for diagnostics. */
-    fun cacheStats(): Int = byDetailKey.size
+    fun cacheStats(): Int = synchronized(lock) { byDetailKey.size }
 
     private fun remoteKey(item: VodItem): String = "${item.providerId}:${item.kind}:${item.remoteId}"
 
     private companion object {
-        const val MAX_ENTRIES = 1_000
+        const val MAX_ENTRIES = 256
     }
 }
 

@@ -572,13 +572,7 @@ private fun VodGroupRows(
     SwitchRow(stringResource(R.string.set_b_vod_tabs), stringResource(R.string.set_b_vod_tabs_expl), s.vodTabs, first) { on -> vm.update { it.copy(vodTabs = on) } }
     ChoiceRow(stringResource(R.string.set_b_vod_sort), stringResource(R.string.set_b_vod_sort_expl), com.matflixtv.app.data.settings.VodSort.entries, s.vodSort,
         { stringResource(it.labelRes) }, default = AppSettings().vodSort) { v ->
-        vm.update {
-            // Respect explicit manual sort choice immediately.
-            it.copy(
-                vodSort = v,
-                randomisePlaylistCatalogues = if (v == com.matflixtv.app.data.settings.VodSort.ADDED) it.randomisePlaylistCatalogues else false,
-            )
-        }
+        vm.update { com.matflixtv.app.data.db.applyManualVodSort(it, v) }
     }
     SwitchRow(
         stringResource(R.string.set_b_vod_randomise),
@@ -586,13 +580,7 @@ private fun VodGroupRows(
         s.randomisePlaylistCatalogues,
         Modifier.testTag("vodRandomiseCataloguesSwitch"),
     ) { on ->
-        vm.update {
-            // Turning off reverts playlist catalogues immediately to alphabetical; turning back on restores randomisation immediately.
-            it.copy(
-                randomisePlaylistCatalogues = on,
-                vodSort = if (!on || it.vodSort == com.matflixtv.app.data.settings.VodSort.ADDED) com.matflixtv.app.data.settings.VodSort.AZ else it.vodSort,
-            )
-        }
+        vm.update { com.matflixtv.app.data.db.applyRandomisePlaylistCatalogues(it, on) }
     }
     SwitchRow(stringResource(R.string.set_b_vod_all_one), stringResource(R.string.set_b_vod_all_one_expl), s.vodAllOneList) { on -> vm.update { it.copy(vodAllOneList = on) } }
     SwitchRow(

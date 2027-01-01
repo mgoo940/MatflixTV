@@ -488,7 +488,11 @@ data class BSettings(
             vodRecentlyAdded = pick("vodRecentlyAdded", vodRecentlyAdded, current.vodRecentlyAdded),
             removeVodTitlePrefixes = pick("removeVodTitlePrefixes", removeVodTitlePrefixes, current.removeVodTitlePrefixes),
             mergeIptvStremioSearch = pick("mergeIptvStremioSearch", mergeIptvStremioSearch, current.mergeIptvStremioSearch),
-            randomisePlaylistCatalogues = pick("randomisePlaylistCatalogues", randomisePlaylistCatalogues, current.randomisePlaylistCatalogues),
+            randomisePlaylistCatalogues = when {
+                has("randomisePlaylistCatalogues") -> randomisePlaylistCatalogues
+                has("vodSort") -> false
+                else -> current.randomisePlaylistCatalogues
+            },
             vodTrending = pick("vodTrending", vodTrending, current.vodTrending),
             vodAutoLibrary = pick("vodAutoLibrary", vodAutoLibrary, current.vodAutoLibrary),
             vodAutoLibraryAll = pick("vodAutoLibraryAll", vodAutoLibraryAll, current.vodAutoLibraryAll),

@@ -281,11 +281,12 @@ fun matchStremioTitleToLocalCandidates(
 
 /**
  * Bounded thread-safe LRU cache for on-demand Stremio-to-playlist detail matches.
- * Automatically clears when [configSignature] (merge flag, providers, catalogue version, or parental state) changes.
+ * Tracks signatures per [Kind] so refreshing movies does not evict cached series matches,
+ * and supports targeted [invalidateKind] as well as full [clear].
  */
 class StremioBrowseMatchCache(private val maxEntries: Int = 128) {
     private val lock = Any()
-    private var lastSignature: String? = null
+    private val lastSignatureByKind = HashMap<Kind, String>()
     // Nullable value wrapper differentiates a cached miss (no playlist match) from an uncached entry.
     private data class Entry(val group: UnifiedVodGroup?)
     private val lru = object : LinkedHashMap<Pair<Kind, Long>, Entry>(32, 0.75f, true) {
@@ -293,11 +294,19 @@ class StremioBrowseMatchCache(private val maxEntries: Int = 128) {
             size > maxEntries
     }
 
+    private fun evictKindLocked(kind: Kind) {
+        val it = lru.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().key.first == kind) it.remove()
+        }
+    }
+
     fun get(detailKey: Pair<Kind, Long>, signature: String): Pair<Boolean, UnifiedVodGroup?> {
         synchronized(lock) {
-            if (lastSignature != signature) {
-                lastSignature = signature
-                lru.clear()
+            val kind = detailKey.first
+            if (lastSignatureByKind[kind] != signature) {
+                lastSignatureByKind[kind] = signature
+                evictKindLocked(kind)
                 return false to null
             }
             val hit = lru[detailKey] ?: return false to null
@@ -307,20 +316,83 @@ class StremioBrowseMatchCache(private val maxEntries: Int = 128) {
 
     fun put(detailKey: Pair<Kind, Long>, signature: String, group: UnifiedVodGroup?) {
         synchronized(lock) {
-            if (lastSignature != signature) {
-                lastSignature = signature
-                lru.clear()
+            val kind = detailKey.first
+            if (lastSignatureByKind[kind] != signature) {
+                lastSignatureByKind[kind] = signature
+                evictKindLocked(kind)
             }
             lru[detailKey] = Entry(group)
         }
     }
 
+    /** Removes a single entry (e.g. after pre-playback revalidation detects a removed or hidden item). */
+    fun remove(detailKey: Pair<Kind, Long>) {
+        synchronized(lock) {
+            lru.remove(detailKey)
+        }
+    }
+
+    /** Targeted invalidation for a single VOD [kind] without disturbing cached entries of the other kind. */
+    fun invalidateKind(kind: Kind) {
+        synchronized(lock) {
+            lastSignatureByKind.remove(kind)
+            evictKindLocked(kind)
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
-            lastSignature = null
+            lastSignatureByKind.clear()
             lru.clear()
         }
     }
 
     fun size(): Int = synchronized(lock) { lru.size }
 }
+
+/**
+ * Returns a new bounded [LinkedHashMap] containing [key] -> [group] with LRU-like insertion-order
+ * eviction so long browsing sessions never accumulate unbounded resolved title records.
+ */
+fun putBoundedBrowseGroup(
+    current: Map<Pair<Kind, Long>, UnifiedVodGroup>,
+    key: Pair<Kind, Long>,
+    group: UnifiedVodGroup,
+    maxEntries: Int = 64,
+): Map<Pair<Kind, Long>, UnifiedVodGroup> {
+    if (maxEntries <= 0) return emptyMap()
+    val next = LinkedHashMap<Pair<Kind, Long>, UnifiedVodGroup>(minOf(current.size + 1, maxEntries) + 1)
+    for ((k, v) in current) {
+        if (k != key) next[k] = v
+    }
+    while (next.size >= maxEntries) {
+        val oldestKey = next.keys.firstOrNull() ?: break
+        next.remove(oldestKey)
+    }
+    next[key] = group
+    return next
+}
+
+/**
+ * Snapshot of live request generation, matching configuration, targeted VOD table revision,
+ * and parental control state used to guard in-flight Stremio browse lookups before publishing.
+ */
+data class StremioBrowseValidationContext(
+    val expectedGen: Long,
+    val currentGen: Long,
+    val mergeEnabled: Boolean,
+    val expectedConfigSig: String,
+    val currentConfigSig: String,
+    val expectedVodRev: Long,
+    val currentVodRev: Long,
+    val expectedParentalSig: String,
+    val currentParentalSig: String,
+) {
+    fun isStillValid(): Boolean =
+        expectedGen == currentGen &&
+            mergeEnabled &&
+            expectedConfigSig == currentConfigSig &&
+            expectedVodRev == currentVodRev &&
+            expectedParentalSig == currentParentalSig
+}
+

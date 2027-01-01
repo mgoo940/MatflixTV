@@ -39,6 +39,12 @@ class SearchRepository(private val db: AppDatabase) {
     /** Bumped by every write that could change results; screens re-run their query on it. */
     val version = kotlinx.coroutines.flow.MutableStateFlow(0L)
 
+    /** Targeted revision counters for VOD catalogues: unaffected by unrelated live channel / EPG writes. */
+    private val _vodMovieRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val vodMovieRevision: kotlinx.coroutines.flow.StateFlow<Long> = _vodMovieRevision
+    private val _vodSeriesRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val vodSeriesRevision: kotlinx.coroutines.flow.StateFlow<Long> = _vodSeriesRevision
+
     /** Writes per table, so a channel write (logo/guide rematch) rebuilds only the channel index. */
     private val writes = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -47,12 +53,25 @@ class SearchRepository(private val db: AppDatabase) {
             override fun onInvalidated(tables: Set<String>) {
                 tables.forEach { t -> writes.merge(t, 1L, Long::plus) }
                 version.update { it + 1 }
+                if ("movie" in tables || "category" in tables || "provider" in tables) {
+                    _vodMovieRevision.update { it + 1 }
+                }
+                if ("series" in tables || "category" in tables || "provider" in tables) {
+                    _vodSeriesRevision.update { it + 1 }
+                }
             }
         })
     }
 
     /** Writes seen so far to [table] ("category", "channel"…), for callers caching their own results. */
     fun writesTo(table: String): Long = writes[table] ?: 0
+
+    /** Targeted VOD revision for [kind], unaffected by live channel or EPG updates. */
+    fun vodRevision(kind: Kind): Long = when (kind) {
+        Kind.MOVIE -> _vodMovieRevision.value
+        Kind.SERIES -> _vodSeriesRevision.value
+        Kind.LIVE -> version.value
+    }
 
     private fun tableOf(kind: Kind) = when (kind) { Kind.LIVE -> "channel"; Kind.MOVIE -> "movie"; Kind.SERIES -> "series" }
 

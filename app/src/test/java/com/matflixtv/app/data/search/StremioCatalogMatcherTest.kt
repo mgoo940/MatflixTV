@@ -307,8 +307,139 @@ class StremioCatalogMatcherTest {
         assertTrue(cache.get(k1, "sigA").first)
         assertTrue(cache.get(k3, "sigA").first)
 
-        // Changing config signature invalidates all cached entries immediately.
+        // Changing config signature invalidates entries for that kind immediately.
         assertFalse(cache.get(k1, "sigB").first)
         assertEquals(0, cache.size())
+    }
+
+    @Test
+    fun browseMatchCacheIsolatesSignaturesPerKindAndSupportsTargetedInvalidation() {
+        val cache = StremioBrowseMatchCache(maxEntries = 8)
+        val movieKey = Kind.MOVIE to 10L
+        val seriesKey = Kind.SERIES to 20L
+
+        cache.put(movieKey, "movieSig1", null)
+        cache.put(seriesKey, "seriesSig1", null)
+        assertEquals(2, cache.size())
+
+        // Targeted movie invalidation clears movie cache without evicting series cache.
+        cache.invalidateKind(Kind.MOVIE)
+        assertFalse(cache.get(movieKey, "movieSig1").first)
+        assertTrue(cache.get(seriesKey, "seriesSig1").first)
+        assertEquals(1, cache.size())
+
+        // Changing movie signature does not evict series entries.
+        cache.put(movieKey, "movieSig2", null)
+        assertTrue(cache.get(movieKey, "movieSig2").first)
+        assertTrue(cache.get(seriesKey, "seriesSig1").first)
+
+        // Single-entry removal evicts only the stale entry.
+        cache.remove(movieKey)
+        assertFalse(cache.get(movieKey, "movieSig2").first)
+        assertTrue(cache.get(seriesKey, "seriesSig1").first)
+    }
+
+    @Test
+    fun unifiedVodSourceRegistryEnforcesLruBoundTargetedInvalidationAndConfigGuard() {
+        val registry = UnifiedVodSourceRegistry(maxEntries = 2)
+        val m1 = localMovie(101L, "Movie 1", 2021)
+        val m2 = localMovie(102L, "Movie 2", 2022)
+        val s1 = localSeries(201L, "Series 1", 2023)
+
+        val g1 = UnifiedVodGroup(m1, listOf(UnifiedVodSourceOption(m1, "Matflix", null, false)), emptyList())
+        val g2 = UnifiedVodGroup(m2, listOf(UnifiedVodSourceOption(m2, "Matflix", null, false)), emptyList())
+        val g3 = UnifiedVodGroup(s1, listOf(UnifiedVodSourceOption(s1, "Matflix", null, false)), emptyList())
+
+        registry.invalidateForConfig("sig1")
+        assertTrue(registry.registerAll(mapOf(m1.detailKey to g1), configSignature = "sig1"))
+        assertTrue(registry.registerAll(mapOf(m2.detailKey to g2), configSignature = "sig1"))
+        assertEquals(2, registry.cacheStats())
+
+        // Access m1 so m2 becomes least-recently-used; inserting s1 evicts m2.
+        assertNotNull(registry.get(m1))
+        assertTrue(registry.registerAll(mapOf(s1.detailKey to g3), configSignature = "sig1"))
+        assertEquals(2, registry.cacheStats())
+        assertNull(registry.get(m2))
+        assertNotNull(registry.get(m1))
+        assertNotNull(registry.get(s1))
+
+        // Targeted Kind.MOVIE invalidation removes m1 without touching s1 and bumps generation.
+        val genBefore = registry.generation.value
+        assertTrue(registry.invalidateKind(Kind.MOVIE))
+        assertTrue(registry.generation.value > genBefore)
+        assertNull(registry.get(m1))
+        assertNotNull(registry.get(s1))
+
+        // Config change clears registry and rejects late in-flight writes carrying the old signature.
+        assertTrue(registry.invalidateForConfig("sig2"))
+        assertNull(registry.get(s1))
+        assertFalse(registry.registerAll(mapOf(m1.detailKey to g1), configSignature = "sig1"))
+        assertNull(registry.get(m1))
+    }
+
+    @Test
+    fun configSignatureDetectsStremioAccountReplacementProviderDisableAndSkipLibraries() {
+        val base = unifiedSearchConfigSignature(true, listOf(matflixProvider, stremioProvider))
+        val disabled = unifiedSearchConfigSignature(true, listOf(matflixProvider.copy(enabled = false), stremioProvider))
+        val removed = unifiedSearchConfigSignature(true, listOf(matflixProvider))
+        val stremioReplacedUser = unifiedSearchConfigSignature(
+            true,
+            listOf(matflixProvider, stremioProvider.copy(username = "other@example.com")),
+        )
+        val stremioReplacedToken = unifiedSearchConfigSignature(
+            true,
+            listOf(matflixProvider, stremioProvider.copy(password = "new-auth-token")),
+        )
+        val skippedLibChanged = unifiedSearchConfigSignature(
+            true,
+            listOf(matflixProvider, stremioProvider.copy(skipLibraries = "uk.co.matflix.premium/movie/latest")),
+        )
+        val mergeDisabled = unifiedSearchConfigSignature(false, listOf(matflixProvider, stremioProvider))
+
+        assertTrue(base != disabled)
+        assertTrue(base != removed)
+        assertTrue(base != stremioReplacedUser)
+        assertTrue(base != stremioReplacedToken)
+        assertTrue(base != skippedLibChanged)
+        assertTrue(base != mergeDisabled)
+    }
+
+    @Test
+    fun inFlightValidationContextAndBoundedBrowseGroupRejectStaleState() {
+        val valid = StremioBrowseValidationContext(
+            expectedGen = 5L,
+            currentGen = 5L,
+            mergeEnabled = true,
+            expectedConfigSig = "cfgA",
+            currentConfigSig = "cfgA",
+            expectedVodRev = 12L,
+            currentVodRev = 12L,
+            expectedParentalSig = "false|false|false|A12",
+            currentParentalSig = "false|false|false|A12",
+        )
+        assertTrue(valid.isStillValid())
+        assertFalse(valid.copy(currentGen = 6L).isStillValid())
+        assertFalse(valid.copy(mergeEnabled = false).isStillValid())
+        assertFalse(valid.copy(currentConfigSig = "cfgB").isStillValid())
+        assertFalse(valid.copy(currentVodRev = 13L).isStillValid())
+        assertFalse(valid.copy(currentParentalSig = "true|true|true|A12").isStillValid())
+
+        val m1 = localMovie(1L, "One", 2021)
+        val m2 = localMovie(2L, "Two", 2022)
+        val m3 = localMovie(3L, "Three", 2023)
+        val g1 = UnifiedVodGroup(m1, listOf(UnifiedVodSourceOption(m1, "Matflix", null, false)), emptyList())
+        val g2 = UnifiedVodGroup(m2, listOf(UnifiedVodSourceOption(m2, "Matflix", null, false)), emptyList())
+        val g3 = UnifiedVodGroup(m3, listOf(UnifiedVodSourceOption(m3, "Matflix", null, false)), emptyList())
+
+        var map = emptyMap<Pair<Kind, Long>, UnifiedVodGroup>()
+        map = putBoundedBrowseGroup(map, m1.detailKey, g1, maxEntries = 2)
+        map = putBoundedBrowseGroup(map, m2.detailKey, g2, maxEntries = 2)
+        // Refreshing m1 moves it to newest so m2 is evicted when m3 is inserted.
+        map = putBoundedBrowseGroup(map, m1.detailKey, g1, maxEntries = 2)
+        map = putBoundedBrowseGroup(map, m3.detailKey, g3, maxEntries = 2)
+        assertEquals(2, map.size)
+        assertFalse(map.containsKey(m2.detailKey))
+        assertTrue(map.containsKey(m1.detailKey))
+        assertTrue(map.containsKey(m3.detailKey))
     }
 }
