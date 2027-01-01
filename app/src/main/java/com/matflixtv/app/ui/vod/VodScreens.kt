@@ -900,6 +900,7 @@ fun VodDetailScreen(
     val people = creditsMap[item.detailKey]?.people.orEmpty()
     val tmdbRecs = recsMap[item.detailKey].orEmpty()
     val shownTitle = item.displayTitle()
+    val removeTitlePrefixes = com.matflixtv.app.ui.LocalRemoveVodTitlePrefixes.current
     val context = androidx.compose.ui.platform.LocalContext.current
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
@@ -1012,7 +1013,10 @@ fun VodDetailScreen(
     fun playMovieWithQuality(title: String, startMs: Long, providerIdFilter: Long? = null) {
         launchQualityAwarePlay {
             val resolvedItem = vm.awaitMovieQualityDiscovery(navItem, item)
-            val resolvedTitle = resolvedItem.displayTitle().ifBlank { title }
+            val resolvedTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                resolvedItem.name,
+                removeTitlePrefixes,
+            ).ifBlank { title }
             val (options, preferredIdx) = vm.movieQualityOptions(resolvedItem, providerIdFilter = providerIdFilter)
             if (options.size >= 2) {
                 qualityPick = QualityPick(
@@ -1042,7 +1046,10 @@ fun VodDetailScreen(
                 ?: ep
             val resolvedTitle = context.getString(
                 R.string.vod_episode_title,
-                resolvedItem.displayTitle().ifBlank { shownTitle },
+                com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                    resolvedItem.name,
+                    removeTitlePrefixes,
+                ).ifBlank { shownTitle },
                 canonicalEp.season,
                 canonicalEp.number,
             )
