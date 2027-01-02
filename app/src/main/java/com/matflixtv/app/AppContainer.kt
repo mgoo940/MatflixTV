@@ -168,15 +168,19 @@ class AppContainer(context: Context) {
                     val prov = db.providerDao().get(id)
                     if (prov != null && prov.type == ProviderType.STREMIO) {
                         stremioSession.recordCatalogRefresh(id)
-                        if (db.providerDao().all().count { it.enabled && it.type == ProviderType.STREMIO } <= 1) {
-                            settings.markStremioCatalogMembershipRefreshDone()
-                        }
                     }
                     if (prov != null && !prov.type.mediaServer && settings.settings.first().autoLinkCatchUp) {
                         catchUpLinker.relink(id)
                     }
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e; failed("catch-up linking", e)
+                }
+            }
+        }, onSyncComplete = { id, result ->
+            if (result.isComplete) {
+                val enabledStremio = db.providerDao().all().filter { it.enabled && it.type == ProviderType.STREMIO }
+                if (enabledStremio.size == 1 && enabledStremio.first().id == id) {
+                    settings.markStremioCatalogMembershipRefreshDone()
                 }
             }
         }, onProviderRemoved = { id ->

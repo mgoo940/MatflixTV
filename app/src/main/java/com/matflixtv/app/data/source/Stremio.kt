@@ -691,31 +691,49 @@ class StremioSource(
 
     private suspend fun get(url: String) = http.json(json, Request.Builder().url(url).header("Accept", "application/json").build())
 
+    private fun JsonElement.requireMetasArray(): JsonArray {
+        val obj = this as? JsonObject
+            ?: throw StremioMalformedResponseException("Stremio catalog response is not a JSON object")
+        val metas = obj["metas"] as? JsonArray
+            ?: throw StremioMalformedResponseException("Stremio catalog response missing or malformed 'metas' array")
+        return metas
+    }
+
+    private data class CatalogItemsResult(
+        val metas: List<JsonElement>,
+        val partial: Boolean,
+    )
+
     /**
      * Fetches a Stremio catalogue up to [MAX] unique titles in add-on ranking order.
      *
+     * - Validates that every response contains a JSON `metas` array so missing or malformed payloads
+     *   are never treated as confirmed empty catalogues.
      * - Respects [StremioCatalog.supportsSkip] advertised by the manifest so fixed-length catalogues
      *   that do not declare `skip` finish after the first response without requesting `/skip=...`.
      * - Deduplicates items within the same catalogue while preserving ranking order.
      * - Stops cleanly on empty, short, repeated/stalled, or [MAX_CATALOG_PAGES]-bounded pages.
-     * - Preserves already-fetched pages when a subsequent pagination page (`skip > 0`) fails;
-     *   first-page failures still propagate so previously cached catalogue data is retained.
+     * - Marks the result [CatalogItemsResult.partial] = true when a subsequent pagination page (`skip > 0`)
+     *   fails or returns malformed data, while retaining already-fetched pages; first-page failures propagate
+     *   so previously cached catalogue memberships remain untouched.
      */
-    private suspend fun items(a: StremioAddon, c: StremioCatalog, fetched: (Int, Int?) -> Unit = { _, _ -> }): List<JsonElement> {
+    private suspend fun items(a: StremioAddon, c: StremioCatalog, fetched: (Int, Int?) -> Unit = { _, _ -> }): CatalogItemsResult {
         val out = ArrayList<JsonElement>()
         val seenIds = HashSet<String>()
         var rawSkip = 0
         var pageIndex = 0
+        var partial = false
         while (out.size < MAX && pageIndex < MAX_CATALOG_PAGES) {
             val url = "${a.base}/catalog/${c.type}/${c.id}" + (if (pageIndex == 0) "" else "/skip=$rawSkip") + ".json"
             val page = try {
-                get(url).arr("metas")
+                get(url).requireMetasArray()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 if (pageIndex == 0) throw t
+                partial = true
                 runCatching {
-                    android.util.Log.w("Stremio", "${a.name} ${c.name} page skip=$rawSkip failed (${t.javaClass.simpleName}); keeping ${out.size} fetched titles")
+                    android.util.Log.w("Stremio", "${a.name} ${c.name} page skip=$rawSkip failed (${t.javaClass.simpleName}); keeping ${out.size} fetched titles as partial")
                 }
                 break
             }
@@ -736,7 +754,7 @@ class StremioSource(
             if (addedThisPage == 0) break // repeated or stalled page: prevent infinite pagination
             if (page.size < 10) break // short page is the last
         }
-        return out.take(MAX)
+        return CatalogItemsResult(out.take(MAX), partial)
     }
 
     private fun year(m: JsonElement?) = (m.str("releaseInfo") ?: m.str("year"))?.take(4)?.toIntOrNull()
@@ -744,15 +762,38 @@ class StremioSource(
     private fun movie(m: JsonElement, cat: String?) = Movie(m.str("id")!!, cat, m.str("name").orEmpty(), m.str("poster"), year(m), rating(m), "${STREMIO_PLAY}movie/${m.str("id")}")
     private fun series(m: JsonElement, cat: String?) = Series(m.str("id")!!, cat, m.str("name").orEmpty(), m.str("poster"), year(m), rating(m))
 
-    /** The same title in several catalogs is kept once, in the first (a title has one category). */
-    private suspend fun <T> list(kind: Kind, make: (JsonElement, String) -> T): List<T> = coroutineScope {
+    private data class CatalogFetchOutcome<T>(
+        val key: String,
+        val items: List<T>,
+        val failed: Boolean,
+        val partial: Boolean,
+    )
+
+    /**
+     * Fetches all catalogues for [kind], preserving per-catalogue memberships across overlapping catalogues
+     * (deduplication is per-catalogue inside [items]) and reporting failed ([CatalogueFetch.keepCategories])
+     * and partially paginated ([CatalogueFetch.partialCategories]) catalogues accurately.
+     */
+    private suspend fun <T> fetchAllCatalogs(kind: Kind, make: (JsonElement, String) -> T): CatalogueFetch<T> = coroutineScope {
         val cats = catalogs(kind)
         val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
-        val rows = cats.map { (a, c) ->
+        val outcomes = cats.map { (a, c) ->
             async {
                 requestPermits.withPermit {
-                    c.key to try {
-                        items(a, c).also { checkSessionCurrent(session) }
+                    try {
+                        val result = items(a, c)
+                        checkSessionCurrent(session)
+                        if (result.partial) {
+                            failedCatalogCount.incrementAndGet()
+                            sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
+                                providerId = providerId,
+                                operation = "catalog",
+                                isAddon = true,
+                                expectedGeneration = session?.generation,
+                            )
+                        }
+                        val mapped = result.metas.filter { it.str("id") != null }.map { make(it, c.key) }
+                        CatalogFetchOutcome(c.key, mapped, failed = false, partial = result.partial)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (it: Throwable) {
@@ -764,14 +805,20 @@ class StremioSource(
                             isAddon = true,
                             expectedGeneration = session?.generation,
                         )
-                        emptyList()
+                        CatalogFetchOutcome<T>(c.key, emptyList(), failed = true, partial = false)
                     }
                 }
             }
         }.awaitAll()
         checkSessionCurrent(session)
-        rows.flatMap { (key, metas) -> metas.filter { it.str("id") != null }.map { it.str("id")!! to make(it, key) } }
-            .distinctBy { it.first }.map { it.second }
+        val keepCats = outcomes.filter { it.failed }.mapTo(LinkedHashSet()) { it.key }
+        val partialCats = outcomes.filter { it.partial }.mapTo(LinkedHashSet()) { it.key }
+        CatalogueFetch(
+            items = outcomes.flatMap { it.items },
+            partial = keepCats.isNotEmpty() || partialCats.isNotEmpty(),
+            keepCategories = keepCats,
+            partialCategories = partialCats,
+        )
     }
 
     override suspend fun liveCategories(): List<Category> = emptyList()
@@ -779,8 +826,12 @@ class StremioSource(
     override fun epgUrls(): List<String> = emptyList()
     override suspend fun vodCategories() = catalogs(Kind.MOVIE).map { (a, c) -> Category(c.key, "${c.name} · ${a.name}", Kind.MOVIE) }
     override suspend fun seriesCategories() = catalogs(Kind.SERIES).map { (a, c) -> Category(c.key, "${c.name} · ${a.name}", Kind.SERIES) }
-    override suspend fun movies() = list(Kind.MOVIE) { m, cat -> movie(m, cat) }
-    override suspend fun series() = list(Kind.SERIES) { m, cat -> series(m, cat) }
+    override suspend fun movies() = fetchAllCatalogs(Kind.MOVIE) { m, cat -> movie(m, cat) }.items
+    override suspend fun series() = fetchAllCatalogs(Kind.SERIES) { m, cat -> series(m, cat) }.items
+    override suspend fun fetchMovies(categories: List<Category>): CatalogueFetch<Movie> =
+        fetchAllCatalogs(Kind.MOVIE) { m, cat -> movie(m, cat) }
+    override suspend fun fetchSeries(categories: List<Category>): CatalogueFetch<Series> =
+        fetchAllCatalogs(Kind.SERIES) { m, cat -> series(m, cat) }
     // Catalogs are rankings (Popular, New…) with no "changed since": always the whole catalog (up to MAX).
     override suspend fun moviesIn(cat: String, since: Long?, fetched: (Int, Int?) -> Unit) = catalog(Kind.MOVIE, cat, fetched) { m, c -> movie(m, c) }
     override suspend fun seriesIn(cat: String, since: Long?, fetched: (Int, Int?) -> Unit) = catalog(Kind.SERIES, cat, fetched) { m, c -> series(m, c) }
@@ -788,9 +839,21 @@ class StremioSource(
         val (a, c) = catalogs(kind).first { it.second.key == cat }
         val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
         var failed = false
+        var partial = false
         val metas = requestPermits.withPermit {
             try {
-                items(a, c, fetched)
+                val result = items(a, c, fetched)
+                partial = result.partial
+                if (partial) {
+                    failedCatalogCount.incrementAndGet()
+                    sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
+                        providerId = providerId,
+                        operation = "catalog",
+                        isAddon = true,
+                        expectedGeneration = session?.generation,
+                    )
+                }
+                result.metas
             } catch (ce: CancellationException) {
                 throw ce
             } catch (it: Throwable) {
@@ -808,7 +871,7 @@ class StremioSource(
         }
         checkSessionCurrent(session)
         return metas.filter { it.str("id") != null }.map { make(it, cat) }.let {
-            LibraryPage(it, it.size, changesOnly = false, failed = failed)
+            LibraryPage(it, it.size, changesOnly = false, failed = failed, partial = partial)
         }
     }
 

@@ -162,7 +162,11 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                         c.providerRepository.syncIfStale(p.id, candidate.maxAge)
                     }
                     if (isStremio && res != null) {
-                        syncedStremioIds += p.id
+                        if (res.isComplete) {
+                            syncedStremioIds += p.id
+                        } else {
+                            Log.w(TAG, "Stremio catalogue sync incomplete for provider ${p.id} (incompleteCatalogs=${res.incompleteCatalogs}); retaining recovery flag for next scheduled refresh")
+                        }
                     }
                     if (res != null && !p.type.mediaServer) {
                         c.epgMatcher.rematch(p.id)
@@ -190,7 +194,11 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                                         c.providerRepository.syncIfStale(p.id, candidate.maxAge)
                                     }
                                     if (retryRes != null) {
-                                        syncedStremioIds += p.id
+                                        if (retryRes.isComplete) {
+                                            syncedStremioIds += p.id
+                                        } else {
+                                            Log.w(TAG, "Stremio catalogue sync retry incomplete for provider ${p.id} (incompleteCatalogs=${retryRes.incompleteCatalogs}); retaining recovery flag for next scheduled refresh")
+                                        }
                                     }
                                 } catch (retryErr: CancellationException) {
                                     throw retryErr

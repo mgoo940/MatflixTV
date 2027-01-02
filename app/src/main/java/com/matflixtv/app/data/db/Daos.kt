@@ -455,6 +455,8 @@ abstract class MovieDao {
     @Update abstract suspend fun update(m: MovieEntity)
     @Upsert abstract suspend fun upsert(list: List<MovieEntity>)
 
+    @Query("UPDATE movie SET categoryId = NULL WHERE id IN (:ids)")
+    abstract suspend fun clearCategoryIds(ids: List<Long>)
     @Query("DELETE FROM movie WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
     @Query("DELETE FROM movie WHERE id IN (:ids)")
     abstract suspend fun deleteIds(ids: List<Long>)
@@ -576,6 +578,8 @@ abstract class SeriesDao {
     abstract suspend fun episodes(seriesId: Long): List<EpisodeEntity>
     @Upsert abstract suspend fun upsertEpisodes(list: List<EpisodeEntity>)
 
+    @Query("UPDATE series SET categoryId = NULL WHERE id IN (:ids)")
+    abstract suspend fun clearCategoryIds(ids: List<Long>)
     @Query("DELETE FROM series WHERE providerId = :providerId") abstract suspend fun deleteForProvider(providerId: Long)
     @Query("DELETE FROM series WHERE id IN (:ids)")
     abstract suspend fun deleteIds(ids: List<Long>)

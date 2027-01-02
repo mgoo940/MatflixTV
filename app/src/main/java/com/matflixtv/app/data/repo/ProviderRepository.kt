@@ -83,6 +83,8 @@ class ProviderRepository(
     private val now: () -> Long = System::currentTimeMillis,
     /** Extra work after each catalogue sync (tv-logos matching); a failure here never fails the sync. */
     private val afterSync: suspend (Long) -> Unit = {},
+    /** Invoked after a catalogue sync finishes with its [SyncResult] (not called on kind clears); failures never fail the sync. */
+    private val onSyncComplete: suspend (Long, SyncResult) -> Unit = { _, _ -> },
     /** Cleanup hook run after a provider is removed (e.g. wiping encrypted Stremio add-on caches). */
     private val onProviderRemoved: suspend (Long) -> Unit = {},
 ) {
@@ -481,6 +483,7 @@ class ProviderRepository(
             }
             if (result != null) {
                 importResume(providerId, minGapMs = 0)
+                runOnSyncComplete(providerId, result)
                 runAfterSync(providerId)
             }
             inFlight.remove(providerId, candidate)
@@ -490,6 +493,16 @@ class ProviderRepository(
             inFlight.remove(providerId, candidate)
             candidate.deferred.completeExceptionally(t)
             throw t
+        }
+    }
+
+    private suspend fun runOnSyncComplete(providerId: Long, result: SyncResult) {
+        try {
+            onSyncComplete(providerId, result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("ProviderRepository", "sync completion hook failed: $e")
         }
     }
 

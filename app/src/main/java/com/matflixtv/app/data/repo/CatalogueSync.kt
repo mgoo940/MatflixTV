@@ -35,7 +35,11 @@ data class SyncResult(
     val newlyHidden: Int,
     /** Malformed source entries skipped (spec §7). */
     val skipped: Int = 0,
+    /** Number of catalogues that failed or returned only partial pagination pages during this sync. */
+    val incompleteCatalogs: Int = 0,
 ) {
+    /** True only when every applicable catalogue in this sync completed without failed or partial responses. */
+    val isComplete: Boolean get() = incompleteCatalogs == 0
     fun summary() = "$categories categories, $channels channels, $movies movies, $series series, $newlyHidden hidden, $skipped skipped."
 }
 
@@ -120,10 +124,28 @@ class CatalogueSync(
                 { it.remoteId },
                 { d, t -> step(Kind.MOVIE, "Downloading movies", d, t, liveSaved) },
             ) { c, s, f -> source.moviesIn(c, s, f) }
-            val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchMovies(cats)
-            syncMovies(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial, isStremio = isStremio) { d, t ->
-                step(Kind.MOVIE, "Saving movies", d, t, liveSaved)
+            val fetched = if (lib != null) {
+                CatalogueFetch(lib.items, keepCategories = lib.keep, partialCategories = lib.partial)
+            } else {
+                source.fetchMovies(cats)
             }
+            val incompleteCount = if (lib != null) {
+                lib.failed.size + lib.partial.size
+            } else {
+                val explicit = fetched.keepCategories.size + fetched.partialCategories.size
+                if (explicit > 0) explicit else if (fetched.partial) 1 else 0
+            }
+            syncMovies(
+                providerId,
+                cats,
+                fetched.items,
+                keepCats = fetched.keepCategories,
+                partialCats = fetched.partialCategories,
+                preserveExisting = fetched.partial,
+                isStremio = isStremio,
+            ) { d, t ->
+                step(Kind.MOVIE, "Saving movies", d, t, liveSaved)
+            }.copy(incompleteCatalogs = incompleteCount)
         }
         val vodSaved = listOf(liveSaved, if (vod.items > 0) "${n(vod.items)} movies" else "").filter { it.isNotEmpty() }.joinToString(", ")
         onProgress("Downloading series…" + if (vodSaved.isEmpty()) "" else " · $vodSaved saved")
@@ -135,10 +157,28 @@ class CatalogueSync(
                 { it.remoteId },
                 { d, t -> step(Kind.SERIES, "Downloading series", d, t, vodSaved) },
             ) { c, s, f -> source.seriesIn(c, s, f) }
-            val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchSeries(cats)
-            syncSeries(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial, isStremio = isStremio) { d, t ->
-                step(Kind.SERIES, "Saving series", d, t, vodSaved)
+            val fetched = if (lib != null) {
+                CatalogueFetch(lib.items, keepCategories = lib.keep, partialCategories = lib.partial)
+            } else {
+                source.fetchSeries(cats)
             }
+            val incompleteCount = if (lib != null) {
+                lib.failed.size + lib.partial.size
+            } else {
+                val explicit = fetched.keepCategories.size + fetched.partialCategories.size
+                if (explicit > 0) explicit else if (fetched.partial) 1 else 0
+            }
+            syncSeries(
+                providerId,
+                cats,
+                fetched.items,
+                keepCats = fetched.keepCategories,
+                partialCats = fetched.partialCategories,
+                preserveExisting = fetched.partial,
+                isStremio = isStremio,
+            ) { d, t ->
+                step(Kind.SERIES, "Saving series", d, t, vodSaved)
+            }.copy(incompleteCatalogs = incompleteCount)
         }
         Kind.entries.forEach { if (!loads(it)) clear(providerId, it) } // switched off mid-sync; cheap when already empty
         val result = SyncResult(
@@ -146,8 +186,9 @@ class CatalogueSync(
             channels = live.items, movies = vod.items, series = ser.items,
             newlyHidden = live.newlyHidden + vod.newlyHidden + ser.newlyHidden,
             skipped = source.skipped(),
+            incompleteCatalogs = live.incompleteCatalogs + vod.incompleteCatalogs + ser.incompleteCatalogs,
         )
-        Log.i(TAG, "Completed catalogue sync provider=$providerId categories=${result.categories} channels=${result.channels} movies=${result.movies} series=${result.series} newlyHidden=${result.newlyHidden} skipped=${result.skipped}")
+        Log.i(TAG, "Completed catalogue sync provider=$providerId categories=${result.categories} channels=${result.channels} movies=${result.movies} series=${result.series} newlyHidden=${result.newlyHidden} skipped=${result.skipped} incompleteCatalogs=${result.incompleteCatalogs}")
         return result
     }
 
@@ -156,8 +197,8 @@ class CatalogueSync(
         val isStremio = db.providerDao().get(providerId)?.type == ProviderType.STREMIO
         when (kind) {
             Kind.LIVE -> syncLive(providerId, emptyList(), emptyList())
-            Kind.MOVIE -> syncMovies(providerId, emptyList(), emptyList(), isStremio = isStremio)
-            Kind.SERIES -> syncSeries(providerId, emptyList(), emptyList(), isStremio = isStremio)
+            Kind.MOVIE -> syncMovies(providerId, emptyList(), emptyList(), isStremio = isStremio, clearing = true)
+            Kind.SERIES -> syncSeries(providerId, emptyList(), emptyList(), isStremio = isStremio, clearing = true)
         }
     }
 
@@ -175,8 +216,18 @@ class CatalogueSync(
         return (if (needed) cats + Category(UNCATEGORISED, "Uncategorised", kind) else cats) to resolve
     }
 
-    private data class KindResult(val categories: Int, val items: Int, val newlyHidden: Int)
-    private class Library<T>(val items: List<T>, val keep: Set<String>)
+    private data class KindResult(
+        val categories: Int,
+        val items: Int,
+        val newlyHidden: Int,
+        val incompleteCatalogs: Int = 0,
+    )
+    private class Library<T>(
+        val items: List<T>,
+        val keep: Set<String>,
+        val partial: Set<String> = emptySet(),
+        val failed: Set<String> = emptySet(),
+    )
 
     /**
      * A media server's titles library by library (null when [cats] is empty or the source can't). With [since], a library
@@ -197,13 +248,30 @@ class CatalogueSync(
             val p = fetch(c.remoteId, since, report(c.remoteId)) ?: return@async null
             val mine = have[c.remoteId].orEmpty()
             when {
-                p.failed -> Library<T>(emptyList(), setOf(c.remoteId))
-                !p.changesOnly -> Library(p.items, emptySet())
-                mine.size + p.items.count { id(it) !in mine } == p.total -> Library(p.items, setOf(c.remoteId))
-                else -> Library(fetch(c.remoteId, null, report(c.remoteId))!!.items, emptySet()) // something was removed: the whole library
+                p.failed -> Library<T>(emptyList(), keep = setOf(c.remoteId), failed = setOf(c.remoteId))
+                p.partial -> Library(p.items, keep = emptySet(), partial = setOf(c.remoteId))
+                !p.changesOnly -> Library(p.items, keep = emptySet())
+                mine.size + p.items.count { id(it) !in mine } == p.total -> Library(p.items, keep = setOf(c.remoteId))
+                else -> {
+                    val full = fetch(c.remoteId, null, report(c.remoteId))!! // something was removed: the whole library
+                    when {
+                        full.failed -> Library<T>(emptyList(), keep = setOf(c.remoteId), failed = setOf(c.remoteId))
+                        full.partial -> Library(full.items, keep = emptySet(), partial = setOf(c.remoteId))
+                        else -> Library(full.items, keep = emptySet())
+                    }
+                }
             }
         } }.awaitAll()
-        if (libs.any { it == null }) null else Library(libs.flatMap { it!!.items }, libs.flatMapTo(HashSet()) { it!!.keep })
+        if (libs.any { it == null }) {
+            null
+        } else {
+            Library(
+                items = libs.flatMap { it!!.items },
+                keep = libs.flatMapTo(HashSet()) { it!!.keep },
+                partial = libs.flatMapTo(HashSet()) { it!!.partial },
+                failed = libs.flatMapTo(HashSet()) { it!!.failed },
+            )
+        }
     }
     private data class CatResult(
         val idByRemote: Map<String, Long>,
@@ -366,18 +434,23 @@ class CatalogueSync(
     }
 
     /**
-     * [keepCats]: categories whose stored titles not in [movies] stay (unchanged media server libraries or protected categories).
+     * [keepCats]: categories whose stored titles not in [movies] stay (unchanged media server libraries or failed catalogues).
+     * [partialCats]: categories with partially fetched pagination pages; newly fetched titles are incorporated while previously cached memberships are retained.
      * [preserveExisting]: true for partial/incomplete responses; skips all deletions of movies, categories, favourites, and progress.
+     * [clearing]: true only when explicitly clearing a disabled kind; allows pruning Stremio user data along with the disabled kind.
      */
     private suspend fun syncMovies(
         providerId: Long,
         cats: List<Category>,
         movies: List<com.matflixtv.app.data.model.Movie>,
         keepCats: Set<String> = emptySet(),
+        partialCats: Set<String> = emptySet(),
         preserveExisting: Boolean = false,
         isStremio: Boolean = false,
+        clearing: Boolean = false,
         saved: (Int, Int) -> Unit = { _, _ -> },
     ): KindResult {
+        val protectedCats = if (partialCats.isEmpty()) keepCats else keepCats + partialCats
         val unique = movies.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(
             cats,
@@ -392,7 +465,7 @@ class CatalogueSync(
         } else {
             emptySet()
         }
-        var c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, keepCats, deleteMissing = false) }
+        var c = db.withTransaction { syncCategories(providerId, Kind.MOVIE, allCats, preserveExisting, protectedCats, deleteMissing = false) }
         val existing = HashMap<String, MovieEntity>(existingList.size * 4 / 3 + 1)
         for (e in existingList) existing[e.remoteId] = e
         val t = now()
@@ -457,14 +530,15 @@ class CatalogueSync(
             membershipsWritten = allMemberships.size
             val allCatRemotes = allCats.mapTo(HashSet()) { it.remoteId }
             val clearCatIds = if (preserveExisting) {
-                membershipsByCat.keys.toList()
+                if (protectedCats.isEmpty()) emptyList()
+                else allCatRemotes.filter { it !in protectedCats }.mapNotNull { c.idByRemote[it] }
             } else {
-                val refreshedCatIds = allCatRemotes.filter { it !in keepCats }.mapNotNull { c.idByRemote[it] }
-                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in keepCats }.values
+                val refreshedCatIds = allCatRemotes.filter { it !in protectedCats }.mapNotNull { c.idByRemote[it] }
+                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in protectedCats }.values
                 (refreshedCatIds + removedCatIds).distinct()
             }
             db.withTransaction {
-                if (!preserveExisting && allCats.isEmpty() && keepCats.isEmpty()) {
+                if (!preserveExisting && allCats.isEmpty() && protectedCats.isEmpty()) {
                     dao.deleteCategoryMembershipsForProvider(providerId)
                 } else if (clearCatIds.isNotEmpty()) {
                     clearCatIds.chunked(SQL_DELETE_CHUNK).forEach { dao.deleteCategoryMemberships(it) }
@@ -480,10 +554,11 @@ class CatalogueSync(
         currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
-            val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
-            // while they have favourites or watch progress.
-            val protectedUncategorisedIds = if (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || movies.isNotEmpty())) {
+            val keepIds = protectedCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
+            // Protect titles with user data (favourites, Continue Watching, watch history):
+            // - Stremio (during sync): retain canonical row as uncategorised/on-demand (categoryId = null) while user data exists.
+            // - Non-Stremio: retain existing on-demand persisted remote search titles (originally categoryId == null).
+            val protectedUserDataIds = if (!clearing && (isStremio || (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || movies.isNotEmpty())))) {
                 val favIds = db.favouriteDao().list(providerId, Kind.MOVIE).map { it.itemId }
                 val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.MOVIE }.map { it.itemId }
                 (favIds + progIds).toHashSet()
@@ -491,11 +566,31 @@ class CatalogueSync(
                 emptySet()
             }
             val gone = ArrayList<Long>()
+            val detachCategoryIds = ArrayList<Long>()
             for (e in existingList) {
                 val keptByMembership = isStremio && e.id in survivingMemberIds
-                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
-                    gone += e.id
+                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds) {
+                    val keepForUserData = if (isStremio) {
+                        e.id in protectedUserDataIds
+                    } else {
+                        e.id in originallyNullCategoryIds && e.id in protectedUserDataIds
+                    }
+                    if (keepForUserData) {
+                        if (isStremio && e.categoryId != null) {
+                            detachCategoryIds += e.id
+                        }
+                    } else {
+                        gone += e.id
+                    }
                 }
+            }
+            var dIdx = 0
+            while (dIdx < detachCategoryIds.size) {
+                currentCoroutineContext().ensureActive()
+                val end = minOf(dIdx + SQL_DELETE_CHUNK, detachCategoryIds.size)
+                val ids = detachCategoryIds.subList(dIdx, end)
+                db.withTransaction { dao.clearCategoryIds(ids) }
+                dIdx = end
             }
             var gIdx = 0
             while (gIdx < gone.size) {
@@ -510,12 +605,12 @@ class CatalogueSync(
                 gIdx = end
             }
             currentCoroutineContext().ensureActive()
-            c = pruneMissingCategories(providerId, Kind.MOVIE, allCats, keepCats, c)
+            c = pruneMissingCategories(providerId, Kind.MOVIE, allCats, protectedCats, c)
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting")
+        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting partialCats=${partialCats.size}")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 
@@ -524,10 +619,13 @@ class CatalogueSync(
         cats: List<Category>,
         series: List<com.matflixtv.app.data.model.Series>,
         keepCats: Set<String> = emptySet(),
+        partialCats: Set<String> = emptySet(),
         preserveExisting: Boolean = false,
         isStremio: Boolean = false,
+        clearing: Boolean = false,
         saved: (Int, Int) -> Unit = { _, _ -> },
     ): KindResult {
+        val protectedCats = if (partialCats.isEmpty()) keepCats else keepCats + partialCats
         val unique = series.distinctBy { it.remoteId }
         val (allCats, resolve) = withUncategorised(
             cats,
@@ -541,7 +639,7 @@ class CatalogueSync(
         } else {
             emptySet()
         }
-        var c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, keepCats, deleteMissing = false) }
+        var c = db.withTransaction { syncCategories(providerId, Kind.SERIES, allCats, preserveExisting, protectedCats, deleteMissing = false) }
         val existing = HashMap<String, SeriesEntity>(existingList.size * 4 / 3 + 1)
         for (e in existingList) existing[e.remoteId] = e
         val t = now()
@@ -606,14 +704,15 @@ class CatalogueSync(
             membershipsWritten = allMemberships.size
             val allCatRemotes = allCats.mapTo(HashSet()) { it.remoteId }
             val clearCatIds = if (preserveExisting) {
-                membershipsByCat.keys.toList()
+                if (protectedCats.isEmpty()) emptyList()
+                else allCatRemotes.filter { it !in protectedCats }.mapNotNull { c.idByRemote[it] }
             } else {
-                val refreshedCatIds = allCatRemotes.filter { it !in keepCats }.mapNotNull { c.idByRemote[it] }
-                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in keepCats }.values
+                val refreshedCatIds = allCatRemotes.filter { it !in protectedCats }.mapNotNull { c.idByRemote[it] }
+                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in protectedCats }.values
                 (refreshedCatIds + removedCatIds).distinct()
             }
             db.withTransaction {
-                if (!preserveExisting && allCats.isEmpty() && keepCats.isEmpty()) {
+                if (!preserveExisting && allCats.isEmpty() && protectedCats.isEmpty()) {
                     dao.deleteCategoryMembershipsForProvider(providerId)
                 } else if (clearCatIds.isNotEmpty()) {
                     clearCatIds.chunked(SQL_DELETE_CHUNK).forEach { dao.deleteCategoryMemberships(it) }
@@ -629,10 +728,11 @@ class CatalogueSync(
         currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
-            val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
-            // Protect on-demand persisted remote search titles (which had categoryId == null prior to category pruning)
-            // while they have favourites or watch progress.
-            val protectedUncategorisedIds = if (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || series.isNotEmpty())) {
+            val keepIds = protectedCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
+            // Protect titles with user data (favourites, Continue Watching, watch history, episode progress):
+            // - Stremio (during sync): retain canonical row as uncategorised/on-demand (categoryId = null) while user data exists.
+            // - Non-Stremio: retain existing on-demand persisted remote search titles (originally categoryId == null).
+            val protectedUserDataIds = if (!clearing && (isStremio || (originallyNullCategoryIds.isNotEmpty() && (cats.isNotEmpty() || series.isNotEmpty())))) {
                 val favIds = db.favouriteDao().list(providerId, Kind.SERIES).map { it.itemId }
                 val progIds = db.progressDao().all(providerId).filter { it.kind == Kind.SERIES }.map { it.itemId }
                 (favIds + progIds).toHashSet()
@@ -640,11 +740,31 @@ class CatalogueSync(
                 emptySet()
             }
             val gone = ArrayList<Long>()
+            val detachCategoryIds = ArrayList<Long>()
             for (e in existingList) {
                 val keptByMembership = isStremio && e.id in survivingMemberIds
-                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
-                    gone += e.id
+                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds) {
+                    val keepForUserData = if (isStremio) {
+                        e.id in protectedUserDataIds
+                    } else {
+                        e.id in originallyNullCategoryIds && e.id in protectedUserDataIds
+                    }
+                    if (keepForUserData) {
+                        if (isStremio && e.categoryId != null) {
+                            detachCategoryIds += e.id
+                        }
+                    } else {
+                        gone += e.id
+                    }
                 }
+            }
+            var dIdx = 0
+            while (dIdx < detachCategoryIds.size) {
+                currentCoroutineContext().ensureActive()
+                val end = minOf(dIdx + SQL_DELETE_CHUNK, detachCategoryIds.size)
+                val ids = detachCategoryIds.subList(dIdx, end)
+                db.withTransaction { dao.clearCategoryIds(ids) }
+                dIdx = end
             }
             var gIdx = 0
             while (gIdx < gone.size) {
@@ -659,12 +779,12 @@ class CatalogueSync(
                 gIdx = end
             }
             currentCoroutineContext().ensureActive()
-            c = pruneMissingCategories(providerId, Kind.SERIES, allCats, keepCats, c)
+            c = pruneMissingCategories(providerId, Kind.SERIES, allCats, protectedCats, c)
         } else {
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting")
+        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting partialCats=${partialCats.size}")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 }

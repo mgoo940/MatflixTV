@@ -71,11 +71,17 @@ data class EpisodeMarkers(
  * When [partial] is true, the response was incomplete (for example, malformed records were skipped
  * or one or more per-category fallback requests failed or were omitted due to bounds). Sync writes
  * fresh/updated items without deleting previously stored items, favourites, or watch history.
+ *
+ * [keepCategories] lists categories whose fetches failed completely (retain all cached data).
+ * [partialCategories] lists categories whose fetches succeeded only partially (for example, a later
+ * pagination page failed): newly fetched items are incorporated while previously cached memberships
+ * for those categories are retained.
  */
 data class CatalogueFetch<T>(
     val items: List<T>,
     val partial: Boolean = false,
     val keepCategories: Set<String> = emptySet(),
+    val partialCategories: Set<String> = emptySet(),
 )
 
 /** An external subtitle file: [url] may hold PASS_TOKEN (the player puts the login back); [language] ISO code or null. */
@@ -88,5 +94,15 @@ data class ProgressReport(val kind: com.matflixtv.app.data.model.Kind, val remot
 /** A part-watched movie ([episode] "") or episode of series [remoteId], as the server last saw it ([at] epoch ms). */
 data class ResumePoint(val kind: com.matflixtv.app.data.model.Kind, val remoteId: String, val episode: String, val positionMs: Long, val durationMs: Long, val at: Long)
 
-/** A library's titles; [changesOnly] = only those changed since the asked time, out of [total] the library holds now. [failed] = fetching this catalogue failed transiently, so previously cached items in this category must be retained. */
-class LibraryPage<T>(val items: List<T>, val total: Int, val changesOnly: Boolean, val failed: Boolean = false)
+/**
+ * A library's titles; [changesOnly] = only those changed since the asked time, out of [total] the library holds now.
+ * [failed] = fetching this catalogue failed completely, so previously cached items in this category must be retained.
+ * [partial] = some items were fetched before a later page failed, so fetched items should be incorporated while previously cached memberships are retained.
+ */
+class LibraryPage<T>(
+    val items: List<T>,
+    val total: Int,
+    val changesOnly: Boolean,
+    val failed: Boolean = false,
+    val partial: Boolean = false,
+)
