@@ -656,11 +656,21 @@ class SettingsRepository(private val prefs: DataStore<Preferences>) {
         this[introDbEnabled] = s.introDbEnabled
     }
 
+    /** True once existing Stremio installations have completed the one-time catalogue membership recovery refresh. */
+    suspend fun isStremioCatalogMembershipRefreshDone(): Boolean =
+        prefs.data.first()[KEY_STREMIO_CATALOG_MEMBERSHIP_REFRESH_V1] == true
+
+    /** Marks the one-time Stremio catalogue membership recovery refresh as completed for this installation. */
+    suspend fun markStremioCatalogMembershipRefreshDone() {
+        prefs.edit { it[KEY_STREMIO_CATALOG_MEMBERSHIP_REFRESH_V1] = true }
+    }
+
     companion object {
         internal val KEY_POSTER_SOURCE_V132_MIGRATED = booleanPreferencesKey("poster_source_v132_migrated")
         internal val KEY_RANDOMISE_CATALOGUES_V141_MIGRATED = booleanPreferencesKey("randomise_playlist_catalogues_v141_migrated")
         internal val KEY_RANDOMISE_CATALOGUES_EXPLICIT = booleanPreferencesKey("randomise_playlist_catalogues_explicit")
         internal val KEY_REMOTE_BUTTONS_FRESH_DEFAULT_INIT = booleanPreferencesKey("remote_buttons_fresh_default_v1")
+        internal val KEY_STREMIO_CATALOG_MEMBERSHIP_REFRESH_V1 = booleanPreferencesKey("stremio_catalog_membership_refresh_v1")
         private val KEY_UPDATER_LAST_INSTALLED_VERSION = stringPreferencesKey("last_installed_version")
         private val KEY_UPDATER_LAST_INSTALLED_VERSION_CODE = intPreferencesKey("last_installed_version_code")
 

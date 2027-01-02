@@ -168,6 +168,9 @@ class AppContainer(context: Context) {
                     val prov = db.providerDao().get(id)
                     if (prov != null && prov.type == ProviderType.STREMIO) {
                         stremioSession.recordCatalogRefresh(id)
+                        if (db.providerDao().all().count { it.enabled && it.type == ProviderType.STREMIO } <= 1) {
+                            settings.markStremioCatalogMembershipRefreshDone()
+                        }
                     }
                     if (prov != null && !prov.type.mediaServer && settings.settings.first().autoLinkCatchUp) {
                         catchUpLinker.relink(id)

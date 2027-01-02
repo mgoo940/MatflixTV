@@ -8,12 +8,13 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 
 @Database(
-    version = 37,
+    version = 38,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6), AutoMigration(from = 6, to = 7), AutoMigration(from = 7, to = 8), AutoMigration(from = 8, to = 9), AutoMigration(from = 9, to = 10), AutoMigration(from = 10, to = 11), AutoMigration(from = 11, to = 12), AutoMigration(from = 12, to = 13), AutoMigration(from = 13, to = 14), AutoMigration(from = 14, to = 15), AutoMigration(from = 15, to = 16), AutoMigration(from = 16, to = 17), AutoMigration(from = 17, to = 18), AutoMigration(from = 18, to = 19), AutoMigration(from = 19, to = 20, spec = AppDatabase.MergeSettingsGlobal::class), AutoMigration(from = 20, to = 21), AutoMigration(from = 21, to = 22), AutoMigration(from = 22, to = 23), AutoMigration(from = 23, to = 24, spec = AppDatabase.SortByColumn::class), AutoMigration(from = 24, to = 25), AutoMigration(from = 25, to = 26), AutoMigration(from = 26, to = 27), AutoMigration(from = 27, to = 28), AutoMigration(from = 28, to = 29), AutoMigration(from = 29, to = 30), AutoMigration(from = 30, to = 31), AutoMigration(from = 31, to = 32), AutoMigration(from = 32, to = 33), AutoMigration(from = 33, to = 34), AutoMigration(from = 34, to = 35)] /* 13 (a programme index) was never released: 11 -> 14 skips it, see MIGRATION_11_14 */, // 4: (providerId, categoryId) on movie/series for fast category counts
     entities = [
         ProviderEntity::class, CategoryEntity::class, ChannelEntity::class, MovieEntity::class,
-        SeriesEntity::class, EpisodeEntity::class, EpgSourceEntity::class, EpgChannelEntity::class,
+        SeriesEntity::class, MovieCategoryEntity::class, SeriesCategoryEntity::class,
+        EpisodeEntity::class, EpgSourceEntity::class, EpgChannelEntity::class,
         ProgrammeEntity::class, EpgLinkEntity::class, NameRuleEntity::class, HideRuleEntity::class,
         FavouriteEntity::class, ProgressEntity::class, RecentChannelEntity::class, ReminderEntity::class,
         CustomGroupEntity::class, CustomGroupChannelEntity::class, CatchUpLinkEntity::class,
@@ -70,7 +71,7 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "iptv.db")
-                .addMigrations(MIGRATION_11_14, MIGRATION_35_36, MIGRATION_36_37)
+                .addMigrations(MIGRATION_11_14, MIGRATION_35_36, MIGRATION_36_37, MIGRATION_37_38)
                 .build()
 
         /** 0.5.0 -> 0.5.1: only the playlist's contentOff. Room takes this longest step, so released installs never
@@ -138,6 +139,67 @@ abstract class AppDatabase : RoomDatabase() {
                         `deletedAt` INTEGER NOT NULL,
                         PRIMARY KEY(`fileKey`)
                     )""".trimIndent(),
+                )
+            }
+        }
+
+        /**
+         * 37 -> 38: adds `movie_category` and `series_category` many-to-many membership tables for
+         * Stremio catalogues and backfills existing Stremio `movie.categoryId` / `series.categoryId`
+         * rows without modifying IPTV playlists, favourites, progress, EPG, or recordings.
+         */
+        val MIGRATION_37_38 = object : androidx.room.migration.Migration(37, 38) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `movie_category` (
+                        `providerId` INTEGER NOT NULL,
+                        `categoryId` INTEGER NOT NULL,
+                        `movieId` INTEGER NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        PRIMARY KEY(`categoryId`, `movieId`),
+                        FOREIGN KEY(`providerId`) REFERENCES `provider`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`categoryId`) REFERENCES `category`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`movieId`) REFERENCES `movie`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_movie_category_providerId_categoryId_position` ON `movie_category` (`providerId`, `categoryId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_movie_category_categoryId_position` ON `movie_category` (`categoryId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_movie_category_movieId` ON `movie_category` (`movieId`)")
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `series_category` (
+                        `providerId` INTEGER NOT NULL,
+                        `categoryId` INTEGER NOT NULL,
+                        `seriesId` INTEGER NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        PRIMARY KEY(`categoryId`, `seriesId`),
+                        FOREIGN KEY(`providerId`) REFERENCES `provider`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`categoryId`) REFERENCES `category`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`seriesId`) REFERENCES `series`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_series_category_providerId_categoryId_position` ON `series_category` (`providerId`, `categoryId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_series_category_categoryId_position` ON `series_category` (`categoryId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_series_category_seriesId` ON `series_category` (`seriesId`)")
+
+                // Backfill existing Stremio memberships using SQLite 3.9-compatible SQL (Fire OS 6 / API 25 safe).
+                db.execSQL(
+                    """INSERT OR IGNORE INTO `movie_category` (`providerId`, `categoryId`, `movieId`, `position`)
+                       SELECT m.`providerId`, m.`categoryId`, m.`id`,
+                              CASE WHEN m.`id` > 2147483647 THEN 2147483647 ELSE m.`id` END
+                       FROM `movie` m
+                       JOIN `provider` p ON p.`id` = m.`providerId`
+                       JOIN `category` c ON c.`id` = m.`categoryId`
+                       WHERE p.`type` = 'STREMIO' AND m.`categoryId` IS NOT NULL""".trimIndent(),
+                )
+                db.execSQL(
+                    """INSERT OR IGNORE INTO `series_category` (`providerId`, `categoryId`, `seriesId`, `position`)
+                       SELECT s.`providerId`, s.`categoryId`, s.`id`,
+                              CASE WHEN s.`id` > 2147483647 THEN 2147483647 ELSE s.`id` END
+                       FROM `series` s
+                       JOIN `provider` p ON p.`id` = s.`providerId`
+                       JOIN `category` c ON c.`id` = s.`categoryId`
+                       WHERE p.`type` = 'STREMIO' AND s.`categoryId` IS NOT NULL""".trimIndent(),
                 )
             }
         }

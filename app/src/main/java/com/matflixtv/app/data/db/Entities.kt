@@ -184,6 +184,58 @@ data class SeriesEntity(
     val genre: String? = null,
 )
 
+/**
+ * Many-to-many catalogue membership for Stremio movies.
+ * Keeps a single canonical [MovieEntity] per `(providerId, remoteId)` while preserving each
+ * Stremio catalogue's own membership and ranking [position].
+ */
+@Entity(
+    tableName = "movie_category",
+    primaryKeys = ["categoryId", "movieId"],
+    foreignKeys = [
+        ForeignKey(entity = ProviderEntity::class, parentColumns = ["id"], childColumns = ["providerId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = CategoryEntity::class, parentColumns = ["id"], childColumns = ["categoryId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = MovieEntity::class, parentColumns = ["id"], childColumns = ["movieId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [
+        Index(value = ["providerId", "categoryId", "position"]),
+        Index(value = ["categoryId", "position"]),
+        Index(value = ["movieId"]),
+    ],
+)
+data class MovieCategoryEntity(
+    val providerId: Long,
+    val categoryId: Long,
+    val movieId: Long,
+    val position: Int,
+)
+
+/**
+ * Many-to-many catalogue membership for Stremio series.
+ * Keeps a single canonical [SeriesEntity] per `(providerId, remoteId)` while preserving each
+ * Stremio catalogue's own membership and ranking [position].
+ */
+@Entity(
+    tableName = "series_category",
+    primaryKeys = ["categoryId", "seriesId"],
+    foreignKeys = [
+        ForeignKey(entity = ProviderEntity::class, parentColumns = ["id"], childColumns = ["providerId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = CategoryEntity::class, parentColumns = ["id"], childColumns = ["categoryId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = SeriesEntity::class, parentColumns = ["id"], childColumns = ["seriesId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [
+        Index(value = ["providerId", "categoryId", "position"]),
+        Index(value = ["categoryId", "position"]),
+        Index(value = ["seriesId"]),
+    ],
+)
+data class SeriesCategoryEntity(
+    val providerId: Long,
+    val categoryId: Long,
+    val seriesId: Long,
+    val position: Int,
+)
+
 /** Seasons are derived from [season]; there is no season table. */
 @Entity(
     tableName = "episode",

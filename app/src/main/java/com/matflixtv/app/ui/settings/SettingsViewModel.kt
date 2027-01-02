@@ -50,6 +50,7 @@ import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.CustomGroupEntity
 import com.matflixtv.app.data.db.EpgSourceEntity
 import com.matflixtv.app.data.db.ProviderEntity
+import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.epg.clearGuide
 import com.matflixtv.app.data.model.Kind
 import com.matflixtv.app.data.repo.CategoryRepository
@@ -450,10 +451,15 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun categoryRowsOf(p: Long, k: Kind): Flow<List<CategoryRow>> {
+        val providerType = c.db.providerDao().observe(p).map { it?.type }.distinctUntilChanged()
         val counts: Flow<List<CategoryCount>> = when (k) {
             Kind.LIVE -> c.db.channelDao().observeCounts(p)
-            Kind.MOVIE -> c.db.movieDao().observeCounts(p)
-            Kind.SERIES -> c.db.seriesDao().observeCounts(p)
+            Kind.MOVIE -> providerType.flatMapLatest { type ->
+                if (type == ProviderType.STREMIO) c.db.movieDao().observeMembershipCounts(p) else c.db.movieDao().observeCounts(p)
+            }
+            Kind.SERIES -> providerType.flatMapLatest { type ->
+                if (type == ProviderType.STREMIO) c.db.seriesDao().observeMembershipCounts(p) else c.db.seriesDao().observeCounts(p)
+            }
         }
         val strip = c.db.providerDao().observe(p).map { parseStripList(it?.categoryStrip.orEmpty()) }
         return combine(c.db.categoryDao().observeAll(p, k), counts, strip) { cats, n, s ->

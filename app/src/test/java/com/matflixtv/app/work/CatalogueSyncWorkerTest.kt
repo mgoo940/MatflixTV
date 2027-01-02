@@ -93,5 +93,28 @@ class CatalogueSyncWorkerTest {
         assertFalse(due.first { it.provider.id == 1L }.forceOnLaunch)
         assertTrue(due.first { it.provider.id == 4L }.forceOnLaunch)
     }
-}
 
+    @Test fun providersDueForSyncForceStremioRefreshOnlyTargetsStremio() {
+        val now = 1_000_000_000L
+        val recent = now - 60_000L // all synced 1 minute ago
+        val xtream = provider(1L, ProviderType.XTREAM, enabled = true, lastSync = recent)
+        val plex = provider(2L, ProviderType.PLEX, enabled = true, lastSync = recent)
+        val stremioEnabled = provider(3L, ProviderType.STREMIO, enabled = true, lastSync = recent)
+        val stremioDisabled = provider(4L, ProviderType.STREMIO, enabled = false, lastSync = recent)
+        val stremioExpired = provider(5L, ProviderType.STREMIO, enabled = true, lastSync = recent)
+
+        val due = CatalogueSyncWorker.providersDueForSync(
+            providers = listOf(xtream, plex, stremioEnabled, stremioDisabled, stremioExpired),
+            isLaunch = true,
+            mediaServerUpdateOnStart = false,
+            playlistUpdateHours = 24,
+            serverUpdateHours = 24,
+            nowMs = now,
+            isSyncing = { false },
+            isAuthInvalidated = { it.id == 5L },
+            forceStremioRefresh = true,
+        )
+        assertEquals(listOf(3L), due.map { it.provider.id })
+        assertTrue(due.single().forceOnLaunch)
+    }
+}

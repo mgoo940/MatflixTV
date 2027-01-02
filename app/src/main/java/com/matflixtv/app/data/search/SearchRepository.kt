@@ -15,6 +15,7 @@ import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.ChannelEntity
 import com.matflixtv.app.data.db.SearchRow
 import com.matflixtv.app.data.db.ProgrammeEntity
+import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.db.SQL_CHUNK
 import com.matflixtv.app.data.epg.effectiveOffsetMinutes
 import com.matflixtv.app.data.model.Kind
@@ -49,18 +50,22 @@ class SearchRepository(private val db: AppDatabase) {
     private val writes = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     init {
-        db.invalidationTracker.addObserver(object : InvalidationTracker.Observer(arrayOf("provider", "category", "channel", "movie", "series")) {
-            override fun onInvalidated(tables: Set<String>) {
-                tables.forEach { t -> writes.merge(t, 1L, Long::plus) }
-                version.update { it + 1 }
-                if ("movie" in tables || "category" in tables || "provider" in tables) {
-                    _vodMovieRevision.update { it + 1 }
+        db.invalidationTracker.addObserver(
+            object : InvalidationTracker.Observer(
+                arrayOf("provider", "category", "channel", "movie", "series", "movie_category", "series_category"),
+            ) {
+                override fun onInvalidated(tables: Set<String>) {
+                    tables.forEach { t -> writes.merge(t, 1L, Long::plus) }
+                    version.update { it + 1 }
+                    if ("movie" in tables || "movie_category" in tables || "category" in tables || "provider" in tables) {
+                        _vodMovieRevision.update { it + 1 }
+                    }
+                    if ("series" in tables || "series_category" in tables || "category" in tables || "provider" in tables) {
+                        _vodSeriesRevision.update { it + 1 }
+                    }
                 }
-                if ("series" in tables || "category" in tables || "provider" in tables) {
-                    _vodSeriesRevision.update { it + 1 }
-                }
-            }
-        })
+            },
+        )
     }
 
     /** Writes seen so far to [table] ("category", "channel"…), for callers caching their own results. */
@@ -74,6 +79,7 @@ class SearchRepository(private val db: AppDatabase) {
     }
 
     private fun tableOf(kind: Kind) = when (kind) { Kind.LIVE -> "channel"; Kind.MOVIE -> "movie"; Kind.SERIES -> "series" }
+    private fun membershipTableOf(kind: Kind): String? = when (kind) { Kind.LIVE -> null; Kind.MOVIE -> "movie_category"; Kind.SERIES -> "series_category" }
 
     private class Entry(val id: Long, val folded: String, val number: Int?, val categoryId: Long?)
     private class Index(val key: String, val entries: List<Entry>)
@@ -98,7 +104,8 @@ class SearchRepository(private val db: AppDatabase) {
     private val vodQueryCache = java.util.concurrent.ConcurrentHashMap<Kind, CachedVodMatches>()
 
     private fun indexKey(kind: Kind, strip: List<String>): String =
-        listOf("provider", "category", tableOf(kind)).joinToString(",") { "${writes[it] ?: 0}" } + "|" +
+        listOfNotNull("provider", "category", tableOf(kind), membershipTableOf(kind))
+            .joinToString(",") { "${writes[it] ?: 0}" } + "|" +
             (if (kind == Kind.LIVE) strip.joinToString("\u001f") else "")
 
     /** Builds the name indexes ahead of the first query without blocking an active per-kind lookup on another kind. */
@@ -325,12 +332,23 @@ class SearchRepository(private val db: AppDatabase) {
     /** Ranked ids of the matches. */
     private suspend fun find(providerId: Long, kind: Kind, strip: List<String>, words: List<String>, categoryId: Long?): List<Long> {
         val entries = index(providerId, kind, strip)
+        val memberIds: Set<Long>? = if (categoryId != null && kind != Kind.LIVE && db.providerDao().get(providerId)?.type == ProviderType.STREMIO) {
+            val ids = if (kind == Kind.MOVIE) db.movieDao().memberIdsInCategory(categoryId) else db.seriesDao().memberIdsInCategory(categoryId)
+            ids.toHashSet()
+        } else {
+            null
+        }
         return withContext(Dispatchers.Default) {
             val hits = ArrayList<Hit<Long>>()
             var seen = 0
             for (e in entries) {
                 if ((++seen and 511) == 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if ((categoryId == null || e.categoryId == categoryId) && matchesAll(e.folded, words)) {
+                val inCategory = when {
+                    categoryId == null -> true
+                    memberIds != null -> e.id in memberIds
+                    else -> e.categoryId == categoryId
+                }
+                if (inCategory && matchesAll(e.folded, words)) {
                     hits += Hit(e.id, e.folded, e.number)
                 }
             }
@@ -348,10 +366,11 @@ class SearchRepository(private val db: AppDatabase) {
             // Read before loading: a write during the build bumps it again, so the next query rebuilds.
             val key = indexKey(kind, strip)
             cache[pair]?.takeIf { it.key == key }?.let { return@withLock it.entries }
+            val isStremio = kind != Kind.LIVE && db.providerDao().get(providerId)?.type == ProviderType.STREMIO
             val rows: List<SearchRow> = when (kind) {
                 Kind.LIVE -> db.channelDao().searchable(providerId)
-                Kind.MOVIE -> db.movieDao().searchable(providerId)
-                Kind.SERIES -> db.seriesDao().searchable(providerId)
+                Kind.MOVIE -> if (isStremio) db.movieDao().searchableByMembership(providerId) else db.movieDao().searchable(providerId)
+                Kind.SERIES -> if (isStremio) db.seriesDao().searchableByMembership(providerId) else db.seriesDao().searchable(providerId)
             }
             val entries = withContext(Dispatchers.Default) {
                 val out = ArrayList<Entry>(rows.size)

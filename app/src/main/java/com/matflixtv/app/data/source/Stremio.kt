@@ -378,7 +378,14 @@ fun addonManifest(typed: String): String? {
 
 data class StremioLink(val code: String, val url: String)
 
-data class StremioCatalog(val key: String, val type: String, val id: String, val name: String, val kind: Kind)
+data class StremioCatalog(
+    val key: String,
+    val type: String,
+    val id: String,
+    val name: String,
+    val kind: Kind,
+    val supportsSkip: Boolean = false,
+)
 
 /** One add-on: where it lives, what it lists and whether it answers streams / details for a type and id. */
 data class StremioAddon(
@@ -426,7 +433,9 @@ data class StremioAddon(
                 val typeStr = c.str("type") ?: return@mapNotNull null
                 val kind = when (typeStr) { "movie" -> Kind.MOVIE; "series" -> Kind.SERIES; else -> return@mapNotNull null }
                 val cid = c.str("id") ?: return@mapNotNull null
-                val catObj = StremioCatalog("$id/$typeStr/$cid", typeStr, cid, c.str("name") ?: cid, kind)
+                val supportsSkip = c.arr("extra").any { e -> (e as? JsonObject)?.str("name") == "skip" } ||
+                    c.arr("extraSupported").any { (it as? JsonPrimitive)?.contentOrNull == "skip" }
+                val catObj = StremioCatalog("$id/$typeStr/$cid", typeStr, cid, c.str("name") ?: cid, kind, supportsSkip = supportsSkip)
                 val supportsSearch = c.arr("extra").any { e -> (e as? JsonObject)?.str("name") == "search" } ||
                     c.arr("extraSupported").any { (it as? JsonPrimitive)?.contentOrNull == "search" } ||
                     c.arr("extraRequired").any { (it as? JsonPrimitive)?.contentOrNull == "search" }
@@ -682,15 +691,50 @@ class StremioSource(
 
     private suspend fun get(url: String) = http.json(json, Request.Builder().url(url).header("Accept", "application/json").build())
 
-    /** Every page of a catalog, up to [MAX] titles (Cinemeta's Popular never ends). */
+    /**
+     * Fetches a Stremio catalogue up to [MAX] unique titles in add-on ranking order.
+     *
+     * - Respects [StremioCatalog.supportsSkip] advertised by the manifest so fixed-length catalogues
+     *   that do not declare `skip` finish after the first response without requesting `/skip=...`.
+     * - Deduplicates items within the same catalogue while preserving ranking order.
+     * - Stops cleanly on empty, short, repeated/stalled, or [MAX_CATALOG_PAGES]-bounded pages.
+     * - Preserves already-fetched pages when a subsequent pagination page (`skip > 0`) fails;
+     *   first-page failures still propagate so previously cached catalogue data is retained.
+     */
     private suspend fun items(a: StremioAddon, c: StremioCatalog, fetched: (Int, Int?) -> Unit = { _, _ -> }): List<JsonElement> {
         val out = ArrayList<JsonElement>()
-        while (out.size < MAX) {
-            val page = get("${a.base}/catalog/${c.type}/${c.id}" + (if (out.isEmpty()) "" else "/skip=${out.size}") + ".json").arr("metas")
+        val seenIds = HashSet<String>()
+        var rawSkip = 0
+        var pageIndex = 0
+        while (out.size < MAX && pageIndex < MAX_CATALOG_PAGES) {
+            val url = "${a.base}/catalog/${c.type}/${c.id}" + (if (pageIndex == 0) "" else "/skip=$rawSkip") + ".json"
+            val page = try {
+                get(url).arr("metas")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (pageIndex == 0) throw t
+                runCatching {
+                    android.util.Log.w("Stremio", "${a.name} ${c.name} page skip=$rawSkip failed (${t.javaClass.simpleName}); keeping ${out.size} fetched titles")
+                }
+                break
+            }
             if (page.isEmpty()) break
-            out += page
+            var addedThisPage = 0
+            for (el in page) {
+                val id = el.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                if (seenIds.add(id)) {
+                    out += el
+                    addedThisPage++
+                    if (out.size >= MAX) break
+                }
+            }
             fetched(minOf(out.size, MAX), null)
-            if (page.size < 10) break // a short page is the last
+            rawSkip += page.size
+            pageIndex++
+            if (!c.supportsSkip) break
+            if (addedThisPage == 0) break // repeated or stalled page: prevent infinite pagination
+            if (page.size < 10) break // short page is the last
         }
         return out.take(MAX)
     }
@@ -744,21 +788,23 @@ class StremioSource(
         val (a, c) = catalogs(kind).first { it.second.key == cat }
         val session = sessionManager?.takeIf { providerId > 0L }?.captureSession(providerId, activeAuthKey)
         var failed = false
-        val metas = try {
-            items(a, c, fetched)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (it: Throwable) {
-            failed = true
-            failedCatalogCount.incrementAndGet()
-            runCatching { android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})") }
-            sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
-                providerId = providerId,
-                operation = "catalog",
-                isAddon = true,
-                expectedGeneration = session?.generation,
-            )
-            emptyList()
+        val metas = requestPermits.withPermit {
+            try {
+                items(a, c, fetched)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (it: Throwable) {
+                failed = true
+                failedCatalogCount.incrementAndGet()
+                runCatching { android.util.Log.w("Stremio", "${a.name} ${c.name} failed (${it.javaClass.simpleName})") }
+                sessionManager?.takeIf { providerId > 0L }?.recordTransientError(
+                    providerId = providerId,
+                    operation = "catalog",
+                    isAddon = true,
+                    expectedGeneration = session?.generation,
+                )
+                emptyList()
+            }
         }
         checkSessionCurrent(session)
         return metas.filter { it.str("id") != null }.map { make(it, cat) }.let {
@@ -1073,7 +1119,10 @@ class StremioSource(
         }
     }
 
-    companion object { const val MAX = 500 }
+    companion object {
+        const val MAX = 500
+        internal const val MAX_CATALOG_PAGES = 50
+    }
 }
 
 /**

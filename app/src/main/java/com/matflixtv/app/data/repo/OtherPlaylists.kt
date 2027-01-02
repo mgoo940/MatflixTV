@@ -12,6 +12,7 @@ import com.matflixtv.app.data.catalogue.parseStripList
 import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.ProviderEntity
+import com.matflixtv.app.data.db.ProviderType
 import com.matflixtv.app.data.model.Kind
 
 /** A playlist other than the active one with its visible, non-empty categories of one kind: a section of the rails. */
@@ -33,13 +34,14 @@ fun otherPlaylists(db: AppDatabase, activeId: Flow<Long?>, kind: Flow<Kind>, ord
             else combine(list.map { p -> section(db, p, k) }) { s -> s.filter { it.categories.isNotEmpty() } }
         }
 
-private fun sectionKey(p: ProviderEntity) = listOf(p.id, p.name, p.contentOff, p.categoryStrip, p.enabled)
+private fun sectionKey(p: ProviderEntity) = listOf(p.id, p.name, p.type, p.contentOff, p.categoryStrip, p.enabled)
 
 private fun section(db: AppDatabase, p: ProviderEntity, k: Kind): Flow<OtherPlaylist> {
+    val isStremio = p.type == ProviderType.STREMIO
     val counts = when (k) {
         Kind.LIVE -> db.channelDao().observeCounts(p.id)
-        Kind.MOVIE -> db.movieDao().observeCounts(p.id)
-        Kind.SERIES -> db.seriesDao().observeCounts(p.id)
+        Kind.MOVIE -> if (isStremio) db.movieDao().observeMembershipCounts(p.id) else db.movieDao().observeCounts(p.id)
+        Kind.SERIES -> if (isStremio) db.seriesDao().observeMembershipCounts(p.id) else db.seriesDao().observeCounts(p.id)
     }
     val strip = parseStripList(p.categoryStrip)
     return combine(db.categoryDao().observeVisible(p.id, k), counts.map { n -> n.associate { it.categoryId to it.n } }) { cats, n ->

@@ -245,6 +245,8 @@ class ProviderRepository(
             db.progressDao().deleteForProvider(id)
             // Items before categories: the provider's cascade deleted categories first, which set every movie's and
             // channel's category to null (a write per row) just before deleting those rows anyway. Twice the work.
+            db.movieDao().deleteCategoryMembershipsForProvider(id)
+            db.seriesDao().deleteCategoryMembershipsForProvider(id)
             db.channelDao().deleteForProvider(id)
             db.movieDao().deleteForProvider(id)
             db.seriesDao().deleteForProvider(id)

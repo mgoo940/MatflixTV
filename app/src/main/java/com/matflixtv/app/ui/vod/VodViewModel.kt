@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -283,6 +284,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     val kind = MutableStateFlow(Kind.MOVIE)
     // Rows key on the id only: the provider row also changes on every sync and name clean-up edit.
     private val providerId = provider.filterNotNull().map { it.id }.distinctUntilChanged()
+    private val providerKey = provider.filterNotNull().map { it.id to it.type }.distinctUntilChanged()
 
     private val categoryStrip = provider.map { com.matflixtv.app.data.catalogue.parseStripList(it?.categoryStrip.orEmpty()) }.distinctUntilChanged()
 
@@ -431,9 +433,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     // Fills the TMDB cache in the background (does nothing without a key, or with both switches off, or while a run goes).
     init { viewModelScope.launch { val s = c.settings.settings.first(); c.autoLibrary.start(c.background, s.tmdbKey, s.vodAutoLibrary, s.vodTrending) } }
 
-    val categories: StateFlow<List<RailCategory>> = combine(providerId, kind) { p, k -> p to k }
-        .flatMapLatest { (p, k) ->
-            val counts = if (k == Kind.MOVIE) c.db.movieDao().observeCounts(p) else c.db.seriesDao().observeCounts(p)
+    val categories: StateFlow<List<RailCategory>> = combine(providerKey, kind) { (p, type), k -> Triple(p, type, k) }
+        .flatMapLatest { (p, type, k) ->
+            val isStremio = type == ProviderType.STREMIO
+            val counts = if (k == Kind.MOVIE) {
+                if (isStremio) c.db.movieDao().observeMembershipCounts(p) else c.db.movieDao().observeCounts(p)
+            } else {
+                if (isStremio) c.db.seriesDao().observeMembershipCounts(p) else c.db.seriesDao().observeCounts(p)
+            }
             combine(c.db.categoryDao().observeVisible(p, k), counts, categoryStrip, continueWatching, c.settings.settings.map { it.vodRecentlyAdded }.distinctUntilChanged()) { cats, n, strip, cont, recent ->
                 val byId = n.associate { it.categoryId to it.n }
                 val shown = cats.map { RailCategory(it.cleaned(strip), byId[it.id] ?: 0) }.filter { it.count > 0 }
@@ -2190,9 +2197,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         // Non-sensitive diagnostic summary whenever active provider, kind, category visibility, or display counts change.
         viewModelScope.launch {
             data class VodDiag(val providerId: Long, val kind: Kind, val totalCats: Int, val visibleCats: Int, val hiddenCats: Int, val visibleItems: Int, val totalItems: Int)
-            combine(providerId, kind) { p, k -> p to k }
-                .flatMapLatest { (p, k) ->
-                    val counts = if (k == Kind.MOVIE) c.db.movieDao().observeCounts(p) else c.db.seriesDao().observeCounts(p)
+            combine(providerKey, kind) { (p, type), k -> Triple(p, type, k) }
+                .flatMapLatest { (p, type, k) ->
+                    val isStremio = type == ProviderType.STREMIO
+                    val counts = if (k == Kind.MOVIE) {
+                        if (isStremio) c.db.movieDao().observeMembershipCounts(p) else c.db.movieDao().observeCounts(p)
+                    } else {
+                        if (isStremio) c.db.seriesDao().observeMembershipCounts(p) else c.db.seriesDao().observeCounts(p)
+                    }
                     combine(c.db.categoryDao().observeAll(p, k), counts) { allCats, countRows ->
                         val byId = countRows.associate { it.categoryId to it.n }
                         val visibleCats = allCats.filter { !it.hidden }
@@ -2238,8 +2250,15 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         if (categoryId == TRENDING_ID) return deduplicateAndRegisterLocalCatalogue(items(k, autoFor(k).trending.take(limit)))
         if (categoryId <= GENRE_BASE) return deduplicateAndRegisterLocalCatalogue(items(k, autoFor(k).genres[(GENRE_BASE - categoryId).toInt()].orEmpty().take(limit)))
         if (categoryId == RECENT_ID) return inCategories(k, categories.value.map { it.category.id }.filter { it >= 0 }, minOf(limit, GRID_LIMIT), "ADDED")
-        val s = c.settings.settings.first()
         val providerType = resolveCategoryProviderType(categoryId)
+        if (providerType == ProviderType.STREMIO) {
+            return if (k == Kind.MOVIE) {
+                c.db.movieDao().inCategoryByMembership(categoryId, limit).map { it.item().copy(categoryId = categoryId) }
+            } else {
+                c.db.seriesDao().inCategoryByMembership(categoryId, limit).map { it.item().copy(categoryId = categoryId) }
+            }
+        }
+        val s = c.settings.settings.first()
         val order = com.matflixtv.app.data.db.resolveEffectiveVodOrder(
             providerType = providerType,
             vodSort = s.vodSort,
@@ -2253,7 +2272,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
             if (k == Kind.MOVIE) c.db.movieDao().inCategory(categoryId, limit, order.name).map { it.item() }
             else c.db.seriesDao().inCategory(categoryId, limit, order.name).map { it.item() }
         }
-        return if (providerType == ProviderType.STREMIO) raw else deduplicateAndRegisterLocalCatalogue(raw)
+        return deduplicateAndRegisterLocalCatalogue(raw)
     }
 
     private suspend fun resolveCategoryProviderType(categoryId: Long): ProviderType? {
@@ -2268,9 +2287,14 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     // shortcut: All as one list covers this playlist only (the rows view adds the other playlists in use); widen if asked.
     private suspend fun inCategories(k: Kind, ids: List<Long>, limit: Int = GRID_LIMIT, sort: String? = null): List<VodItem> {
         if (ids.isEmpty()) return emptyList()
+        val isStremio = provider.value?.type == ProviderType.STREMIO
         val raw = if (sort != null) {
-            if (k == Kind.MOVIE) c.db.movieDao().inCategories(ids, limit, sort).map { it.item() }
-            else c.db.seriesDao().inCategories(ids, limit, sort).map { it.item() }
+            when {
+                isStremio && k == Kind.MOVIE -> c.db.movieDao().inCategoriesByMembership(ids, limit, sort).map { it.item() }
+                isStremio -> c.db.seriesDao().inCategoriesByMembership(ids, limit, sort).map { it.item() }
+                k == Kind.MOVIE -> c.db.movieDao().inCategories(ids, limit, sort).map { it.item() }
+                else -> c.db.seriesDao().inCategories(ids, limit, sort).map { it.item() }
+            }
         } else {
             val s = c.settings.settings.first()
             val order = com.matflixtv.app.data.db.resolveEffectiveVodOrder(
@@ -2283,11 +2307,15 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (k == Kind.MOVIE) c.db.movieDao().inCategoriesRandom(ids, limit, 0, seed.seedA, seed.seedB).map { it.item() }
                 else c.db.seriesDao().inCategoriesRandom(ids, limit, 0, seed.seedA, seed.seedB).map { it.item() }
             } else {
-                if (k == Kind.MOVIE) c.db.movieDao().inCategories(ids, limit, order.name).map { it.item() }
-                else c.db.seriesDao().inCategories(ids, limit, order.name).map { it.item() }
+                when {
+                    isStremio && k == Kind.MOVIE -> c.db.movieDao().inCategoriesByMembership(ids, limit, order.name).map { it.item() }
+                    isStremio -> c.db.seriesDao().inCategoriesByMembership(ids, limit, order.name).map { it.item() }
+                    k == Kind.MOVIE -> c.db.movieDao().inCategories(ids, limit, order.name).map { it.item() }
+                    else -> c.db.seriesDao().inCategories(ids, limit, order.name).map { it.item() }
+                }
             }
         }
-        return if (provider.value?.type == ProviderType.STREMIO) raw else deduplicateAndRegisterLocalCatalogue(raw)
+        return if (isStremio) raw else deduplicateAndRegisterLocalCatalogue(raw)
     }
 
     private suspend fun items(k: Kind, ids: List<Long>): List<VodItem> {
@@ -2512,7 +2540,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val (iptvEpisodeSets, stremioOutcome) = kotlinx.coroutines.coroutineScope {
             val iptvDeferreds = orderedIptvSources.map { opt ->
                 val isPrimary = opt.item.providerId == item.providerId && opt.item.remoteId == item.remoteId
-                kotlinx.coroutines.async(Dispatchers.IO) {
+                async(Dispatchers.IO) {
                     val eps = com.matflixtv.app.data.search.resolveRawSeriesVariantEpisodes(
                         variantKey = opt.item.detailKey,
                         rawCache = rawSeriesEpisodes,
@@ -2558,7 +2586,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            val stremioDeferred = kotlinx.coroutines.async(Dispatchers.IO) {
+            val stremioDeferred = async(Dispatchers.IO) {
                 var stremioMeta: com.matflixtv.app.data.model.SeriesDetail? = null
                 var stremioPair: Pair<VodItem, List<Episode>>? = null
                 if (mergeSearch.value) {
@@ -3334,6 +3362,13 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     suspend fun pickerItems(k: Kind, categoryId: Long?, limit: Int = 80): List<VodItem> = withContext(Dispatchers.IO) {
         if (categoryId == null) {
             return@withContext continueWatchingOf(k).first().take(limit)
+        }
+        if (resolveCategoryProviderType(categoryId) == ProviderType.STREMIO) {
+            return@withContext if (k == Kind.MOVIE) {
+                c.db.movieDao().inCategoryByMembership(categoryId, limit).map { it.item().copy(categoryId = categoryId) }
+            } else {
+                c.db.seriesDao().inCategoryByMembership(categoryId, limit).map { it.item().copy(categoryId = categoryId) }
+            }
         }
         val sort = c.settings.settings.first().vodSort.name
         if (k == Kind.MOVIE) {

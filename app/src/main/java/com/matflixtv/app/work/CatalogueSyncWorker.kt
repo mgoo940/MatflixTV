@@ -100,8 +100,14 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
         val s = c.settings.settings.first()
         c.stremioSession.ensureLoaded()
         val nowMs = System.currentTimeMillis()
+        val allProviders = c.db.providerDao().all()
+        val needsStremioRefresh = !c.settings.isStremioCatalogMembershipRefreshDone()
+        val enabledStremioIds = allProviders
+            .filter { it.enabled && it.type == com.matflixtv.app.data.db.ProviderType.STREMIO }
+            .map { it.id }
+            .toSet()
         val due = providersDueForSync(
-            providers = c.db.providerDao().all(),
+            providers = allProviders,
             isLaunch = isLaunch,
             mediaServerUpdateOnStart = s.mediaServerUpdateOnStart,
             playlistUpdateHours = s.playlistUpdateHours,
@@ -112,6 +118,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                 p.type == com.matflixtv.app.data.db.ProviderType.STREMIO &&
                     c.stremioSession.isInvalidated(p.id, p.password.orEmpty())
             },
+            forceStremioRefresh = needsStremioRefresh,
         )
         // Never start a foreground service when there is no due work — avoids short-lived FGS races
         // (ForegroundServiceDidNotStartInTimeException) and unnecessary wakeups.
@@ -130,6 +137,7 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
 
         var failed = false
         var iptvSynced = false
+        val syncedStremioIds = HashSet<Long>()
         try {
             for (candidate in due) {
                 val p = candidate.provider
@@ -153,6 +161,9 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                     } else {
                         c.providerRepository.syncIfStale(p.id, candidate.maxAge)
                     }
+                    if (isStremio && res != null) {
+                        syncedStremioIds += p.id
+                    }
                     if (res != null && !p.type.mediaServer) {
                         c.epgMatcher.rematch(p.id)
                         iptvSynced = true
@@ -173,10 +184,13 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                             com.matflixtv.app.data.source.StremioAuthConfirmOutcome.AUTO_RECONNECTED -> {
                                 Log.i(TAG, "Catalogue sync recovered Stremio session for provider ${p.id}; retrying sync once")
                                 try {
-                                    if (candidate.forceOnLaunch) {
+                                    val retryRes = if (candidate.forceOnLaunch) {
                                         c.providerRepository.syncNow(p.id)
                                     } else {
                                         c.providerRepository.syncIfStale(p.id, candidate.maxAge)
+                                    }
+                                    if (retryRes != null) {
+                                        syncedStremioIds += p.id
                                     }
                                 } catch (retryErr: CancellationException) {
                                     throw retryErr
@@ -199,6 +213,9 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
                         Log.w(TAG, "Catalogue sync failed for provider ${p.id} error=${e::class.simpleName}")
                     }
                 }
+            }
+            if (needsStremioRefresh && enabledStremioIds.isNotEmpty() && syncedStremioIds.containsAll(enabledStremioIds)) {
+                c.settings.markStremioCatalogMembershipRefreshDone()
             }
             if (iptvSynced && c.settings.settings.first().epgUpdateOnPlaylistChange) {
                 EpgRefreshWorker.runNow(applicationContext, automatic = true)
@@ -280,13 +297,15 @@ class CatalogueSyncWorker(context: Context, params: WorkerParameters) : Coroutin
             nowMs: Long,
             isSyncing: (Long) -> Boolean,
             isAuthInvalidated: (ProviderEntity) -> Boolean = { false },
+            forceStremioRefresh: Boolean = false,
         ): List<SyncCandidate> {
             val seenXtream = HashSet<com.matflixtv.app.data.repo.XtreamAccountKey>()
             return providers.mapNotNull { p ->
                 if (!p.enabled || isSyncing(p.id) || isAuthInvalidated(p)) return@mapNotNull null
                 val xtreamKey = p.xtreamAccountKey()
                 if (xtreamKey != null && !seenXtream.add(xtreamKey)) return@mapNotNull null
-                val forceOnLaunch = shouldForceMediaServerSyncOnLaunch(p.type.mediaServer, isLaunch, mediaServerUpdateOnStart)
+                val forceStremio = forceStremioRefresh && p.type == com.matflixtv.app.data.db.ProviderType.STREMIO
+                val forceOnLaunch = forceStremio || shouldForceMediaServerSyncOnLaunch(p.type.mediaServer, isLaunch, mediaServerUpdateOnStart)
                 // 30 min early still counts: the periodic run may start a little before the period is up.
                 val intervalHours = (if (p.type.mediaServer) serverUpdateHours else playlistUpdateHours).coerceAtLeast(1)
                 val maxAge = intervalHours.hours - 30.minutes

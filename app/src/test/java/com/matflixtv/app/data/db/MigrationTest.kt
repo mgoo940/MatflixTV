@@ -452,6 +452,94 @@ class MigrationTest {
             }
         }
     }
+
+    @Test fun v37ToV38CreatesStremioMembershipTablesBackfillsStremioAndPreservesAllData() {
+        val dbName = "migration-test-37-38-stremio-memberships"
+        helper.createDatabase(dbName, 37).use { db ->
+            // Xtream IPTV provider + Stremio provider
+            db.execSQL(
+                "INSERT INTO provider (id,name,type,url,username,password,userAgent,streamFormat,epgOverrideUrls,lastSync,nameStrip,categoryStrip,maxConnections,contentOff,enabled,catchUpOffsetMinutes) " +
+                    "VALUES (1,'Matflix IPTV','XTREAM','https://matflixtv.xyz','alice','enc:v1:abc','MatflixUA','TS','',1700000000000,'','',2,'',1,0)"
+            )
+            db.execSQL(
+                "INSERT INTO provider (id,name,type,url,username,password,userAgent,streamFormat,epgOverrideUrls,lastSync,nameStrip,categoryStrip,maxConnections,contentOff,enabled,catchUpOffsetMinutes) " +
+                    "VALUES (2,'Matflix Premium','STREMIO','https://api.strem.io','alice@example.com','enc:v1:stremio',NULL,'TS','',1700000000000,'','',NULL,'',1,0)"
+            )
+            // Categories for Xtream and Stremio
+            db.execSQL("INSERT INTO category (id,providerId,kind,remoteId,name,sortOrder,hidden,locked,pinned,sortBy,parentalLock) VALUES (10,1,'MOVIE','xt-mov','Action',0,0,0,0,'PLAYLIST',0)")
+            db.execSQL("INSERT INTO category (id,providerId,kind,remoteId,name,sortOrder,hidden,locked,pinned,sortBy,parentalLock) VALUES (11,1,'SERIES','xt-ser','Drama',0,0,0,0,'PLAYLIST',0)")
+            db.execSQL("INSERT INTO category (id,providerId,kind,remoteId,name,sortOrder,hidden,locked,pinned,sortBy,parentalLock) VALUES (20,2,'MOVIE','addon/movie/latest','Latest',0,0,0,0,'PLAYLIST',0)")
+            db.execSQL("INSERT INTO category (id,providerId,kind,remoteId,name,sortOrder,hidden,locked,pinned,sortBy,parentalLock) VALUES (21,2,'MOVIE','addon/movie/top25','Top 25 Movies',1,0,0,0,'PLAYLIST',0)")
+            db.execSQL("INSERT INTO category (id,providerId,kind,remoteId,name,sortOrder,hidden,locked,pinned,sortBy,parentalLock) VALUES (22,2,'SERIES','addon/series/latest','Latest Series',0,0,0,0,'PLAYLIST',0)")
+            // Movies and Series (both Xtream and Stremio, plus one uncategorised Stremio movie)
+            db.execSQL("INSERT INTO movie (id,providerId,categoryId,remoteId,name,poster,year,rating,streamUrl,addedAt) VALUES (101,1,10,'xt-m1','Heat','https://img/heat.jpg',1995,8.3,'https://matflixtv.xyz/movie/101.mp4',1700000001000)")
+            db.execSQL("INSERT INTO series (id,providerId,categoryId,remoteId,name,poster,year,rating,addedAt) VALUES (102,1,11,'xt-s1','The Wire','https://img/wire.jpg',2002,9.3,1700000002000)")
+            db.execSQL("INSERT INTO movie (id,providerId,categoryId,remoteId,name,poster,year,rating,streamUrl,addedAt) VALUES (201,2,20,'tt0113277','Heat','https://img/heat.jpg',1995,8.3,'stremio:movie/tt0113277',1700000003000)")
+            db.execSQL("INSERT INTO movie (id,providerId,categoryId,remoteId,name,poster,year,rating,streamUrl,addedAt) VALUES (202,2,NULL,'tt0000001','Uncategorised',NULL,2020,7.0,'stremio:movie/tt0000001',1700000004000)")
+            db.execSQL("INSERT INTO series (id,providerId,categoryId,remoteId,name,poster,year,rating,addedAt) VALUES (301,2,22,'tt11280740','Severance','https://img/sev.jpg',2022,8.7,1700000005000)")
+            // Favourites & Continue Watching progress on Stremio items
+            db.execSQL("INSERT INTO favourite (providerId,kind,itemId,addedAt,sortOrder) VALUES (2,'MOVIE',201,1700000006000,0)")
+            db.execSQL("INSERT INTO progress (providerId,kind,itemId,episode,positionMs,durationMs,updatedAt,completed) VALUES (2,'SERIES',301,'tt11280740:1:1',900000,3400000,1700000007000,0)")
+        }
+
+        helper.runMigrationsAndValidate(dbName, 38, true, AppDatabase.MIGRATION_37_38).use { db ->
+            // Verify all 6 new indexes exist
+            db.query(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name IN (" +
+                    "'index_movie_category_providerId_categoryId_position'," +
+                    "'index_movie_category_categoryId_position'," +
+                    "'index_movie_category_movieId'," +
+                    "'index_series_category_providerId_categoryId_position'," +
+                    "'index_series_category_categoryId_position'," +
+                    "'index_series_category_seriesId'" +
+                    ")"
+            ).use { c -> assertEquals(6, c.count) }
+
+            // Only Stremio rows with non-null categoryId were backfilled; Xtream rows were NOT inserted
+            db.query("SELECT providerId, categoryId, movieId FROM movie_category").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals(2L, c.getLong(0))
+                assertEquals(20L, c.getLong(1))
+                assertEquals(201L, c.getLong(2))
+            }
+            db.query("SELECT providerId, categoryId, seriesId FROM series_category").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals(2L, c.getLong(0))
+                assertEquals(22L, c.getLong(1))
+                assertEquals(301L, c.getLong(2))
+            }
+
+            // All existing v37 rows (Xtream, Stremio, favourites, progress) preserved intact
+            db.query("SELECT count(*) FROM movie").use { c -> c.moveToFirst(); assertEquals(3, c.getInt(0)) }
+            db.query("SELECT count(*) FROM series").use { c -> c.moveToFirst(); assertEquals(2, c.getInt(0)) }
+            db.query("SELECT itemId FROM favourite WHERE providerId = 2").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(201L, c.getLong(0))
+            }
+            db.query("SELECT positionMs FROM progress WHERE providerId = 2 AND itemId = 301").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(900000L, c.getLong(0))
+            }
+
+            // Re-running MIGRATION_37_38 is idempotent
+            AppDatabase.MIGRATION_37_38.migrate(db)
+            db.query("SELECT count(*) FROM movie_category").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+            db.query("SELECT count(*) FROM series_category").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+
+            // Multi-category membership insert + FK CASCADE on category delete
+            db.execSQL("PRAGMA foreign_keys=ON")
+            db.execSQL("INSERT INTO movie_category (providerId, categoryId, movieId, position) VALUES (2, 21, 201, 0)")
+            db.query("SELECT count(*) FROM movie_category WHERE movieId = 201").use { c -> c.moveToFirst(); assertEquals(2, c.getInt(0)) }
+            db.execSQL("DELETE FROM category WHERE id = 21")
+            db.query("SELECT count(*) FROM movie_category WHERE movieId = 201").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+            // Deleting provider 2 cascades remaining Stremio memberships cleanly
+            db.execSQL("DELETE FROM provider WHERE id = 2")
+            db.query("SELECT count(*) FROM movie_category").use { c -> c.moveToFirst(); assertEquals(0, c.getInt(0)) }
+            db.query("SELECT count(*) FROM series_category").use { c -> c.moveToFirst(); assertEquals(0, c.getInt(0)) }
+        }
+    }
 }
 
 

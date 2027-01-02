@@ -9,7 +9,10 @@ import com.matflixtv.app.data.catalogue.matchesLanguage
 import com.matflixtv.app.data.db.AppDatabase
 import com.matflixtv.app.data.db.CategoryEntity
 import com.matflixtv.app.data.db.ChannelEntity
+import com.matflixtv.app.data.db.MovieCategoryEntity
 import com.matflixtv.app.data.db.MovieEntity
+import com.matflixtv.app.data.db.ProviderType
+import com.matflixtv.app.data.db.SeriesCategoryEntity
 import com.matflixtv.app.data.db.SeriesEntity
 import com.matflixtv.app.data.model.Category
 import com.matflixtv.app.data.model.Kind
@@ -99,6 +102,7 @@ class CatalogueSync(
             onStage(SyncStage.Loading(k, done, total))
             onProgress("$what… ${n(done)}" + (total?.let { " of ${n(it)}" } ?: "") + (if (savedSoFar.isEmpty()) "" else " · $savedSoFar saved"))
         }
+        val isStremio = db.providerDao().get(providerId)?.type == ProviderType.STREMIO
         onProgress("Downloading channels…")
         val live = kind(Kind.LIVE, source::liveCategories) { cats ->
             val fetched = source.fetchLiveChannels(cats)
@@ -109,18 +113,30 @@ class CatalogueSync(
         val liveSaved = if (live.items > 0) "${n(live.items)} channels" else ""
         onProgress("Downloading movies…" + if (liveSaved.isEmpty()) "" else " · $liveSaved saved")
         val vod = kind(Kind.MOVIE, source::vodCategories) { cats ->
-            val lib = byLibrary(cats, { db.movieDao().byCategory(providerId) }, since, { it.remoteId }, { d, t -> step(Kind.MOVIE, "Downloading movies", d, t, liveSaved) }) { c, s, f -> source.moviesIn(c, s, f) }
+            val lib = byLibrary(
+                cats,
+                { if (isStremio) db.movieDao().byCategoryMembership(providerId) else db.movieDao().byCategory(providerId) },
+                since,
+                { it.remoteId },
+                { d, t -> step(Kind.MOVIE, "Downloading movies", d, t, liveSaved) },
+            ) { c, s, f -> source.moviesIn(c, s, f) }
             val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchMovies(cats)
-            syncMovies(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial) { d, t ->
+            syncMovies(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial, isStremio = isStremio) { d, t ->
                 step(Kind.MOVIE, "Saving movies", d, t, liveSaved)
             }
         }
         val vodSaved = listOf(liveSaved, if (vod.items > 0) "${n(vod.items)} movies" else "").filter { it.isNotEmpty() }.joinToString(", ")
         onProgress("Downloading series…" + if (vodSaved.isEmpty()) "" else " · $vodSaved saved")
         val ser = kind(Kind.SERIES, source::seriesCategories) { cats ->
-            val lib = byLibrary(cats, { db.seriesDao().byCategory(providerId) }, since, { it.remoteId }, { d, t -> step(Kind.SERIES, "Downloading series", d, t, vodSaved) }) { c, s, f -> source.seriesIn(c, s, f) }
+            val lib = byLibrary(
+                cats,
+                { if (isStremio) db.seriesDao().byCategoryMembership(providerId) else db.seriesDao().byCategory(providerId) },
+                since,
+                { it.remoteId },
+                { d, t -> step(Kind.SERIES, "Downloading series", d, t, vodSaved) },
+            ) { c, s, f -> source.seriesIn(c, s, f) }
             val fetched = if (lib != null) CatalogueFetch(lib.items, keepCategories = lib.keep) else source.fetchSeries(cats)
-            syncSeries(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial) { d, t ->
+            syncSeries(providerId, cats, fetched.items, fetched.keepCategories, fetched.partial, isStremio = isStremio) { d, t ->
                 step(Kind.SERIES, "Saving series", d, t, vodSaved)
             }
         }
@@ -137,10 +153,11 @@ class CatalogueSync(
 
     /** Removes one kind of [providerId]'s catalogue (with its favourites/progress) without fetching anything. */
     suspend fun clear(providerId: Long, kind: Kind) {
+        val isStremio = db.providerDao().get(providerId)?.type == ProviderType.STREMIO
         when (kind) {
             Kind.LIVE -> syncLive(providerId, emptyList(), emptyList())
-            Kind.MOVIE -> syncMovies(providerId, emptyList(), emptyList())
-            Kind.SERIES -> syncSeries(providerId, emptyList(), emptyList())
+            Kind.MOVIE -> syncMovies(providerId, emptyList(), emptyList(), isStremio = isStremio)
+            Kind.SERIES -> syncSeries(providerId, emptyList(), emptyList(), isStremio = isStremio)
         }
     }
 
@@ -358,10 +375,15 @@ class CatalogueSync(
         movies: List<com.matflixtv.app.data.model.Movie>,
         keepCats: Set<String> = emptySet(),
         preserveExisting: Boolean = false,
+        isStremio: Boolean = false,
         saved: (Int, Int) -> Unit = { _, _ -> },
     ): KindResult {
         val unique = movies.distinctBy { it.remoteId }
-        val (allCats, resolve) = withUncategorised(cats, Kind.MOVIE, unique.map { it.categoryRemoteId })
+        val (allCats, resolve) = withUncategorised(
+            cats,
+            Kind.MOVIE,
+            if (isStremio) movies.map { it.categoryRemoteId } else unique.map { it.categoryRemoteId },
+        )
         val dao = db.movieDao()
         // Read existing rows ONCE before writes so we can protect on-demand persisted titles (categoryId == null) without extra scans.
         val existingList = dao.byProvider(providerId)
@@ -409,6 +431,53 @@ class CatalogueSync(
             idx = end
         }
         currentCoroutineContext().ensureActive()
+        var membershipsWritten = 0
+        var survivingMemberIds: Set<Long> = emptySet()
+        if (isStremio) {
+            val idByRemote = dao.remoteIds(providerId).associate { it.remoteId to it.id }
+            val membershipsByCat = LinkedHashMap<Long, ArrayList<MovieCategoryEntity>>()
+            val seenInCat = HashMap<Long, HashSet<Long>>()
+            for (m in movies) {
+                val resolvedRemoteCat = resolve(m.categoryRemoteId)
+                if (resolvedRemoteCat in keepCats) continue
+                val catId = c.idByRemote[resolvedRemoteCat] ?: continue
+                val movieId = idByRemote[m.remoteId] ?: continue
+                val seen = seenInCat.getOrPut(catId) { HashSet() }
+                if (seen.add(movieId)) {
+                    val list = membershipsByCat.getOrPut(catId) { ArrayList() }
+                    list += MovieCategoryEntity(
+                        providerId = providerId,
+                        categoryId = catId,
+                        movieId = movieId,
+                        position = list.size,
+                    )
+                }
+            }
+            val allMemberships = membershipsByCat.values.flatten()
+            membershipsWritten = allMemberships.size
+            val allCatRemotes = allCats.mapTo(HashSet()) { it.remoteId }
+            val clearCatIds = if (preserveExisting) {
+                membershipsByCat.keys.toList()
+            } else {
+                val refreshedCatIds = allCatRemotes.filter { it !in keepCats }.mapNotNull { c.idByRemote[it] }
+                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in keepCats }.values
+                (refreshedCatIds + removedCatIds).distinct()
+            }
+            db.withTransaction {
+                if (!preserveExisting && allCats.isEmpty() && keepCats.isEmpty()) {
+                    dao.deleteCategoryMembershipsForProvider(providerId)
+                } else if (clearCatIds.isNotEmpty()) {
+                    clearCatIds.chunked(SQL_DELETE_CHUNK).forEach { dao.deleteCategoryMemberships(it) }
+                }
+                if (allMemberships.isNotEmpty()) {
+                    allMemberships.chunked(WRITE_CHUNK).forEach { dao.upsertCategoryMemberships(it) }
+                }
+            }
+            if (!preserveExisting) {
+                survivingMemberIds = dao.memberMovieIds(providerId).toHashSet()
+            }
+        }
+        currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
@@ -423,7 +492,8 @@ class CatalogueSync(
             }
             val gone = ArrayList<Long>()
             for (e in existingList) {
-                if (e.remoteId !in keep && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                val keptByMembership = isStremio && e.id in survivingMemberIds
+                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
                     gone += e.id
                 }
             }
@@ -445,7 +515,7 @@ class CatalogueSync(
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=MOVIE (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted partial=$preserveExisting")
+        Log.i(TAG, "Persisted provider=$providerId kind=MOVIE categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${movies.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 
@@ -455,10 +525,15 @@ class CatalogueSync(
         series: List<com.matflixtv.app.data.model.Series>,
         keepCats: Set<String> = emptySet(),
         preserveExisting: Boolean = false,
+        isStremio: Boolean = false,
         saved: (Int, Int) -> Unit = { _, _ -> },
     ): KindResult {
         val unique = series.distinctBy { it.remoteId }
-        val (allCats, resolve) = withUncategorised(cats, Kind.SERIES, unique.map { it.categoryRemoteId })
+        val (allCats, resolve) = withUncategorised(
+            cats,
+            Kind.SERIES,
+            if (isStremio) series.map { it.categoryRemoteId } else unique.map { it.categoryRemoteId },
+        )
         val dao = db.seriesDao()
         val existingList = dao.byProvider(providerId)
         val originallyNullCategoryIds = if (!preserveExisting) {
@@ -505,6 +580,53 @@ class CatalogueSync(
             idx = end
         }
         currentCoroutineContext().ensureActive()
+        var membershipsWritten = 0
+        var survivingMemberIds: Set<Long> = emptySet()
+        if (isStremio) {
+            val idByRemote = dao.remoteIds(providerId).associate { it.remoteId to it.id }
+            val membershipsByCat = LinkedHashMap<Long, ArrayList<SeriesCategoryEntity>>()
+            val seenInCat = HashMap<Long, HashSet<Long>>()
+            for (s in series) {
+                val resolvedRemoteCat = resolve(s.categoryRemoteId)
+                if (resolvedRemoteCat in keepCats) continue
+                val catId = c.idByRemote[resolvedRemoteCat] ?: continue
+                val seriesId = idByRemote[s.remoteId] ?: continue
+                val seen = seenInCat.getOrPut(catId) { HashSet() }
+                if (seen.add(seriesId)) {
+                    val list = membershipsByCat.getOrPut(catId) { ArrayList() }
+                    list += SeriesCategoryEntity(
+                        providerId = providerId,
+                        categoryId = catId,
+                        seriesId = seriesId,
+                        position = list.size,
+                    )
+                }
+            }
+            val allMemberships = membershipsByCat.values.flatten()
+            membershipsWritten = allMemberships.size
+            val allCatRemotes = allCats.mapTo(HashSet()) { it.remoteId }
+            val clearCatIds = if (preserveExisting) {
+                membershipsByCat.keys.toList()
+            } else {
+                val refreshedCatIds = allCatRemotes.filter { it !in keepCats }.mapNotNull { c.idByRemote[it] }
+                val removedCatIds = c.idByRemote.filterKeys { it !in allCatRemotes && it !in keepCats }.values
+                (refreshedCatIds + removedCatIds).distinct()
+            }
+            db.withTransaction {
+                if (!preserveExisting && allCats.isEmpty() && keepCats.isEmpty()) {
+                    dao.deleteCategoryMembershipsForProvider(providerId)
+                } else if (clearCatIds.isNotEmpty()) {
+                    clearCatIds.chunked(SQL_DELETE_CHUNK).forEach { dao.deleteCategoryMemberships(it) }
+                }
+                if (allMemberships.isNotEmpty()) {
+                    allMemberships.chunked(WRITE_CHUNK).forEach { dao.upsertCategoryMemberships(it) }
+                }
+            }
+            if (!preserveExisting) {
+                survivingMemberIds = dao.memberSeriesIds(providerId).toHashSet()
+            }
+        }
+        currentCoroutineContext().ensureActive()
         if (!preserveExisting) {
             val keep = unique.mapTo(HashSet(unique.size * 4 / 3 + 1)) { it.remoteId }
             val keepIds = keepCats.mapNotNullTo(HashSet()) { c.idByRemote[it] }
@@ -519,7 +641,8 @@ class CatalogueSync(
             }
             val gone = ArrayList<Long>()
             for (e in existingList) {
-                if (e.remoteId !in keep && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
+                val keptByMembership = isStremio && e.id in survivingMemberIds
+                if (e.remoteId !in keep && !keptByMembership && e.categoryId !in keepIds && !(e.id in originallyNullCategoryIds && e.id in protectedUncategorisedIds)) {
                     gone += e.id
                 }
             }
@@ -541,7 +664,7 @@ class CatalogueSync(
             Log.w(TAG, "Skipping destructive pruning provider=$providerId kind=SERIES (partial response; retained existing entries, favourites, and progress)")
         }
         val persisted = dao.countForProvider(providerId)
-        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted partial=$preserveExisting")
+        Log.i(TAG, "Persisted provider=$providerId kind=SERIES categoriesReceived=${cats.size} categoriesPersisted=${c.idByRemote.size} visibleCategories=${c.visible} hiddenCategories=${c.hidden} itemsReceived=${series.size} itemsUnique=${unique.size} itemsPersisted=$persisted memberships=$membershipsWritten partial=$preserveExisting")
         return KindResult(c.idByRemote.size, persisted, c.newlyHidden)
     }
 }

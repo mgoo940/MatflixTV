@@ -400,6 +400,57 @@ abstract class MovieDao {
     abstract suspend fun counts(providerId: Long): List<CategoryCount>
     @Query("SELECT categoryId, count(*) AS n FROM movie WHERE providerId = :providerId GROUP BY categoryId")
     abstract fun observeCounts(providerId: Long): Flow<List<CategoryCount>>
+
+    // --- Stremio many-to-many catalogue memberships (`movie_category`) ---
+    @Query(
+        """SELECT c.remoteId AS cat, m.remoteId FROM movie_category mc
+           JOIN category c ON c.id = mc.categoryId
+           JOIN movie m ON m.id = mc.movieId
+           WHERE mc.providerId = :providerId"""
+    )
+    abstract suspend fun byCategoryMembership(providerId: Long): List<CategoryItem>
+    @Query(
+        """SELECT m.* FROM movie_category mc
+           JOIN movie m ON m.id = mc.movieId
+           WHERE mc.categoryId = :categoryId
+           ORDER BY mc.position ASC, m.id ASC LIMIT :limit"""
+    )
+    abstract suspend fun inCategoryByMembership(categoryId: Long, limit: Int): List<MovieEntity>
+    @Query(
+        """SELECT m.* FROM movie m
+           WHERE m.id IN (SELECT mc.movieId FROM movie_category mc WHERE mc.categoryId IN (:categoryIds))
+           ORDER BY CASE :sort WHEN 'AZ' THEN m.name END, CASE :sort WHEN 'ADDED' THEN m.addedAt END DESC, m.id LIMIT :limit"""
+    )
+    abstract suspend fun inCategoriesByMembership(categoryIds: List<Long>, limit: Int, sort: String): List<MovieEntity>
+    @Query(
+        """SELECT m.id, m.name, NULL AS customName, NULL AS number, m.categoryId FROM movie m
+           WHERE m.providerId = :providerId AND (
+               EXISTS (
+                   SELECT 1 FROM movie_category mc
+                   JOIN category c ON c.id = mc.categoryId
+                   WHERE mc.movieId = m.id AND c.hidden = 0
+               )
+               OR (
+                   NOT EXISTS (SELECT 1 FROM movie_category mc WHERE mc.movieId = m.id)
+                   AND (m.categoryId IS NULL OR EXISTS (SELECT 1 FROM category c WHERE c.id = m.categoryId AND c.hidden = 0))
+               )
+           )"""
+    )
+    abstract suspend fun searchableByMembership(providerId: Long): List<SearchRow>
+    @Query("SELECT movieId FROM movie_category WHERE categoryId = :categoryId")
+    abstract suspend fun memberIdsInCategory(categoryId: Long): List<Long>
+    @Query("SELECT DISTINCT movieId FROM movie_category WHERE providerId = :providerId")
+    abstract suspend fun memberMovieIds(providerId: Long): List<Long>
+    @Query("SELECT categoryId, count(*) AS n FROM movie_category WHERE providerId = :providerId GROUP BY categoryId")
+    abstract suspend fun membershipCounts(providerId: Long): List<CategoryCount>
+    @Query("SELECT categoryId, count(*) AS n FROM movie_category WHERE providerId = :providerId GROUP BY categoryId")
+    abstract fun observeMembershipCounts(providerId: Long): Flow<List<CategoryCount>>
+    @Upsert abstract suspend fun upsertCategoryMemberships(list: List<MovieCategoryEntity>)
+    @Query("DELETE FROM movie_category WHERE categoryId IN (:categoryIds)")
+    abstract suspend fun deleteCategoryMemberships(categoryIds: List<Long>)
+    @Query("DELETE FROM movie_category WHERE providerId = :providerId")
+    abstract suspend fun deleteCategoryMembershipsForProvider(providerId: Long)
+
     @Insert abstract suspend fun insertOne(m: MovieEntity): Long
     @Update abstract suspend fun update(m: MovieEntity)
     @Upsert abstract suspend fun upsert(list: List<MovieEntity>)
@@ -466,6 +517,57 @@ abstract class SeriesDao {
     abstract suspend fun counts(providerId: Long): List<CategoryCount>
     @Query("SELECT categoryId, count(*) AS n FROM series WHERE providerId = :providerId GROUP BY categoryId")
     abstract fun observeCounts(providerId: Long): Flow<List<CategoryCount>>
+
+    // --- Stremio many-to-many catalogue memberships (`series_category`) ---
+    @Query(
+        """SELECT c.remoteId AS cat, s.remoteId FROM series_category sc
+           JOIN category c ON c.id = sc.categoryId
+           JOIN series s ON s.id = sc.seriesId
+           WHERE sc.providerId = :providerId"""
+    )
+    abstract suspend fun byCategoryMembership(providerId: Long): List<CategoryItem>
+    @Query(
+        """SELECT s.* FROM series_category sc
+           JOIN series s ON s.id = sc.seriesId
+           WHERE sc.categoryId = :categoryId
+           ORDER BY sc.position ASC, s.id ASC LIMIT :limit"""
+    )
+    abstract suspend fun inCategoryByMembership(categoryId: Long, limit: Int): List<SeriesEntity>
+    @Query(
+        """SELECT s.* FROM series s
+           WHERE s.id IN (SELECT sc.seriesId FROM series_category sc WHERE sc.categoryId IN (:categoryIds))
+           ORDER BY CASE :sort WHEN 'AZ' THEN s.name END, CASE :sort WHEN 'ADDED' THEN s.addedAt END DESC, s.id LIMIT :limit"""
+    )
+    abstract suspend fun inCategoriesByMembership(categoryIds: List<Long>, limit: Int, sort: String): List<SeriesEntity>
+    @Query(
+        """SELECT s.id, s.name, NULL AS customName, NULL AS number, s.categoryId FROM series s
+           WHERE s.providerId = :providerId AND (
+               EXISTS (
+                   SELECT 1 FROM series_category sc
+                   JOIN category c ON c.id = sc.categoryId
+                   WHERE sc.seriesId = s.id AND c.hidden = 0
+               )
+               OR (
+                   NOT EXISTS (SELECT 1 FROM series_category sc WHERE sc.seriesId = s.id)
+                   AND (s.categoryId IS NULL OR EXISTS (SELECT 1 FROM category c WHERE c.id = s.categoryId AND c.hidden = 0))
+               )
+           )"""
+    )
+    abstract suspend fun searchableByMembership(providerId: Long): List<SearchRow>
+    @Query("SELECT seriesId FROM series_category WHERE categoryId = :categoryId")
+    abstract suspend fun memberIdsInCategory(categoryId: Long): List<Long>
+    @Query("SELECT DISTINCT seriesId FROM series_category WHERE providerId = :providerId")
+    abstract suspend fun memberSeriesIds(providerId: Long): List<Long>
+    @Query("SELECT categoryId, count(*) AS n FROM series_category WHERE providerId = :providerId GROUP BY categoryId")
+    abstract suspend fun membershipCounts(providerId: Long): List<CategoryCount>
+    @Query("SELECT categoryId, count(*) AS n FROM series_category WHERE providerId = :providerId GROUP BY categoryId")
+    abstract fun observeMembershipCounts(providerId: Long): Flow<List<CategoryCount>>
+    @Upsert abstract suspend fun upsertCategoryMemberships(list: List<SeriesCategoryEntity>)
+    @Query("DELETE FROM series_category WHERE categoryId IN (:categoryIds)")
+    abstract suspend fun deleteCategoryMemberships(categoryIds: List<Long>)
+    @Query("DELETE FROM series_category WHERE providerId = :providerId")
+    abstract suspend fun deleteCategoryMembershipsForProvider(providerId: Long)
+
     @Insert abstract suspend fun insertOne(s: SeriesEntity): Long
     @Update abstract suspend fun update(s: SeriesEntity)
     @Upsert abstract suspend fun upsert(list: List<SeriesEntity>)
