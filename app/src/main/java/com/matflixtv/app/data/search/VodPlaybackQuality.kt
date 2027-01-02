@@ -587,3 +587,415 @@ fun mergeLocalVariantsIntoUnifiedGroup(
     )
 }
 
+/** Reason a Play or Choose Source request could not produce a playable stream. */
+enum class PlaybackUnavailableReason {
+    EPISODES_UNAVAILABLE,
+    NO_PLAYABLE_STREAM,
+}
+
+/** Resolved outcome when the user triggers Play / Resume / an episode card. */
+sealed interface PlaybackActionDecision {
+    data class ShowQualitySelector(
+        val options: List<PlaybackQualityOption>,
+        val preferredIndex: Int,
+    ) : PlaybackActionDecision
+
+    data class PlayDirect(
+        val url: String,
+        val sourceProviderId: Long?,
+        val sourceItem: VodItem,
+        val episodeRemoteId: String,
+    ) : PlaybackActionDecision
+
+    data class Unavailable(
+        val reason: PlaybackUnavailableReason,
+    ) : PlaybackActionDecision
+}
+
+/** Resolved outcome when the user triggers Choose Source on a movie or series episode. */
+sealed interface ChooseSourceDecision<out T> {
+    data class ShowSourceMenu<T>(
+        val options: List<T>,
+    ) : ChooseSourceDecision<T>
+
+    data class ShowQualitySelector(
+        val options: List<PlaybackQualityOption>,
+        val preferredIndex: Int,
+    ) : ChooseSourceDecision<Nothing>
+
+    data class OpenStremioStreams(
+        val url: String,
+        val sourceProviderId: Long?,
+        val sourceItem: VodItem,
+    ) : ChooseSourceDecision<Nothing>
+
+    data class PlayDirect(
+        val url: String,
+        val sourceProviderId: Long?,
+        val sourceItem: VodItem,
+        val episodeRemoteId: String,
+    ) : ChooseSourceDecision<Nothing>
+
+    data class Unavailable(
+        val reason: PlaybackUnavailableReason,
+    ) : ChooseSourceDecision<Nothing>
+}
+
+/**
+ * Determines the non-silent playback action for a movie after discovery completes.
+ * Never returns a silent no-op: opens the quality selector when 2+ qualities exist, plays
+ * immediately when 1 playable stream exists, or returns [PlaybackActionDecision.Unavailable].
+ */
+fun resolveMoviePlayDecision(
+    resolvedItem: VodItem,
+    qualityOptions: List<PlaybackQualityOption>,
+    preferredIndex: Int,
+    group: UnifiedVodGroup? = null,
+    providerIdFilter: Long? = null,
+): PlaybackActionDecision {
+    if (qualityOptions.size >= 2) {
+        return PlaybackActionDecision.ShowQualitySelector(
+            options = qualityOptions,
+            preferredIndex = preferredIndex.coerceIn(0, qualityOptions.lastIndex),
+        )
+    }
+    qualityOptions.firstOrNull()?.let { only ->
+        return PlaybackActionDecision.PlayDirect(
+            url = only.url,
+            sourceProviderId = only.sourceProviderId,
+            sourceItem = only.sourceItem,
+            episodeRemoteId = "",
+        )
+    }
+    val groupIptvFallback = group?.iptvSources
+        ?.firstOrNull { src ->
+            (providerIdFilter == null || src.item.providerId == providerIdFilter) &&
+                !src.item.streamUrl.isNullOrBlank()
+        }
+    if (groupIptvFallback != null) {
+        return PlaybackActionDecision.PlayDirect(
+            url = groupIptvFallback.item.streamUrl!!.trim(),
+            sourceProviderId = groupIptvFallback.item.providerId,
+            sourceItem = groupIptvFallback.item,
+            episodeRemoteId = "",
+        )
+    }
+    val directUrl = resolvedItem.streamUrl?.trim()?.takeIf { it.isNotEmpty() }
+    if (directUrl != null && (providerIdFilter == null || resolvedItem.providerId == providerIdFilter)) {
+        return PlaybackActionDecision.PlayDirect(
+            url = directUrl,
+            sourceProviderId = resolvedItem.providerId.takeIf { providerIdFilter != null },
+            sourceItem = resolvedItem,
+            episodeRemoteId = "",
+        )
+    }
+    val stremioFallback = if (providerIdFilter == null) {
+        group?.stremioSources?.firstOrNull { !it.item.streamUrl.isNullOrBlank() }
+    } else {
+        null
+    }
+    if (stremioFallback != null) {
+        return PlaybackActionDecision.PlayDirect(
+            url = stremioFallback.item.streamUrl!!.trim(),
+            sourceProviderId = stremioFallback.item.providerId,
+            sourceItem = stremioFallback.item,
+            episodeRemoteId = "",
+        )
+    }
+    return PlaybackActionDecision.Unavailable(PlaybackUnavailableReason.NO_PLAYABLE_STREAM)
+}
+
+/**
+ * Determines the non-silent playback action for a series episode after discovery completes.
+ * Preserves canonical [episode.remoteId] for Continue Watching / resume tracking, opens the quality
+ * selector when 2+ local qualities exist, plays immediately when 1 valid stream exists (falling back
+ * cleanly to the primary stream when secondary variants failed), and reports [PlaybackActionDecision.Unavailable]
+ * when episodes failed to load or no valid stream URL exists.
+ */
+fun resolveEpisodePlayDecision(
+    episode: Episode?,
+    qualityOptions: List<PlaybackQualityOption>,
+    preferredIndex: Int,
+    episodeSources: UnifiedEpisodeSources?,
+    fallbackSourceItem: VodItem,
+    providerIdFilter: Long? = null,
+): PlaybackActionDecision {
+    if (episode == null) {
+        return PlaybackActionDecision.Unavailable(PlaybackUnavailableReason.EPISODES_UNAVAILABLE)
+    }
+    if (qualityOptions.size >= 2) {
+        return PlaybackActionDecision.ShowQualitySelector(
+            options = qualityOptions,
+            preferredIndex = preferredIndex.coerceIn(0, qualityOptions.lastIndex),
+        )
+    }
+    qualityOptions.firstOrNull()?.let { only ->
+        return PlaybackActionDecision.PlayDirect(
+            url = only.url,
+            sourceProviderId = only.sourceProviderId,
+            sourceItem = only.sourceItem,
+            episodeRemoteId = episode.remoteId,
+        )
+    }
+    val matchingIptv = episodeSources?.iptvChoices?.firstOrNull { choice ->
+        choice.episode.streamUrl.isNotBlank() &&
+            !choice.episode.streamUrl.startsWith(STREMIO_PLAY) &&
+            (providerIdFilter == null || choice.sourceItem.providerId == providerIdFilter)
+    }
+    if (matchingIptv != null) {
+        return PlaybackActionDecision.PlayDirect(
+            url = matchingIptv.episode.streamUrl.trim(),
+            sourceProviderId = matchingIptv.sourceItem.providerId,
+            sourceItem = matchingIptv.sourceItem,
+            episodeRemoteId = episode.remoteId,
+        )
+    }
+    val canonicalUrl = episode.streamUrl.trim()
+    val canonicalIsStremio = canonicalUrl.startsWith(STREMIO_PLAY)
+    if (canonicalUrl.isNotEmpty()) {
+        val fallbackSrc = if (canonicalIsStremio) {
+            episodeSources?.stremioChoice?.sourceItem ?: fallbackSourceItem
+        } else {
+            episodeSources?.iptvChoices?.firstOrNull {
+                providerIdFilter == null || it.sourceItem.providerId == providerIdFilter
+            }?.sourceItem ?: fallbackSourceItem
+        }
+        val allowCanonical = providerIdFilter == null ||
+            fallbackSrc.providerId == providerIdFilter ||
+            (!canonicalIsStremio && fallbackSourceItem.providerId == providerIdFilter)
+        if (allowCanonical) {
+            return PlaybackActionDecision.PlayDirect(
+                url = canonicalUrl,
+                sourceProviderId = fallbackSrc.providerId,
+                sourceItem = fallbackSrc,
+                episodeRemoteId = episode.remoteId,
+            )
+        }
+    }
+    val stremioFallback = if (providerIdFilter == null) {
+        episodeSources?.stremioChoice?.takeIf { it.episode.streamUrl.isNotBlank() }
+    } else {
+        null
+    }
+    if (stremioFallback != null) {
+        return PlaybackActionDecision.PlayDirect(
+            url = stremioFallback.episode.streamUrl.trim(),
+            sourceProviderId = stremioFallback.sourceItem.providerId,
+            sourceItem = stremioFallback.sourceItem,
+            episodeRemoteId = episode.remoteId,
+        )
+    }
+    return PlaybackActionDecision.Unavailable(PlaybackUnavailableReason.NO_PLAYABLE_STREAM)
+}
+
+/**
+ * Determines the non-silent Choose Source action for a movie after discovery completes.
+ * Never passes an IPTV URL into Stremio stream resolution and never silently returns.
+ */
+fun <T> resolveMovieChooseSourceDecision(
+    resolvedItem: VodItem,
+    unifiedOptions: List<T>,
+    qualityOptions: List<PlaybackQualityOption>,
+    preferredIndex: Int,
+    group: UnifiedVodGroup? = null,
+): ChooseSourceDecision<T> {
+    if (unifiedOptions.size >= 2) {
+        return ChooseSourceDecision.ShowSourceMenu(unifiedOptions)
+    }
+    if (qualityOptions.size >= 2) {
+        return ChooseSourceDecision.ShowQualitySelector(
+            options = qualityOptions,
+            preferredIndex = preferredIndex.coerceIn(0, qualityOptions.lastIndex),
+        )
+    }
+    val stremioSource = group?.stremioSources?.firstOrNull { !it.item.streamUrl.isNullOrBlank() }
+    if (stremioSource != null) {
+        return ChooseSourceDecision.OpenStremioStreams(
+            url = stremioSource.item.streamUrl!!.trim(),
+            sourceProviderId = stremioSource.item.providerId,
+            sourceItem = stremioSource.item,
+        )
+    }
+    val directUrl = resolvedItem.streamUrl?.trim().orEmpty()
+    if (directUrl.startsWith(STREMIO_PLAY)) {
+        return ChooseSourceDecision.OpenStremioStreams(
+            url = directUrl,
+            sourceProviderId = resolvedItem.providerId,
+            sourceItem = resolvedItem,
+        )
+    }
+    qualityOptions.firstOrNull()?.let { only ->
+        return ChooseSourceDecision.PlayDirect(
+            url = only.url,
+            sourceProviderId = only.sourceProviderId,
+            sourceItem = only.sourceItem,
+            episodeRemoteId = "",
+        )
+    }
+    val iptvFallback = group?.iptvSources?.firstOrNull { !it.item.streamUrl.isNullOrBlank() }
+    if (iptvFallback != null) {
+        return ChooseSourceDecision.PlayDirect(
+            url = iptvFallback.item.streamUrl!!.trim(),
+            sourceProviderId = iptvFallback.item.providerId,
+            sourceItem = iptvFallback.item,
+            episodeRemoteId = "",
+        )
+    }
+    if (directUrl.isNotEmpty()) {
+        return ChooseSourceDecision.PlayDirect(
+            url = directUrl,
+            sourceProviderId = resolvedItem.providerId,
+            sourceItem = resolvedItem,
+            episodeRemoteId = "",
+        )
+    }
+    return ChooseSourceDecision.Unavailable(PlaybackUnavailableReason.NO_PLAYABLE_STREAM)
+}
+
+/**
+ * Determines the non-silent Choose Source action for a series episode after discovery completes.
+ *
+ * - 2+ unified sources -> opens the Choose Source menu (e.g. Matflix TV › + Stremio ›).
+ * - 1 local provider with 2+ qualities -> opens the playback quality selector directly.
+ * - Stremio-only source -> opens the Stremio stream chooser.
+ * - 1 playable direct stream -> starts playback directly.
+ * - None -> returns [ChooseSourceDecision.Unavailable] so the UI displays a clear error & retry.
+ */
+fun <T> resolveEpisodeChooseSourceDecision(
+    episode: Episode?,
+    unifiedOptions: List<T>,
+    qualityOptions: List<PlaybackQualityOption>,
+    preferredIndex: Int,
+    episodeSources: UnifiedEpisodeSources?,
+    fallbackSourceItem: VodItem,
+): ChooseSourceDecision<T> {
+    if (episode == null) {
+        return ChooseSourceDecision.Unavailable(PlaybackUnavailableReason.EPISODES_UNAVAILABLE)
+    }
+    if (unifiedOptions.size >= 2) {
+        return ChooseSourceDecision.ShowSourceMenu(unifiedOptions)
+    }
+    if (qualityOptions.size >= 2) {
+        return ChooseSourceDecision.ShowQualitySelector(
+            options = qualityOptions,
+            preferredIndex = preferredIndex.coerceIn(0, qualityOptions.lastIndex),
+        )
+    }
+    val stremioChoice = episodeSources?.stremioChoice?.takeIf { it.episode.streamUrl.isNotBlank() }
+    val canonicalUrl = episode.streamUrl.trim()
+    val hasLocalStream = qualityOptions.isNotEmpty() ||
+        episodeSources?.iptvChoices?.any { it.episode.streamUrl.isNotBlank() && !it.episode.streamUrl.startsWith(STREMIO_PLAY) } == true ||
+        (canonicalUrl.isNotEmpty() && !canonicalUrl.startsWith(STREMIO_PLAY))
+
+    if (!hasLocalStream && stremioChoice != null) {
+        return ChooseSourceDecision.OpenStremioStreams(
+            url = stremioChoice.episode.streamUrl.trim(),
+            sourceProviderId = stremioChoice.sourceItem.providerId,
+            sourceItem = stremioChoice.sourceItem,
+        )
+    }
+    if (!hasLocalStream && canonicalUrl.startsWith(STREMIO_PLAY)) {
+        val stremioItem = stremioChoice?.sourceItem ?: fallbackSourceItem
+        return ChooseSourceDecision.OpenStremioStreams(
+            url = canonicalUrl,
+            sourceProviderId = stremioItem.providerId,
+            sourceItem = stremioItem,
+        )
+    }
+    qualityOptions.firstOrNull()?.let { only ->
+        return ChooseSourceDecision.PlayDirect(
+            url = only.url,
+            sourceProviderId = only.sourceProviderId,
+            sourceItem = only.sourceItem,
+            episodeRemoteId = episode.remoteId,
+        )
+    }
+    val iptvFallback = episodeSources?.iptvChoices?.firstOrNull {
+        it.episode.streamUrl.isNotBlank() && !it.episode.streamUrl.startsWith(STREMIO_PLAY)
+    }
+    if (iptvFallback != null) {
+        return ChooseSourceDecision.PlayDirect(
+            url = iptvFallback.episode.streamUrl.trim(),
+            sourceProviderId = iptvFallback.sourceItem.providerId,
+            sourceItem = iptvFallback.sourceItem,
+            episodeRemoteId = episode.remoteId,
+        )
+    }
+    if (canonicalUrl.isNotEmpty()) {
+        return if (canonicalUrl.startsWith(STREMIO_PLAY)) {
+            val stremioItem = stremioChoice?.sourceItem ?: fallbackSourceItem
+            ChooseSourceDecision.OpenStremioStreams(
+                url = canonicalUrl,
+                sourceProviderId = stremioItem.providerId,
+                sourceItem = stremioItem,
+            )
+        } else {
+            ChooseSourceDecision.PlayDirect(
+                url = canonicalUrl,
+                sourceProviderId = fallbackSourceItem.providerId,
+                sourceItem = fallbackSourceItem,
+                episodeRemoteId = episode.remoteId,
+            )
+        }
+    }
+    if (stremioChoice != null) {
+        return ChooseSourceDecision.OpenStremioStreams(
+            url = stremioChoice.episode.streamUrl.trim(),
+            sourceProviderId = stremioChoice.sourceItem.providerId,
+            sourceItem = stremioChoice.sourceItem,
+        )
+    }
+    return ChooseSourceDecision.Unavailable(PlaybackUnavailableReason.NO_PLAYABLE_STREAM)
+}
+
+/** Category of invalidation event observed by VOD detail screens. */
+enum class SourceInvalidationKind {
+    /** Provider added/removed/disabled, Stremio disconnected, merge toggle changed, or parental policy changed. */
+    STRUCTURAL,
+    /** Background movie catalogue or category revision. */
+    MOVIE_CATALOGUE_REVISION,
+    /** Background series catalogue or category revision. */
+    SERIES_CATALOGUE_REVISION,
+}
+
+/**
+ * Returns true only when [event] should cancel an active playback preparation request or dismiss
+ * an open source/quality picker for a detail screen displaying [activeKind].
+ *
+ * Background movie or series catalogue revisions must never silently cancel in-flight playback
+ * requests; only genuine structural source invalidations cancel and prompt revalidation.
+ */
+fun shouldCancelPendingPlaybackForInvalidation(
+    activeKind: Kind,
+    event: SourceInvalidationKind,
+): Boolean = when (event) {
+    SourceInvalidationKind.STRUCTURAL -> true
+    SourceInvalidationKind.MOVIE_CATALOGUE_REVISION -> false
+    SourceInvalidationKind.SERIES_CATALOGUE_REVISION -> false
+}
+
+/**
+ * Resolves raw episodes for a single non-Stremio series quality variant during multi-source merging.
+ *
+ * Strictly reads only from [rawCache] (unmerged single-variant fetches) and NEVER reads from merged
+ * UI `details` caches, preventing episodes from Stremio or other quality variants from leaking into
+ * a variant's episode list. Also filters out blank URLs and any accidental `stremio://` entries.
+ */
+suspend fun resolveRawSeriesVariantEpisodes(
+    variantKey: Pair<Kind, Long>,
+    rawCache: MutableMap<Pair<Kind, Long>, List<Episode>>,
+    fetchRaw: suspend () -> List<Episode>,
+): List<Episode> {
+    val cached = rawCache[variantKey]?.takeIf { it.isNotEmpty() }
+    if (cached != null) {
+        return cached.filter { it.streamUrl.isNotBlank() && !it.streamUrl.startsWith(STREMIO_PLAY) }
+    }
+    val fetched = fetchRaw()
+        .filter { it.streamUrl.isNotBlank() && !it.streamUrl.startsWith(STREMIO_PLAY) }
+    if (fetched.isNotEmpty()) {
+        rawCache[variantKey] = fetched
+    }
+    return fetched
+}
+
+

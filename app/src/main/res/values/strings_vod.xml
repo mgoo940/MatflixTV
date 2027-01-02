@@ -136,6 +136,12 @@
     <string name="vod_btn_mark_episode_watched">Mark E%1$d Watched</string>
     <string name="vod_more_like_this">More Like This</string>
     <string name="vod_loading_episodes">Loading episodes…</string>
+    <string name="vod_episodes_load_failed">Couldn\'t load episodes right now.</string>
+    <string name="vod_episodes_unavailable">No episodes are currently available for this series.</string>
+    <string name="vod_playback_unavailable_title">Playback unavailable</string>
+    <string name="vod_playback_no_stream">No playable stream was found for this title. Please try again.</string>
+    <string name="vod_playback_episode_no_stream">No playable stream was found for this episode. Please try again.</string>
+    <string name="vod_playback_episodes_load_failed">Couldn\'t load episodes for this series. Check your connection and try again.</string>
     <string name="vod_season_tab">Season %1$d</string>
     <string name="vod_episode_short">E%1$d</string>
     <string name="vod_season_episode">S%1$d · E%2$d</string>
