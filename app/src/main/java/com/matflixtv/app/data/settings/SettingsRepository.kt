@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 
 /** AppSettings in the app's DataStore, alongside ProviderRepository's "active_provider_id". */
 class SettingsRepository(private val prefs: DataStore<Preferences>) {
