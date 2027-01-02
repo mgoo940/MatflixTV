@@ -128,6 +128,48 @@ fun classifyVodQuality(rawName: String): VodQualityTier {
 }
 
 /**
+ * Classifies the playback quality tier from a raw title, applying the Matflix TV playlist naming
+ * convention that unmarked Matflix TV playlist titles are Full HD (1080p) unless an explicit
+ * quality marker or known stream resolution ([knownHeight]) indicates otherwise.
+ *
+ * Never applies this assumption to Stremio streams, media servers (Plex, Jellyfin, Emby, SMB),
+ * or unrelated IPTV playlists.
+ */
+fun classifyVodQuality(
+    rawName: String,
+    origin: PlaybackOrigin?,
+    knownHeight: Int? = null,
+): VodQualityTier {
+    val explicit = classifyVodQuality(rawName)
+    if (explicit != VodQualityTier.STANDARD) return explicit
+    if (origin != PlaybackOrigin.MATFLIX_TV) return VodQualityTier.STANDARD
+    val h = knownHeight?.takeIf { it > 0 } ?: return VodQualityTier.FULL_HD
+    return when {
+        h >= 4000 -> VodQualityTier.UHD_8K
+        h > 1440 -> VodQualityTier.UHD_4K
+        h > 720 -> VodQualityTier.FULL_HD
+        h == 720 -> VodQualityTier.HD
+        else -> VodQualityTier.SD
+    }
+}
+
+/**
+ * Classifies a single series episode choice, checking explicit series and episode title markers
+ * first and falling back to Full HD (1080p) only for unmarked Matflix TV playlist items.
+ */
+fun classifyEpisodeChoiceQuality(choice: UnifiedEpisodeChoice): VodQualityTier {
+    val seriesTier = classifyVodQuality(choice.sourceItem.name)
+    if (seriesTier != VodQualityTier.STANDARD) return seriesTier
+    val epTier = classifyVodQuality(choice.episode.title)
+    if (epTier != VodQualityTier.STANDARD) return epTier
+    return if (choice.origin == PlaybackOrigin.MATFLIX_TV) {
+        VodQualityTier.FULL_HD
+    } else {
+        VodQualityTier.STANDARD
+    }
+}
+
+/**
  * Extracts a normalised edition identifier when [rawName] explicitly specifies a distinct release
  * edition (e.g. Director's Cut, Extended, IMAX, 3D, Unrated, Remastered). Returns null for normal
  * releases so distinct editions are never conflated into one title.
@@ -149,8 +191,11 @@ private fun qualityOriginPriority(origin: PlaybackOrigin): Int = when (origin) {
  * Builds deduplicated playlist quality options for a movie from local/non-Stremio [sources].
  *
  * - Never includes Stremio sources (Stremio remains on its own stream-selection path).
- * - Deduplicates identical quality tiers within the same provider (and identical stream URLs) so
- *   a title listed in multiple playlist categories at the same quality never appears twice.
+ * - Treats unmarked Matflix TV playlist titles as Full HD (1080p) unless known resolution
+ *   information from [heightResolver] indicates otherwise.
+ * - Deduplicates identical quality tiers (including explicitly marked and unmarked Full HD
+ *   variants within the same provider, plus identical stream URLs) so a quality tier never
+ *   appears twice.
  * - Preserves distinct tiers (e.g. `Full HD — 1080p`, `4K UHD — 2160p`, `4K HDR — 2160p`,
  *   `4K Dolby Vision — 2160p`, `HD — 720p`) in clean presentation order.
  */
@@ -158,6 +203,7 @@ fun buildMovieQualityOptions(
     sources: List<UnifiedSourceOption>,
     providerIdFilter: Long? = null,
     urlResolver: (VodItem) -> String? = { it.streamUrl },
+    heightResolver: (VodItem) -> Int? = { null },
 ): List<PlaybackQualityOption> {
     val eligible = sources.filter { src ->
         src.origin != PlaybackOrigin.STREMIO &&
@@ -168,7 +214,8 @@ fun buildMovieQualityOptions(
 
     val ordered = eligible.sortedWith(
         compareByDescending<UnifiedSourceOption> { qualityOriginPriority(it.origin) }
-            .thenBy { classifyVodQuality(it.item.name).menuOrder }
+            .thenBy { classifyVodQuality(it.item.name, it.origin, heightResolver(it.item)).menuOrder }
+            .thenByDescending { if (classifyVodQuality(it.item.name) != VodQualityTier.STANDARD) 1 else 0 }
             .thenBy { it.item.id },
     )
 
@@ -176,7 +223,7 @@ fun buildMovieQualityOptions(
     val seenUrls = HashSet<String>()
     for (src in ordered) {
         val url = urlResolver(src.item)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-        val tier = classifyVodQuality(src.item.name)
+        val tier = classifyVodQuality(src.item.name, src.origin, heightResolver(src.item))
         if (tier in byTier) continue
         if (!seenUrls.add(url)) continue
         byTier[tier] = PlaybackQualityOption(
@@ -211,7 +258,12 @@ fun buildEpisodeQualityOptions(
 
     val ordered = eligible.sortedWith(
         compareByDescending<UnifiedEpisodeChoice> { qualityOriginPriority(it.origin) }
-            .thenBy { classifyVodQuality(choiceQualityText(it)).menuOrder }
+            .thenBy { classifyEpisodeChoiceQuality(it).menuOrder }
+            .thenByDescending {
+                val explicit = classifyVodQuality(it.sourceItem.name) != VodQualityTier.STANDARD ||
+                    classifyVodQuality(it.episode.title) != VodQualityTier.STANDARD
+                if (explicit) 1 else 0
+            }
             .thenBy { it.sourceItem.id },
     )
 
@@ -220,7 +272,7 @@ fun buildEpisodeQualityOptions(
     for (choice in ordered) {
         val url = choice.episode.streamUrl.trim()
         if (url.isEmpty()) continue
-        val tier = classifyVodQuality(choiceQualityText(choice))
+        val tier = classifyEpisodeChoiceQuality(choice)
         if (tier in byTier) continue
         if (!seenUrls.add(url)) continue
         byTier[tier] = PlaybackQualityOption(
@@ -235,13 +287,6 @@ fun buildEpisodeQualityOptions(
         )
     }
     return byTier.values.sortedWith(compareBy<PlaybackQualityOption> { it.tier.menuOrder }.thenBy { it.sourceItem.id })
-}
-
-private fun choiceQualityText(choice: UnifiedEpisodeChoice): String {
-    val seriesTier = classifyVodQuality(choice.sourceItem.name)
-    if (seriesTier != VodQualityTier.STANDARD) return choice.sourceItem.name
-    val epTier = classifyVodQuality(choice.episode.title)
-    return if (epTier != VodQualityTier.STANDARD) choice.episode.title else choice.sourceItem.name
 }
 
 /**

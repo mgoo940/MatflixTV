@@ -894,6 +894,9 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
     fun isStremioCatalogItem(item: VodItem): Boolean =
         com.matflixtv.app.data.search.isStremioVodItem(item, providersById.value)
 
+    fun isMatflixPlaylistItem(item: VodItem): Boolean =
+        providersById.value[item.providerId]?.let { com.matflixtv.app.data.search.isMatflixIptvProvider(it) } == true
+
     /**
      * Returns the matched Matflix TV / local playlist primary item for an opened Stremio catalogue item
      * when unified matching is enabled and the resolved match is still backed by active providers,
@@ -1636,6 +1639,7 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val options = com.matflixtv.app.data.search.buildMovieQualityOptions(
             sources = group.iptvSources,
             providerIdFilter = providerIdFilter,
+            heightResolver = { details.value[it.detailKey]?.height },
         )
         if (options.isEmpty()) return emptyList<com.matflixtv.app.data.search.PlaybackQualityOption>() to -1
         val preferredIdx = com.matflixtv.app.data.search.selectPreferredQualityIndex(
@@ -1686,7 +1690,11 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         val options = mutableListOf<UnifiedPlayOption>()
         for ((provId, provSources) in byProvider) {
             val first = provSources.first()
-            val qualityOpts = com.matflixtv.app.data.search.buildMovieQualityOptions(provSources, providerIdFilter = provId)
+            val qualityOpts = com.matflixtv.app.data.search.buildMovieQualityOptions(
+                sources = provSources,
+                providerIdFilter = provId,
+                heightResolver = { details.value[it.detailKey]?.height },
+            )
             if (qualityOpts.isEmpty()) continue
             val displayBase = com.matflixtv.app.data.search.sourceDisplayName(first.origin, first.providerName, matflixLabel)
             if (qualityOpts.size >= 2) {
@@ -3095,20 +3103,23 @@ class VodViewModel(private val app: Application) : AndroidViewModel(app) {
         transitionedFromUrl = null
         transitioningNext.value = false
         val inferredTier = selectedQualityTier ?: if (!wasStremio) {
-            val fromSource = selectedSourceItem?.name?.let { com.matflixtv.app.data.search.classifyVodQuality(it) }
-            if (fromSource != null && fromSource != com.matflixtv.app.data.search.VodQualityTier.STANDARD) {
-                fromSource
+            val origin = com.matflixtv.app.data.search.classifyPlaybackOrigin(p)
+            val epMatch = item?.let { itItem ->
+                episodeSources.value[itItem.detailKey]?.values?.asSequence()
+                    ?.flatMap { it.iptvChoices.asSequence() }
+                    ?.firstOrNull { it.episode.streamUrl == url }
+            }
+            if (epMatch != null) {
+                com.matflixtv.app.data.search.classifyEpisodeChoiceQuality(epMatch)
             } else {
-                val epMatch = item?.let { itItem ->
-                    episodeSources.value[itItem.detailKey]?.values?.asSequence()
-                        ?.flatMap { it.iptvChoices.asSequence() }
-                        ?.firstOrNull { it.episode.streamUrl == url }
+                val tierItem = selectedSourceItem ?: item
+                tierItem?.let { srcItem ->
+                    com.matflixtv.app.data.search.classifyVodQuality(
+                        rawName = srcItem.name,
+                        origin = origin,
+                        knownHeight = details.value[srcItem.detailKey]?.height,
+                    )
                 }
-                epMatch?.let { ch ->
-                    val sTier = com.matflixtv.app.data.search.classifyVodQuality(ch.sourceItem.name)
-                    if (sTier != com.matflixtv.app.data.search.VodQualityTier.STANDARD) sTier
-                    else com.matflixtv.app.data.search.classifyVodQuality(ch.episode.title)
-                } ?: fromSource ?: item?.name?.let { com.matflixtv.app.data.search.classifyVodQuality(it) }
             }
         } else {
             null

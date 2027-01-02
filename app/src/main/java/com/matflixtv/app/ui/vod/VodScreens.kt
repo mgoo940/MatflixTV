@@ -901,6 +901,7 @@ fun VodDetailScreen(
     val tmdbRecs = recsMap[item.detailKey].orEmpty()
     val shownTitle = item.displayTitle()
     val removeTitlePrefixes = com.matflixtv.app.ui.LocalRemoveVodTitlePrefixes.current
+    val matflixProviderIds = com.matflixtv.app.ui.LocalMatflixProviderIds.current
     val context = androidx.compose.ui.platform.LocalContext.current
     fun episodeTitle(ep: Episode) = context.getString(R.string.vod_episode_title, shownTitle, ep.season, ep.number)
     val play = remember { FocusRequester() }
@@ -1014,8 +1015,9 @@ fun VodDetailScreen(
         launchQualityAwarePlay {
             val resolvedItem = vm.awaitMovieQualityDiscovery(navItem, item)
             val resolvedTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
-                resolvedItem.name,
-                removeTitlePrefixes,
+                raw = resolvedItem.name,
+                removePrefixes = removeTitlePrefixes,
+                removeQualityPrefixes = resolvedItem.providerId in matflixProviderIds,
             ).ifBlank { title }
             val (options, preferredIdx) = vm.movieQualityOptions(resolvedItem, providerIdFilter = providerIdFilter)
             if (options.size >= 2) {
@@ -1047,8 +1049,9 @@ fun VodDetailScreen(
             val resolvedTitle = context.getString(
                 R.string.vod_episode_title,
                 com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
-                    resolvedItem.name,
-                    removeTitlePrefixes,
+                    raw = resolvedItem.name,
+                    removePrefixes = removeTitlePrefixes,
+                    removeQualityPrefixes = resolvedItem.providerId in matflixProviderIds,
                 ).ifBlank { shownTitle },
                 canonicalEp.season,
                 canonicalEp.number,
@@ -1370,7 +1373,12 @@ fun VodDetailScreen(
                                             }
                                             if (r?.completed == true) Chip("✓", Modifier.align(Alignment.TopEnd))
                                         }
-                                        Text(ep.title, fontSize = 12.sp * com.matflixtv.app.ui.LocalVodTitleScale.current, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1,
+                                        val epDisplayTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                                            raw = ep.title,
+                                            removePrefixes = false,
+                                            removeQualityPrefixes = item.providerId in matflixProviderIds,
+                                        )
+                                        Text(epDisplayTitle, fontSize = 12.sp * com.matflixtv.app.ui.LocalVodTitleScale.current, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp, bottom = 3.dp))
                                         ep.plot?.let { Text(it, fontSize = 9.5.sp, lineHeight = 13.sp, color = LocalTheme.current.colors.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                                     }

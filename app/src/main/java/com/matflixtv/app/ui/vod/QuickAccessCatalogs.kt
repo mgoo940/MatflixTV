@@ -70,6 +70,7 @@ enum class QuickAccessTileType(
     NETFLIX(R.string.vod_quick_netflix, 0xFFE50914, "netflix", R.drawable.ic_shortcut_netflix),
     DISNEY_PLUS(R.string.vod_quick_disney_plus, 0xFF2584F4, "disney_plus", R.drawable.ic_shortcut_disney_plus),
     APPLE_TV(R.string.vod_quick_apple_tv, 0xFFE2E8F0, "apple_tv", R.drawable.ic_shortcut_apple_tv),
+    PRIME_VIDEO(R.string.vod_quick_prime_video, 0xFF00A8E1, "prime_video", R.drawable.ic_shortcut_prime_video),
 }
 
 /** A resolved quick-access shortcut linked to a concrete visible Matflix Premium Stremio catalogue. */
@@ -124,13 +125,14 @@ private val UNRELATED_THIRD_PARTY_ADDON_TOKENS = setOf(
 
 /**
  * Resolves the available quick-access catalogue tiles (Latest, Trending, Top Today, Netflix,
- * Disney+, Apple TV) for [kind] strictly from locally synced **Matflix Premium** Stremio catalogues.
+ * Disney+, Apple TV, Prime Video) for [kind] strictly from locally synced **Matflix Premium**
+ * Stremio catalogues.
  *
  * Performs zero network calls:
  * - Exclusively accepts add-ons reliably identified as Matflix Premium via installed manifest IDs,
  *   locally cached add-on metadata, or verified direct add-on fallback Matflix manifest URLs.
  * - Never falls back to Cinemeta, Cyberflix, AIOMetadata, Trakt, TMDB, or any other third-party add-on.
- * - Never infers Matflix Premium merely from Netflix/Disney+/Apple TV catalogue names or a Matflix-linked email.
+ * - Never infers Matflix Premium merely from Netflix/Disney+/Apple TV/Prime Video catalogue names or a Matflix-linked email.
  * - Excludes disabled providers, disabled content kinds, skipped (`skipLibraries`), hidden, locked,
  *   parental-locked (when [parentalOn] is active), or empty catalogues.
  * - Omits unavailable tiles individually; returns an empty list when none are available so the row hides.
@@ -352,11 +354,12 @@ internal fun scoreQuickAccessMatch(
 
     val baseScore = when (tileType) {
         QuickAccessTileType.LATEST -> {
-            // Avoid accidentally matching Netflix/Disney+/Apple TV/Trending/Top 25 catalogues as Latest.
+            // Avoid accidentally matching Netflix/Disney+/Apple TV/Prime Video/Trending/Top 25 catalogues as Latest.
             if (
                 containsNetflixSignal(idNorm, nameNorm) ||
                 containsDisneySignal(idNorm, nameNorm) ||
                 containsAppleTvSignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm) ||
                 containsTopTodaySignal(idNorm, nameNorm) ||
                 "trending" in idWords ||
                 "trending" in nameWords
@@ -394,6 +397,7 @@ internal fun scoreQuickAccessMatch(
                 containsNetflixSignal(idNorm, nameNorm) ||
                 containsDisneySignal(idNorm, nameNorm) ||
                 containsAppleTvSignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm) ||
                 containsTopTodaySignal(idNorm, nameNorm)
             ) {
                 0
@@ -421,6 +425,7 @@ internal fun scoreQuickAccessMatch(
                 containsNetflixSignal(idNorm, nameNorm) ||
                 containsDisneySignal(idNorm, nameNorm) ||
                 containsAppleTvSignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm) ||
                 "trending" in idWords ||
                 "trending" in nameWords ||
                 "latest" in idWords ||
@@ -460,7 +465,11 @@ internal fun scoreQuickAccessMatch(
         }
 
         QuickAccessTileType.NETFLIX -> {
-            if (containsDisneySignal(idNorm, nameNorm) || containsAppleTvSignal(idNorm, nameNorm)) {
+            if (
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm)
+            ) {
                 0
             } else {
                 val exactName = nameNorm == "netflix" ||
@@ -482,7 +491,11 @@ internal fun scoreQuickAccessMatch(
         }
 
         QuickAccessTileType.DISNEY_PLUS -> {
-            if (containsNetflixSignal(idNorm, nameNorm) || containsAppleTvSignal(idNorm, nameNorm)) {
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm)
+            ) {
                 0
             } else {
                 val exactName = nameNorm == "disney" ||
@@ -511,7 +524,11 @@ internal fun scoreQuickAccessMatch(
         }
 
         QuickAccessTileType.APPLE_TV -> {
-            if (containsNetflixSignal(idNorm, nameNorm) || containsDisneySignal(idNorm, nameNorm)) {
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsPrimeVideoSignal(idNorm, nameNorm)
+            ) {
                 0
             } else {
                 val exactName = nameNorm == "apple tv" ||
@@ -535,6 +552,59 @@ internal fun scoreQuickAccessMatch(
                     idHasApple && nameHasApple -> 135
                     idHasApple -> 120
                     nameHasApple -> 115
+                    else -> 0
+                }
+            }
+        }
+
+        QuickAccessTileType.PRIME_VIDEO -> {
+            if (
+                containsNetflixSignal(idNorm, nameNorm) ||
+                containsDisneySignal(idNorm, nameNorm) ||
+                containsAppleTvSignal(idNorm, nameNorm)
+            ) {
+                0
+            } else {
+                val exactName = nameNorm == "amazon prime" ||
+                    nameNorm == "prime video" ||
+                    nameNorm == "amazon prime video" ||
+                    nameNorm == "amazonprime" ||
+                    nameNorm == "primevideo" ||
+                    nameNorm == (if (kind == Kind.MOVIE) "amazon prime movies" else "amazon prime series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "amazon prime films" else "amazon prime tv shows") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "prime video movies" else "prime video series") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "prime video films" else "prime video tv shows") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "amazon movies" else "amazon prime shows") ||
+                    nameNorm == (if (kind == Kind.MOVIE) "prime movies" else "amazon prime tv series") ||
+                    (kind == Kind.SERIES && (
+                        nameNorm == "amazon prime tv" ||
+                        nameNorm == "prime video shows" ||
+                        nameNorm == "prime video tv" ||
+                        nameNorm == "prime video tv series" ||
+                        nameNorm == "amazon series" ||
+                        nameNorm == "amazon tv shows" ||
+                        nameNorm == "prime series" ||
+                        nameNorm == "prime tv shows"
+                    ))
+                val idHasPrime = containsPrimeVideoSignal(idNorm, "")
+                val nameHasPrime = containsPrimeVideoSignal("", nameNorm)
+                val explicitAmazonOrVideo = nameNorm.contains("amazon prime") ||
+                    nameNorm.contains("prime video") ||
+                    nameNorm.contains("amazonprime") ||
+                    nameNorm.contains("primevideo") ||
+                    idNorm.contains("amazon") ||
+                    idNorm.contains("prime video") ||
+                    idNorm.contains("primevideo") ||
+                    "amzn" in idWords ||
+                    "amp" in idWords
+                when {
+                    exactName && idHasPrime && explicitAmazonOrVideo -> 165
+                    exactName && idHasPrime -> 155
+                    exactName -> 145
+                    idHasPrime && nameHasPrime && explicitAmazonOrVideo -> 145
+                    idHasPrime && nameHasPrime -> 135
+                    idHasPrime -> 120
+                    nameHasPrime -> 115
                     else -> 0
                 }
             }
@@ -566,6 +636,22 @@ private fun containsAppleTvSignal(idNorm: String, nameNorm: String): Boolean {
         idNorm.contains("appletv") ||
         nameNorm.contains("apple tv") ||
         nameNorm.contains("appletv")
+}
+
+private fun containsPrimeVideoSignal(idNorm: String, nameNorm: String): Boolean {
+    val words = tokenWords(idNorm) + tokenWords(nameNorm)
+    return "amazon" in words ||
+        "prime" in words ||
+        "primevideo" in words ||
+        "amazonprime" in words ||
+        "amzn" in words ||
+        "amp" in words ||
+        idNorm.contains("amazon") ||
+        idNorm.contains("prime video") ||
+        idNorm.contains("primevideo") ||
+        nameNorm.contains("amazon") ||
+        nameNorm.contains("prime video") ||
+        nameNorm.contains("primevideo")
 }
 
 private fun containsTopTodaySignal(idNorm: String, nameNorm: String): Boolean {

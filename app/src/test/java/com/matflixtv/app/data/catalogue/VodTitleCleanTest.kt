@@ -60,4 +60,56 @@ class VodTitleCleanTest {
         assertEquals("http://stream/m1.mp4", movie.streamUrl)
         assertEquals("NF - Dark", series.name)
     }
+
+    @Test fun stripsMatflixQualityPrefixesIndependentlyOfRemoveTitlePrefixesSetting() {
+        // Core examples with Remove Title Prefixes OFF (default)
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4KDV: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("FHD: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("UHD: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K HDR: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+
+        // Variations in capitalisation, spaces, colons, hyphens, pipes, and surrounding brackets
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4kdv:The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K - The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("[4K] The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("(4KDV) The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("|UHD| The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("[4K] [HDR10+] The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K Dolby Vision: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("Full HD - The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K-DV: The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("4K HDR The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+
+        // Non-quality provider/country prefixes stay intact when Remove Title Prefixes is OFF
+        assertEquals("EN - The Race (2025)", cleanVodDisplayTitle("EN - The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("UK | The Race (2025)", cleanVodDisplayTitle("4K: UK | The Race (2025)", removePrefixes = false, removeQualityPrefixes = true))
+
+        // Stacked provider + quality prefixes both strip cleanly when Remove Title Prefixes is ON
+        assertEquals("Blade Runner 2049", cleanVodDisplayTitle("UK | 4K UHD | Blade Runner 2049", removePrefixes = true, removeQualityPrefixes = true))
+        assertEquals("The Race (2025)", cleanVodDisplayTitle("[UK - 4K] The Race (2025)", removePrefixes = true, removeQualityPrefixes = true))
+    }
+
+    @Test fun qualityPrefixRemovalPreservesYearsEditionsGenuineTitlesAndNonMatflixContent() {
+        // Stremio / unrelated media servers (removeQualityPrefixes = false) are never modified by quality prefix removal
+        assertEquals("4KDV: The Race (2025)", cleanVodDisplayTitle("4KDV: The Race (2025)", removePrefixes = false, removeQualityPrefixes = false))
+        assertEquals("4K: The Race (2025)", cleanVodDisplayTitle("4K: The Race (2025)", removePrefixes = false, removeQualityPrefixes = false))
+
+        // Preserve release years, genuine title words, and distinct editions
+        assertEquals("IMAX - Dune", cleanVodDisplayTitle("IMAX - Dune", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("3D - Avatar", cleanVodDisplayTitle("3D - Avatar", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("Director's Cut - Blade Runner", cleanVodDisplayTitle("Director's Cut - Blade Runner", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("Extended Edition - The Lord of the Rings", cleanVodDisplayTitle("Extended Edition - The Lord of the Rings", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("Dune (Director's Cut) (2021)", cleanVodDisplayTitle("4K: Dune (Director's Cut) (2021)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("(2024) Nosferatu", cleanVodDisplayTitle("(2024) Nosferatu", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("2001: A Space Odyssey", cleanVodDisplayTitle("2001: A Space Odyssey", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("SD Gundam", cleanVodDisplayTitle("SD Gundam", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("Full Metal Jacket", cleanVodDisplayTitle("Full Metal Jacket", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("HD-DVD: History", cleanVodDisplayTitle("HD-DVD: History", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("4Kids: Adventure", cleanVodDisplayTitle("4Kids: Adventure", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("It: Chapter Two", cleanVodDisplayTitle("It: Chapter Two", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("4K (2025)", cleanVodDisplayTitle("4K (2025)", removePrefixes = false, removeQualityPrefixes = true))
+        assertEquals("4K", cleanVodDisplayTitle("4K", removePrefixes = false, removeQualityPrefixes = true))
+    }
 }

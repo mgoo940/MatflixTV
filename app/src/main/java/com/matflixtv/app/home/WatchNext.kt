@@ -69,6 +69,10 @@ class WatchNext(
                 .filter { (it.kind == Kind.MOVIE && !it.completed) || (it.kind == Kind.SERIES && (!it.completed || it.updatedAt > recent)) }
             val movies = db.movieDao().byIds(candidates.filter { it.kind == Kind.MOVIE }.map { it.itemId }).associateBy { it.id }
             val series = db.seriesDao().byIds(candidates.filter { it.kind == Kind.SERIES }.map { it.itemId }).associateBy { it.id }
+            val matflixProviderCache = HashMap<Long, Boolean>()
+            suspend fun isMatflix(providerId: Long): Boolean = matflixProviderCache.getOrPut(providerId) {
+                db.providerDao().get(providerId)?.let { com.matflixtv.app.data.search.isMatflixIptvProvider(it) } == true
+            }
             var added = 0
             for (r in candidates) {
                 if (added >= MAX_VOD) break
@@ -77,7 +81,12 @@ class WatchNext(
                             dismissedMap, m.providerId, Kind.MOVIE, m.id, m.remoteId, m.name, m.year, r.updatedAt,
                         )
                     ) {
-                        out += Card("MOVIE:${m.id}", W.TYPE_MOVIE, W.WATCH_NEXT_TYPE_CONTINUE, m.name, m.poster.web(), W.ASPECT_RATIO_2_3,
+                        val shownTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                            raw = m.name,
+                            removePrefixes = s.removeVodTitlePrefixes,
+                            removeQualityPrefixes = isMatflix(m.providerId),
+                        )
+                        out += Card("MOVIE:${m.id}", W.TYPE_MOVIE, W.WATCH_NEXT_TYPE_CONTINUE, shownTitle, m.poster.web(), W.ASPECT_RATIO_2_3,
                             r.updatedAt, r.positionMs, r.durationMs)
                         added++
                     }
@@ -86,7 +95,12 @@ class WatchNext(
                             dismissedMap, se.providerId, Kind.SERIES, se.id, se.remoteId, se.name, se.year, r.updatedAt,
                         )
                     ) {
-                        out += Card("SERIES:${se.id}", W.TYPE_TV_SERIES, if (r.completed) W.WATCH_NEXT_TYPE_NEXT else W.WATCH_NEXT_TYPE_CONTINUE, se.name,
+                        val shownTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                            raw = se.name,
+                            removePrefixes = s.removeVodTitlePrefixes,
+                            removeQualityPrefixes = isMatflix(se.providerId),
+                        )
+                        out += Card("SERIES:${se.id}", W.TYPE_TV_SERIES, if (r.completed) W.WATCH_NEXT_TYPE_NEXT else W.WATCH_NEXT_TYPE_CONTINUE, shownTitle,
                             se.poster.web(), W.ASPECT_RATIO_2_3, r.updatedAt)
                         added++
                     }

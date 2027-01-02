@@ -370,7 +370,7 @@ class QuickAccessCatalogsTest {
     }
 
     @Test
-    fun resolvesAllSixTilesInExactOrderWithLogosAndTop25AndAppleTvMatching() {
+    fun resolvesAllSevenTilesInExactOrderWithLogosIncludingTop25AppleTvAndPrimeVideo() {
         val provider = stremioProvider()
         val meta = StremioAccountMeta(
             providerId = provider.id,
@@ -384,6 +384,7 @@ class QuickAccessCatalogsTest {
         )
 
         val movieCategories = listOf(
+            cat(99, remoteId = "uk.co.matflix.premium/movie/amazon_prime_movies", name = "Amazon Prime Movies · Matflix Premium", sortOrder = 6) to 42,
             cat(100, remoteId = "uk.co.matflix.premium/movie/apple_tv_movies", name = "Apple TV Movies · Matflix Premium", sortOrder = 5) to 30,
             cat(101, remoteId = "uk.co.matflix.premium/movie/disney_plus_movies", name = "Disney+ Movies · Matflix Premium", sortOrder = 4) to 55,
             cat(102, remoteId = "uk.co.matflix.premium/movie/netflix_movies", name = "Netflix Movies · Matflix Premium", sortOrder = 3) to 60,
@@ -408,18 +409,20 @@ class QuickAccessCatalogsTest {
                 QuickAccessTileType.NETFLIX,
                 QuickAccessTileType.DISNEY_PLUS,
                 QuickAccessTileType.APPLE_TV,
+                QuickAccessTileType.PRIME_VIDEO,
             ),
             movieTiles.map { it.type },
         )
-        assertEquals(listOf(105L, 104L, 103L, 102L, 101L, 100L), movieTiles.map { it.category.id })
+        assertEquals(listOf(105L, 104L, 103L, 102L, 101L, 100L, 99L), movieTiles.map { it.category.id })
 
-        // Text-only shortcuts have null logoRes; brand shortcuts carry vector drawable logoRes.
+        // Text-only shortcuts have null logoRes; brand shortcuts carry bundled drawable logoRes.
         assertEquals(null, QuickAccessTileType.LATEST.logoRes)
         assertEquals(null, QuickAccessTileType.TRENDING.logoRes)
         assertEquals(null, QuickAccessTileType.TOP_TODAY.logoRes)
         assertTrue(QuickAccessTileType.NETFLIX.logoRes != null)
         assertTrue(QuickAccessTileType.DISNEY_PLUS.logoRes != null)
         assertTrue(QuickAccessTileType.APPLE_TV.logoRes != null)
+        assertTrue(QuickAccessTileType.PRIME_VIDEO.logoRes != null)
 
         val seriesCategories = listOf(
             cat(201, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/latest_tv_shows", name = "Latest TV Shows · Matflix Premium") to 30,
@@ -428,6 +431,7 @@ class QuickAccessCatalogsTest {
             cat(204, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/netflix_series", name = "Netflix Series · Matflix Premium") to 50,
             cat(205, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/disney_plus_series", name = "Disney+ Series · Matflix Premium") to 40,
             cat(206, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/apple_tv_plus_series", name = "Apple TV+ Series · Matflix Premium") to 20,
+            cat(207, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/amazon_prime_tv_shows", name = "Amazon Prime TV Shows · Matflix Premium") to 28,
         )
 
         val seriesTiles = resolveQuickAccessTiles(
@@ -446,14 +450,29 @@ class QuickAccessCatalogsTest {
                 QuickAccessTileType.NETFLIX,
                 QuickAccessTileType.DISNEY_PLUS,
                 QuickAccessTileType.APPLE_TV,
+                QuickAccessTileType.PRIME_VIDEO,
             ),
             seriesTiles.map { it.type },
         )
-        assertEquals(listOf(201L, 202L, 203L, 204L, 205L, 206L), seriesTiles.map { it.category.id })
+        assertEquals(listOf(201L, 202L, 203L, 204L, 205L, 206L, 207L), seriesTiles.map { it.category.id })
+
+        // Plain "Amazon Prime" series naming variation also resolves cleanly.
+        val plainSeriesCategories = listOf(
+            cat(210, kind = Kind.SERIES, remoteId = "uk.co.matflix.premium/series/amazon_prime", name = "Amazon Prime · Matflix Premium") to 24,
+        )
+        val plainSeriesTiles = resolveQuickAccessTiles(
+            kind = Kind.SERIES,
+            providers = listOf(provider),
+            activeProviderId = 1L,
+            categoriesByProvider = mapOf(provider.id to plainSeriesCategories),
+            metaByProvider = mapOf(provider.id to meta),
+        )
+        assertEquals(listOf(QuickAccessTileType.PRIME_VIDEO), plainSeriesTiles.map { it.type })
+        assertEquals(listOf(210L), plainSeriesTiles.map { it.category.id })
     }
 
     @Test
-    fun neverFallsBackToThirdPartyForTopTodayOrAppleTv() {
+    fun neverFallsBackToThirdPartyForTopTodayAppleTvOrPrimeVideo() {
         val provider = stremioProvider()
         val meta = StremioAccountMeta(
             providerId = provider.id,
@@ -467,12 +486,13 @@ class QuickAccessCatalogsTest {
             ),
         )
 
-        // Matflix Premium omits Top 25 and Apple TV; third-party add-ons expose both.
+        // Matflix Premium omits Top 25, Apple TV, and Amazon Prime; third-party add-ons expose all three.
         val categories = listOf(
             cat(1, remoteId = "uk.co.matflix.premium/movie/latest", name = "Latest · Matflix Premium") to 30,
             cat(2, remoteId = "uk.co.matflix.premium/movie/netflix", name = "Netflix · Matflix Premium") to 30,
             cat(3, remoteId = "org.cyberflix.catalogs/movie/top_25_movies", name = "Top 25 Movies · Cyberflix") to 25,
             cat(4, remoteId = "com.aiometadata.addon/movie/apple_tv_movies", name = "Apple TV+ Movies · AIOMetadata") to 25,
+            cat(5, remoteId = "org.cyberflix.catalogs/movie/amazon_prime_movies", name = "Amazon Prime Movies · Cyberflix") to 25,
         )
 
         val tiles = resolveQuickAccessTiles(

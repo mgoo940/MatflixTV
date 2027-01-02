@@ -176,6 +176,13 @@ class MainActivity : ComponentActivity() {
             // The same goes for density: layouts are designed on a 960x540 dp canvas (1080p at 320 dpi); a box reporting a lower
             // dpi (ugoos SK4, issue #3) drew everything smaller and the guide stopped short of the right edge.
             val fit = minOf(conf.screenWidthDp / 960f, conf.screenHeightDp / 540f) * density.density
+            val allProviders by settingsVm.providers.collectAsState()
+            val matflixProviderIds = remember(allProviders) {
+                allProviders
+                    .filter { com.matflixtv.app.data.search.isMatflixIptvProvider(it) }
+                    .map { it.id }
+                    .toSet()
+            }
             CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(fit, 1f),
                 LocalTheme provides theme, LocalGlassBackdrop provides backdrop,
                 com.matflixtv.app.ui.LocalShowNumbers provides app.settings.collectAsState().value.showChannelNumbers,
@@ -188,6 +195,7 @@ class MainActivity : ComponentActivity() {
                 com.matflixtv.app.ui.LocalTitleScale provides app.settings.collectAsState().value.titleSize.scale,
                 com.matflixtv.app.ui.LocalVodTitleScale provides app.settings.collectAsState().value.vodTitleSize.scale,
                 com.matflixtv.app.ui.LocalRemoveVodTitlePrefixes provides app.settings.collectAsState().value.removeVodTitlePrefixes,
+                com.matflixtv.app.ui.LocalMatflixProviderIds provides matflixProviderIds,
                 com.matflixtv.app.ui.LocalTmdbKey provides app.settings.collectAsState().value.let { s -> s.tmdbKey.takeIf { s.tmdbOn && it.isNotBlank() } },
                 com.matflixtv.app.ui.vod.LocalBetterPosters provides (application as IptvApp).container.betterPosters,
                 com.matflixtv.app.ui.vod.LocalVodPosterFallback provides (application as IptvApp).container.vodPosterFallback) {
@@ -451,7 +459,6 @@ class MainActivity : ComponentActivity() {
                 val activeStremioPrompt by container.stremioSession.prompt.collectAsState()
                 val activeStremioPlaybackErr by vod.stremioPlaybackError.collectAsState()
                 val activePlaybackIsStremio by vod.activePlaybackIsStremio.collectAsState()
-                val allProviders by settingsVm.providers.collectAsState()
                 val stremioPromptContext = com.matflixtv.app.ui.settings.resolveStremioPromptContext(
                     top = top,
                     activePlaybackIsStremio = activePlaybackIsStremio,
@@ -551,7 +558,11 @@ class MainActivity : ComponentActivity() {
                         app.player.ended.collect { url ->
                             if ((app.stack.value.last() as? Screen.Player)?.live != false) return@collect
                             vod.playNext(url)?.let { (item, ep) ->
-                                val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, app.settings.value.removeVodTitlePrefixes)
+                                val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                                    raw = item.name,
+                                    removePrefixes = app.settings.value.removeVodTitlePrefixes,
+                                    removeQualityPrefixes = vod.isMatflixPlaylistItem(item),
+                                )
                                 app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, cleanTitle, ep.season, ep.number))
                             }
                         }
@@ -743,7 +754,11 @@ class MainActivity : ComponentActivity() {
                                     onStay = { vod.stayOn(url) },
                                     onPlay = {
                                         vod.playNext(url, pressed = true)?.let { (item, ep) ->
-                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, app.settings.value.removeVodTitlePrefixes)
+                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                                                raw = item.name,
+                                                removePrefixes = app.settings.value.removeVodTitlePrefixes,
+                                                removeQualityPrefixes = vod.isMatflixPlaylistItem(item),
+                                            )
                                             app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, cleanTitle, ep.season, ep.number))
                                         }
                                     },
@@ -752,7 +767,11 @@ class MainActivity : ComponentActivity() {
                                     fallbackThresholdMs = settings.nextEpisodeThresholdSec * 1_000L,
                                     onSkipNext = {
                                         vod.skipToNextEpisode(url)?.let { (item, ep) ->
-                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, app.settings.value.removeVodTitlePrefixes)
+                                            val cleanTitle = com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+                                                raw = item.name,
+                                                removePrefixes = app.settings.value.removeVodTitlePrefixes,
+                                                removeQualityPrefixes = vod.isMatflixPlaylistItem(item),
+                                            )
                                             app.retitlePlayer(getString(com.matflixtv.app.R.string.vod_episode_title, cleanTitle, ep.season, ep.number))
                                         }
                                     },

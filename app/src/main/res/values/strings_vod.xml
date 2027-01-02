@@ -82,6 +82,7 @@
     <string name="vod_quick_netflix">Netflix</string>
     <string name="vod_quick_disney_plus">Disney+</string>
     <string name="vod_quick_apple_tv">Apple TV</string>
+    <string name="vod_quick_prime_video">Prime Video</string>
     <string name="vod_continue_watching">Continue Watching</string>
     <string name="vod_menu_remove_continue_watching">Remove from Continue Watching</string>
     <string name="vod_removed_continue_watching">Removed from Continue Watching</string>
@@ -108,7 +109,6 @@
     <string name="vod_source_stremio_stream">Stremio · %1$s</string>
     <string name="vod_source_loading">Loading sources…</string>
     <string name="vod_quality_dialog_title">Select playback quality</string>
-    <string name="vod_quality_preferred_badge">Preferred</string>
     <string name="vod_quality_cancel">Cancel</string>
     <string name="vod_quality_checking">Checking available qualities…</string>
     <string name="vod_btn_watch_trailer">"▶  Watch Trailer"</string>

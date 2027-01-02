@@ -43,16 +43,22 @@ val LocalTitleScale = androidx.compose.runtime.staticCompositionLocalOf { 1f }
 val LocalVodTitleScale = androidx.compose.runtime.staticCompositionLocalOf { 1f }
 /** Movies & Series › Remove title prefixes: display-only prefix stripping on movie/series titles. */
 val LocalRemoveVodTitlePrefixes = androidx.compose.runtime.staticCompositionLocalOf { false }
+/** Provider IDs belonging to Matflix TV IPTV playlists (for display-only quality prefix removal). */
+val LocalMatflixProviderIds = androidx.compose.runtime.staticCompositionLocalOf<Set<Long>> { emptySet() }
 /** Movies & Series › TMDB ratings: the user's key while it's on (the score line on posters), else null. */
 val LocalTmdbKey = androidx.compose.runtime.staticCompositionLocalOf<String?> { null }
 
-/** Display-only title for a movie or series, respecting [LocalRemoveVodTitlePrefixes] without mutating stored data. */
+/** Display-only title for a movie or series, respecting [LocalRemoveVodTitlePrefixes] and Matflix TV quality prefix removal without mutating stored data. */
 @Composable
 fun com.matflixtv.app.ui.vod.VodItem.displayTitle(): String = displayTitleOf(this)
 
 @Composable
 fun displayTitleOf(item: com.matflixtv.app.ui.vod.VodItem): String =
-    com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(item.name, LocalRemoveVodTitlePrefixes.current)
+    com.matflixtv.app.data.catalogue.cleanVodDisplayTitle(
+        raw = item.name,
+        removePrefixes = LocalRemoveVodTitlePrefixes.current,
+        removeQualityPrefixes = item.providerId in LocalMatflixProviderIds.current,
+    )
 
 /** Appearance › Live TV › Channel logo size (#80). */
 /** Pause at each end of a scrolling description (Appearance › Live TV). */

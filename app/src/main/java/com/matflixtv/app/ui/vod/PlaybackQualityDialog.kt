@@ -68,9 +68,11 @@ internal fun PlaybackQualityDialog(
     // Protect against an OK/Enter key press that opened this dialog immediately activating an option.
     var armed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(options.size, targetIndex) {
-        withFrameNanos { }
-        runCatching { initialFocus.requestFocus() }
+    LaunchedEffect(options, targetIndex) {
+        for (attempt in 0 until 3) {
+            withFrameNanos { }
+            if (runCatching { initialFocus.requestFocus() }.isSuccess) break
+        }
         delay(180)
         armed = true
     }
@@ -154,27 +156,12 @@ internal fun PlaybackQualityDialog(
                                 Text(
                                     text = option.label,
                                     fontSize = 14.sp,
-                                    fontWeight = if (focused || isPreferred) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
                                     color = textColor,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (isPreferred) {
-                                    Text(
-                                        text = stringResource(R.string.vod_quality_preferred_badge),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (focused) Color(0xFF1A39A6) else Color(0xFF38BDF8),
-                                        modifier = Modifier
-                                            .padding(start = 10.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(
-                                                if (focused) Color(0x1F1A39A6) else Color(0x2938BDF8),
-                                            )
-                                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                                    )
-                                }
                             }
                         }
                     }

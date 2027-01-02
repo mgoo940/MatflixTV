@@ -88,6 +88,7 @@ fun MultiPicker(
     val strip by live.strip.collectAsState()
     val settings by live.settings.collectAsState()
     val rail by live.rail.collectAsState()
+    val matflixProviderIds = LocalMatflixProviderIds.current
     var mode by remember { mutableStateOf(PickerMode.LIVE) }
     var selectedSeries by remember { mutableStateOf<VodItem?>(null) }
     var pendingKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -252,7 +253,11 @@ fun MultiPicker(
                             )
                         }
                         items(vodItems, key = { "mov_${it.id}" }) { movie ->
-                            val cleanTitle = cleanVodDisplayTitle(movie.name, settings.removeVodTitlePrefixes)
+                            val cleanTitle = cleanVodDisplayTitle(
+                                raw = movie.name,
+                                removePrefixes = settings.removeVodTitlePrefixes,
+                                removeQualityPrefixes = movie.providerId in matflixProviderIds,
+                            )
                             val key = "vod:${movie.kind.name}:${movie.id}:"
                             val existing = chosen.firstOrNull { it.tileKey == key }
                             val isChosen = existing != null
@@ -332,7 +337,11 @@ fun MultiPicker(
                                     Text(stringResource(R.string.multi_no_episodes), fontSize = 13.sp, color = Color.White.copy(alpha = .75f), modifier = Modifier.padding(8.dp))
                                 }
                             } else {
-                                val seriesTitle = cleanVodDisplayTitle(series.name, settings.removeVodTitlePrefixes)
+                                val seriesTitle = cleanVodDisplayTitle(
+                                    raw = series.name,
+                                    removePrefixes = settings.removeVodTitlePrefixes,
+                                    removeQualityPrefixes = series.providerId in matflixProviderIds,
+                                )
                                 items(eps, key = { "ep_${series.id}_${it.remoteId}" }) { ep ->
                                     val epKey = "vod:${series.kind.name}:${series.id}:${ep.remoteId}"
                                     val existing = chosen.firstOrNull { it.tileKey == epKey }
@@ -388,7 +397,11 @@ fun MultiPicker(
                                 )
                             }
                             items(vodItems, key = { "ser_${it.id}" }) { ser ->
-                                val cleanTitle = cleanVodDisplayTitle(ser.name, settings.removeVodTitlePrefixes)
+                                val cleanTitle = cleanVodDisplayTitle(
+                                    raw = ser.name,
+                                    removePrefixes = settings.removeVodTitlePrefixes,
+                                    removeQualityPrefixes = ser.providerId in matflixProviderIds,
+                                )
                                 FocusBox(onClick = { selectedSeries = ser }) { f ->
                                     Row(
                                         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))

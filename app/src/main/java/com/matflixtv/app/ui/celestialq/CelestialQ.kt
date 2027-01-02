@@ -361,7 +361,7 @@ private fun QHome(live: LiveViewModel, vod: VodViewModel, nav: QNav, onOpen: (Vo
         Box(Modifier.padding(start = QCOL).fillMaxSize().clipToBounds()) {
             val h = hero
             val (title, desc) = when (h) {
-                is VodItem -> h.name to details[h.detailKey]?.plot
+                is VodItem -> h.displayTitle() to details[h.detailKey]?.plot
                 is ChannelEntity -> h.displayName(strip) to recentProgs[h.id]?.firstOrNull { it.start <= now && now < it.stop }?.let { p -> p.title + (p.desc?.let { "\n$it" } ?: "") }
                 else -> null to null
             }

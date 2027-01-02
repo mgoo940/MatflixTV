@@ -440,4 +440,83 @@ class VodPlaybackQualityTest {
         assertEquals(listOf(VodQualityTier.FULL_HD), ep2Options.map { it.tier })
         assertEquals(fhdEp2.streamUrl, ep2Options.single().url)
     }
+
+    @Test
+    fun unmarkedMatflixPlaylistTitlesClassifyAsFullHdWithoutDuplicatesOrAffectingOtherServers() {
+        val unmarked = movie(301L, "The Race (2025)", year = 2025, providerId = 1L, streamUrl = "http://matflix/movie/301.mkv")
+        val explicitFhd = movie(302L, "FHD: The Race (2025)", year = 2025, providerId = 1L, streamUrl = "http://matflix/movie/302.mkv")
+        val uhd4k = movie(303L, "4K: The Race (2025)", year = 2025, providerId = 1L, streamUrl = "http://matflix/movie/303.mkv")
+        val uhd4kDv = movie(304L, "4KDV: The Race (2025)", year = 2025, providerId = 1L, streamUrl = "http://matflix/movie/304.mkv")
+
+        // Unmarked Matflix TV movie + 4K + 4K DV -> Full HD — 1080p, 4K UHD — 2160p, 4K Dolby Vision — 2160p.
+        val optsUnmarkedAnd4k = buildMovieQualityOptions(
+            sources = listOf(
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, unmarked, null, 0, "Matflix TV"),
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, uhd4k, "4K", 50, "Matflix TV"),
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, uhd4kDv, "4K DV", 58, "Matflix TV"),
+            ),
+        )
+        assertEquals(
+            listOf(VodQualityTier.FULL_HD, VodQualityTier.UHD_4K, VodQualityTier.UHD_4K_DV),
+            optsUnmarkedAnd4k.map { it.tier },
+        )
+        assertEquals(
+            listOf("Full HD — 1080p", "4K UHD — 2160p", "4K Dolby Vision — 2160p"),
+            optsUnmarkedAnd4k.map { it.label },
+        )
+        assertEquals(0, selectPreferredQualityIndex(optsUnmarkedAnd4k, PreferredPlaybackQuality.FULL_HD))
+
+        // Explicit FHD + unmarked Matflix TV movie in the same provider deduplicate to a single Full HD option.
+        val optsNoDupFhd = buildMovieQualityOptions(
+            sources = listOf(
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, unmarked, null, 0, "Matflix TV"),
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, explicitFhd, "FHD", 40, "Matflix TV"),
+                UnifiedSourceOption(PlaybackOrigin.MATFLIX_TV, uhd4k, "4K", 50, "Matflix TV"),
+            ),
+        )
+        assertEquals(
+            listOf(VodQualityTier.FULL_HD, VodQualityTier.UHD_4K),
+            optsNoDupFhd.map { it.tier },
+        )
+        assertEquals(1, optsNoDupFhd.count { it.tier == VodQualityTier.FULL_HD })
+
+        // Known stream resolution overrides the unmarked Matflix TV Full HD convention.
+        assertEquals(VodQualityTier.HD, classifyVodQuality("The Race (2025)", PlaybackOrigin.MATFLIX_TV, knownHeight = 720))
+        assertEquals(VodQualityTier.SD, classifyVodQuality("The Race (2025)", PlaybackOrigin.MATFLIX_TV, knownHeight = 480))
+        assertEquals(VodQualityTier.FULL_HD, classifyVodQuality("The Race (2025)", PlaybackOrigin.MATFLIX_TV, knownHeight = 1080))
+        assertEquals(VodQualityTier.FULL_HD, classifyVodQuality("The Race (2025)", PlaybackOrigin.MATFLIX_TV, knownHeight = 800))
+        assertEquals(VodQualityTier.UHD_4K, classifyVodQuality("The Race (2025)", PlaybackOrigin.MATFLIX_TV, knownHeight = 2160))
+
+        // Do NOT apply the Full HD assumption to Stremio, Plex/Jellyfin/Emby/SMB, or unrelated IPTV playlists.
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.PLEX))
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.JELLYFIN))
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.EMBY))
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.SMB))
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.STREMIO))
+        assertEquals(VodQualityTier.STANDARD, classifyVodQuality("The Race (2025)", PlaybackOrigin.IPTV))
+
+        // Series episodes: unmarked Matflix TV series defaults to Full HD, explicit episode marker overrides, and explicit+unmarked deduplicate.
+        val unmarkedShow = series(401L, "The Race (2025)", year = 2025, providerId = 1L)
+        val explicitFhdShow = series(402L, "FHD: The Race (2025)", year = 2025, providerId = 1L)
+        val uhdShow = series(403L, "4K: The Race (2025)", year = 2025, providerId = 1L)
+        val epUnmarked = Episode("ep-u", 1, 1, "Pilot", null, null, null, "http://matflix/s/401/e1.mkv")
+        val epExplicitFhd = Episode("ep-f", 1, 1, "Pilot", null, null, null, "http://matflix/s/402/e1.mkv")
+        val ep4k = Episode("ep-4k", 1, 1, "Pilot", null, null, null, "http://matflix/s/403/e1.mkv")
+        val ep720 = Episode("ep-hd", 1, 1, "Pilot 720p", null, null, null, "http://matflix/s/401/e1-hd.mkv")
+
+        val epOpts = buildEpisodeQualityOptions(
+            listOf(
+                UnifiedEpisodeChoice(PlaybackOrigin.MATFLIX_TV, unmarkedShow, epUnmarked, null, "Matflix TV"),
+                UnifiedEpisodeChoice(PlaybackOrigin.MATFLIX_TV, explicitFhdShow, epExplicitFhd, "FHD", "Matflix TV"),
+                UnifiedEpisodeChoice(PlaybackOrigin.MATFLIX_TV, uhdShow, ep4k, "4K", "Matflix TV"),
+            ),
+        )
+        assertEquals(listOf(VodQualityTier.FULL_HD, VodQualityTier.UHD_4K), epOpts.map { it.tier })
+        assertEquals(listOf("Full HD — 1080p", "4K UHD — 2160p"), epOpts.map { it.label })
+
+        val epKnownHd = classifyEpisodeChoiceQuality(
+            UnifiedEpisodeChoice(PlaybackOrigin.MATFLIX_TV, unmarkedShow, ep720, null, "Matflix TV"),
+        )
+        assertEquals(VodQualityTier.HD, epKnownHd)
+    }
 }

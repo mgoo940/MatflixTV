@@ -1,30 +1,61 @@
 package com.matflixtv.app.data.catalogue
 
 /**
- * Display-only movie and series title prefix cleaning (Settings › Movies & Series › Remove Title Prefixes).
+ * Display-only movie and series title prefix cleaning.
  *
- * Strips recognised leading provider, country, and language prefixes (for example `EN - `, `UK | `,
- * `TOP - `, `NF - `, `[UK] `, `|EN| `) without ever mutating stored database titles, artwork lookups,
- * TMDB queries, search indexes, or stream URLs.
+ * - When [removeQualityPrefixes] is true (applied by default for Matflix TV playlist titles,
+ *   independently of the Remove Title Prefixes setting), strips leading resolution and quality
+ *   prefixes (for example `4KDV:`, `4K:`, `FHD:`, `UHD:`, `4K HDR:`, `[4K]`, `4K - `,
+ *   `4K Dolby Vision:`) while preserving editions (`IMAX`, `3D`, `Director's Cut`, `Extended`,
+ *   `Remastered`, etc.), release years, and genuine title words.
+ * - When [removePrefixes] is true (Settings › Movies & Series › Remove Title Prefixes), strips
+ *   recognised leading provider, country, and language prefixes (for example `EN - `, `UK | `,
+ *   `TOP - `, `NF - `, `[UK] `, `|EN| `).
  *
- * Resolution, format, and edition markers (`4K`, `UHD`, `FHD`, `HDR`, `IMAX`, `3D`, `Director's Cut`,
- * `Extended`, `Remastered`, etc.) and normal titles with colons or hyphens are preserved intact.
+ * Display-only: never mutates stored database titles, artwork lookups, TMDB queries, search
+ * indexes, quality classification, or stream URLs.
  */
-fun cleanVodDisplayTitle(raw: String, removePrefixes: Boolean): String {
-    if (!removePrefixes) return raw
+fun cleanVodDisplayTitle(
+    raw: String,
+    removePrefixes: Boolean,
+    removeQualityPrefixes: Boolean = false,
+): String {
+    if (!removePrefixes && !removeQualityPrefixes) return raw
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return raw
 
     var current = trimmed
     var iterations = 0
     while (iterations < 6) {
-        val next = stripOneLeadingPrefix(current) ?: break
-        if (next.isEmpty() || next == current) break
+        val next = stripOneLeadingPrefix(current, removePrefixes, removeQualityPrefixes) ?: break
+        if (next.isEmpty() || next == current || ONLY_YEAR_OR_PUNCT_RE.matches(next)) break
         current = next
         iterations++
     }
     return current.ifEmpty { trimmed }
 }
+
+private val QUALITY_PREFIX_SINGLE_TOKENS = setOf(
+    "8K", "4320P",
+    "4K", "4KUHD", "UHD4K", "UHD", "2160P",
+    "4KDV", "UHDDV", "2160PDV",
+    "4KHDR", "4KHDR10", "4KHDR10+",
+    "UHDHDR", "UHDHDR10", "UHDHDR10+",
+    "2160PHDR", "2160PHDR10", "2160PHDR10+",
+    "FHD", "FULLHD", "1080P",
+    "QHD", "1440P",
+    "HD", "720P",
+    "SD", "576P", "480P",
+    "HDR", "HDR10", "HDR10+",
+    "DV", "DOLBYVISION",
+)
+
+private val SHORT_AMBIGUOUS_HYPHEN_QUALITY_TOKENS = setOf("HD", "SD", "DV")
+
+private val FULL_HD_PHRASE_RE = Regex("""\bFULL[\s\-_]+HD\b""")
+private val DOLBY_VISION_PHRASE_RE = Regex("""\bDOLBY[\s\-_]+VISION\b""")
+private val QUALITY_TOKEN_SPLIT_RE = Regex("""(?<!10)\+|[\s\-/|]+""")
+private val ONLY_YEAR_OR_PUNCT_RE = Regex("""^[\s\[\]()\-–—:|/•·]*(?:(19|20)\d{2})?[\s\[\]()\-–—:|/•·]*$""")
 
 private val PRESERVED_QUALITY_TOKENS = setOf(
     "4K", "8K", "UHD", "FHD", "QHD", "HD", "SD",
@@ -80,14 +111,23 @@ private val COLON_AMBIGUOUS_PREFIXES = setOf(
     "TOP", "MAX", "NOW", "NEW", "RAW", "HOT", "SHOW", "FILM", "MOVIE", "TV", "STAR",
 )
 
-private val BRACKET_PREFIX_RE = Regex("""^(\[([^\[\]]{1,24})\]|\(([^()]{1,24})\)|\|([^|]{1,24})\|)\s*(?:[-–—:|/•·]\s*)?(.+)$""")
-private val DELIM_PREFIX_RE = Regex("""^([A-Za-z0-9+&.]{2,18}(?:\s+[A-Za-z0-9+&.]{1,12})?)\s*([-–—|/•·:]|\s-\s)\s*(.+)$""")
+private val BRACKET_PREFIX_RE = Regex("""^(\[([^\[\]]{1,28})\]|\(([^()]{1,28})\)|\|([^|]{1,28})\|)\s*(?:[-–—:|/•·]\s*)?(.+)$""")
+private val DELIM_PREFIX_RE = Regex("""^([A-Za-z0-9+&.]{2,18}(?:(?:\s+|-(?!\s)|/(?!\s))[A-Za-z0-9+&.]{1,12}){0,3})\s*([-–—|/•·:])\s*(.+)$""")
+private val SPACE_QUALITY_PREFIX_RE = Regex(
+    """(?i)^((?:4K|8K|UHD|2160P|4320P|FHD|FULL[\s\-]HD|FULLHD|1080P|QHD|1440P|720P|480P|576P|4KDV|4KUHD|UHD4K|UHDDV|2160PDV|4KHDR10\+|4KHDR10?|UHDHDR10\+|UHDHDR10?|2160PHDR10\+|2160PHDR10?)(?:\s+(?:UHD|4K|HDR10\+|HDR10?|DV|DOLBY[\s\-]VISION))*)\s+(.+)$""",
+)
 
-private fun stripOneLeadingPrefix(text: String): String? {
+private fun stripOneLeadingPrefix(
+    text: String,
+    removePrefixes: Boolean,
+    removeQualityPrefixes: Boolean,
+): String? {
     BRACKET_PREFIX_RE.matchEntire(text)?.let { m ->
         val inner = (m.groupValues[2].ifEmpty { m.groupValues[3] }.ifEmpty { m.groupValues[4] }).trim()
         val rest = m.groupValues[5].trim()
-        if (rest.isNotEmpty() && isStrippableTag(inner, colonSeparator = false)) {
+        if (rest.isNotEmpty() && !ONLY_YEAR_OR_PUNCT_RE.matches(rest) &&
+            isStrippableTag(inner, colonSeparator = false, removePrefixes = removePrefixes, removeQualityPrefixes = removeQualityPrefixes)
+        ) {
             return rest
         }
     }
@@ -96,26 +136,47 @@ private fun stripOneLeadingPrefix(text: String): String? {
         val token = m.groupValues[1].trim()
         val sep = m.groupValues[2].trim()
         val rest = m.groupValues[3].trim()
-        if (rest.isEmpty()) return null
-        // Require a space around hyphen/slash separators so hyphenated words like "Spider-Man" or "US-Made" never match.
-        if ((sep == "-" || sep == "/") && !hasWhitespaceAroundDelimiter(text, m.groups[2]!!.range)) {
-            return null
+        if (rest.isEmpty() || ONLY_YEAR_OR_PUNCT_RE.matches(rest)) return null
+        if (sep == "-" || sep == "/") {
+            val range = m.groups[2]!!.range
+            val spaceBefore = range.first > 0 && text[range.first - 1].isWhitespace()
+            val spaceAfter = range.last + 1 < text.length && text[range.last + 1].isWhitespace()
+            val isQuality = removeQualityPrefixes && isQualityPrefixToken(token)
+            if (isQuality) {
+                val upper = token.uppercase()
+                if (upper in SHORT_AMBIGUOUS_HYPHEN_QUALITY_TOKENS) {
+                    if (!(spaceBefore && spaceAfter)) return null
+                } else if (!(spaceBefore || spaceAfter)) {
+                    return null
+                }
+            } else if (!(spaceBefore && spaceAfter)) {
+                // Require whitespace around hyphen/slash separators so hyphenated words like "Spider-Man" or "US-Made" never match.
+                return null
+            }
         }
-        if (isStrippableTag(token, colonSeparator = sep == ":")) {
+        if (isStrippableTag(token, colonSeparator = sep == ":", removePrefixes = removePrefixes, removeQualityPrefixes = removeQualityPrefixes)) {
             return rest
+        }
+    }
+
+    if (removeQualityPrefixes) {
+        SPACE_QUALITY_PREFIX_RE.matchEntire(text)?.let { m ->
+            val rest = m.groupValues[2].trim()
+            if (rest.isNotEmpty() && !ONLY_YEAR_OR_PUNCT_RE.matches(rest)) {
+                return rest
+            }
         }
     }
 
     return null
 }
 
-private fun hasWhitespaceAroundDelimiter(text: String, sepRange: IntRange): Boolean {
-    val beforeOk = sepRange.first > 0 && text[sepRange.first - 1].isWhitespace()
-    val afterOk = sepRange.last + 1 < text.length && text[sepRange.last + 1].isWhitespace()
-    return beforeOk && afterOk
-}
-
-private fun isStrippableTag(rawToken: String, colonSeparator: Boolean): Boolean {
+private fun isStrippableTag(
+    rawToken: String,
+    colonSeparator: Boolean,
+    removePrefixes: Boolean,
+    removeQualityPrefixes: Boolean,
+): Boolean {
     val token = rawToken.trim().replace(Regex("""\s+"""), " ")
     if (token.isEmpty()) return false
     val upper = token.uppercase()
@@ -123,15 +184,31 @@ private fun isStrippableTag(rawToken: String, colonSeparator: Boolean): Boolean 
     // Never strip year tags like (2024) or [1999]
     if (Regex("""^(19|20)\d{2}$""").matches(upper)) return false
 
-    // Never strip quality, resolution, codec, HDR, or edition markers
-    if (isPreservedQualityOrEdition(upper)) return false
+    if (removeQualityPrefixes && isQualityPrefixToken(token)) return true
 
-    // Compound prefix inside brackets/pipes like "UK - NF" or "EN / TOP"
+    // Never strip quality, resolution, codec, HDR, or edition markers as provider/country prefixes
+    if (!removePrefixes) return false
+
+    // Compound prefix inside brackets/pipes like "UK - NF", "EN / TOP", or "UK - 4K" (when both enabled)
     val parts = token.split(Regex("""\s*[-–—|/]\s*""")).filter { it.isNotBlank() }
     if (parts.size > 1) {
-        return parts.all { isSinglePrefixToken(it, colonSeparator) }
+        return parts.all { part ->
+            (removeQualityPrefixes && isQualityPrefixToken(part)) ||
+                isSinglePrefixToken(part, colonSeparator)
+        }
     }
+    if (isPreservedQualityOrEdition(upper)) return false
     return isSinglePrefixToken(token, colonSeparator)
+}
+
+private fun isQualityPrefixToken(rawToken: String): Boolean {
+    val trimmed = rawToken.trim()
+    if (trimmed.isEmpty()) return false
+    val upper = trimmed.uppercase()
+        .replace(FULL_HD_PHRASE_RE, "FULLHD")
+        .replace(DOLBY_VISION_PHRASE_RE, "DOLBYVISION")
+    val parts = upper.split(QUALITY_TOKEN_SPLIT_RE).filter { it.isNotBlank() }
+    return parts.isNotEmpty() && parts.all { it in QUALITY_PREFIX_SINGLE_TOKENS }
 }
 
 private fun isPreservedQualityOrEdition(upper: String): Boolean {
